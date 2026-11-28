@@ -284,6 +284,21 @@ class SonosAdvancedAppSpec extends Specification {
     assert appScript.atomicState.readyForZgt == null
   }
 
+  /**
+   * Seed live topology the only way the hub delivers it: an accepted ZGT payload. groups maps each coordinator to
+   * its comma-separated member ids (the coordinator may be listed or not). Returns after the publish callback.
+   */
+  private void reportZgt(Map<String, String> groups, Boolean publish = true) {
+    Map<String, List<String>> followers = [:]
+    Map<String, String> names = [:]
+    groups.each { String coordinatorId, String members ->
+      followers[coordinatorId] = (members ?: '').tokenize(',')*.trim().findAll { String id -> id && id != coordinatorId }
+      names["${coordinatorId}:1".toString()] = coordinatorId
+    }
+    appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId, followersByCoordinator: followers, groupNamesById: names])
+    if(publish) { runScheduledCallbacks(['publishZgtPlayerAttributes']) }
+  }
+
   def "orphan pruning removes the retired last sent child state cache"() {
     given:
     appScript.state.lastSentChildState = ['GROUP-DNI': [status: 'playing']]
@@ -1017,19 +1032,16 @@ class SonosAdvancedAppSpec extends Specification {
     !appScript.scheduled.any { List job -> job[1] == 'processGroupCommandRequest' }
   }
 
-  def "ZGT reports from every player replace the stored snapshot latest wins"() {
-    given:
-    List<Map> first = [[name: 'groupCoordinatorId', value: 'RINCON_COORD']]
-    List<Map> latest = [[name: 'groupCoordinatorId', value: 'RINCON_FOLLOW']]
-
+  def "each accepted ZGT report replaces the stored topology latest wins"() {
     when:
-    appScript.putZgtTopology(coordinator.deviceNetworkId, ['G1': first])
-    Map stored = appScript.putZgtTopology(follower.deviceNetworkId, ['G2': latest])
+    appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId,
+      followersByCoordinator: ['RINCON_COORD': ['RINCON_FOLLOW']], groupNamesById: ['RINCON_COORD:1': 'Downstairs']])
+    appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId, requested: true,
+      followersByCoordinator: ['RINCON_FOLLOW': []], groupNamesById: ['RINCON_FOLLOW:2': 'Kitchen']])
 
     then:
-    stored.keySet() == ['G2'] as Set
-    appScript.getStoredZgtEventsMap().keySet() == ['G2'] as Set
-    appScript.state.zgtLastReport.sourcePlayerDni == follower.deviceNetworkId
+    appScript.getStoredZgtEventsMap().keySet() == ['RINCON_FOLLOW:2'] as Set
+    appScript.state.zgtLastReport.sourcePlayerDni == coordinator.deviceNetworkId
   }
 
 
@@ -3259,20 +3271,24 @@ class SonosAdvancedAppSpec extends Specification {
 
   def "group device state is exact in explicit mode and subset-based in additive mode"() {
     given:
-    appScript.updateGroupDevices('RINCON_COORD', ['RINCON_COORD', 'RINCON_FOLLOW', 'RINCON_EXTRA'])
-
-    expect:
-    appScript.appMemoryMap('pendingGroupStateUpdates')['GROUP-DNI'].switch == 'off'
+    appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId,
+      followersByCoordinator: ['RINCON_COORD': ['RINCON_FOLLOW', 'RINCON_EXTRA']],
+      groupNamesById: ['RINCON_COORD:1': 'Downstairs']])
 
     when:
-    appScript.state.clear()
-    appScript.storeGroupingContext([groupDni: 'GROUP-DNI', groupingMode: 'ADDITIVE',
-      requiredPlayerIds: ['RINCON_COORD', 'RINCON_FOLLOW'], resolvedCoordinatorId: 'RINCON_COORD'])
-    appScript.updateGroupDevices('RINCON_COORD', ['RINCON_COORD', 'RINCON_FOLLOW', 'RINCON_EXTRA'])
+    appScript.publishZgtPlayerAttributes()
 
     then:
-    appScript.appMemoryMap('pendingGroupStateUpdates')['GROUP-DNI'].switch == 'on'
-    appScript.appMemoryMap('pendingGroupStateUpdates')['GROUP-DNI'].currentlyJoinedPlayers.contains('RINCON_EXTRA')
+    group.currentValues.switch == 'off'
+
+    when:
+    appScript.storeGroupingContext([groupDni: 'GROUP-DNI', groupingMode: 'ADDITIVE',
+      requiredPlayerIds: ['RINCON_COORD', 'RINCON_FOLLOW'], resolvedCoordinatorId: 'RINCON_COORD'])
+    appScript.publishZgtPlayerAttributes()
+
+    then:
+    group.currentValues.switch == 'on'
+    group.currentValues.currentlyJoinedPlayers.contains('RINCON_EXTRA')
   }
 
   def "track position preference is read from the app preference snapshot instead of device data"() {
@@ -3284,37 +3300,63 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.isPlayerTrackPositionUpdatesEnabled(coordinator)
   }
 
-  def "group membership does not infer a missing coordinator from the callback"() {
+  def "a group device whose coordinator leads no reported group is off"() {
+    given:
+    appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId,
+      followersByCoordinator: ['RINCON_EXTRA': ['RINCON_FOLLOW']],
+      groupNamesById: ['RINCON_EXTRA:1': 'Office']])
+
     when:
-    appScript.updateGroupDevices('RINCON_COORD', ['RINCON_FOLLOW'])
+    appScript.publishZgtPlayerAttributes()
 
     then:
-    appScript.appMemoryMap('pendingGroupStateUpdates')['GROUP-DNI'].switch == 'off'
+    group.currentValues.switch == 'off'
+    group.currentValues.currentlyJoinedPlayers == ''
   }
 
-  def "group membership fanout yields after its fixed group budget"() {
-    given:
-    List<SonosAppGroupDouble> additional = (0..<10).collect { Integer index ->
-      SonosAppGroupDouble child = new SonosAppGroupDouble(deviceNetworkId: "EXTRA-GROUP-${index}")
-      child.dataValues.groupCoordinatorId = 'RINCON_COORD'
-      child.dataValues.playerIds = 'RINCON_FOLLOW'
-      child
+  def "player topology attribute events never write group device membership"() {
+    given: 'the live group matches the group device'
+    appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId,
+      followersByCoordinator: ['RINCON_COORD': ['RINCON_FOLLOW']],
+      groupNamesById: ['RINCON_COORD:1': 'Downstairs']])
+    appScript.publishZgtPlayerAttributes()
+    assert group.currentValues.switch == 'on'
+    group.events.clear()
+    appScript.appMemoryMap('pendingGroupStateUpdates').clear()
+
+    when: 'a player reports a half-updated topology through its attributes'
+    coordinator.currentValues.groupPlayerIds = 'RINCON_COORD,RINCON_EXTRA'
+    coordinator.currentValues.isGroupCoordinator = 'off'
+    appScript.topologyAttributeHandler([device: coordinator, name: 'groupPlayerIds',
+      value: 'RINCON_COORD,RINCON_EXTRA'] as Event)
+    runScheduledCallbacks()
+
+    then:
+    group.events.isEmpty()
+    !appScript.appMemoryMap('pendingGroupStateUpdates').values().any { Map pending ->
+      pending.containsKey('switch') || pending.containsKey('currentlyJoinedPlayers')
     }
-    appScript.children.addAll(additional)
+  }
+
+  def "a ZGT report that only reorders the same members never turns a matching group device off"() {
+    given:
+    group.dataValues.playerIds = 'RINCON_FOLLOW,RINCON_EXTRA'
+    appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId,
+      followersByCoordinator: ['RINCON_COORD': ['RINCON_EXTRA', 'RINCON_FOLLOW']],
+      groupNamesById: ['RINCON_COORD:1': 'Downstairs']])
+    appScript.publishZgtPlayerAttributes()
+    assert group.currentValues.switch == 'on'
+    group.events.clear()
 
     when:
-    appScript.updateGroupDevices('RINCON_COORD', ['RINCON_COORD', 'RINCON_FOLLOW'])
+    appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId,
+      followersByCoordinator: ['RINCON_COORD': ['RINCON_FOLLOW', 'RINCON_EXTRA']],
+      groupNamesById: ['RINCON_COORD:1': 'Downstairs']])
+    appScript.publishZgtPlayerAttributes()
 
     then:
-    appScript.appMemoryMap('pendingGroupStateUpdates').size() == 8
-    appScript.scheduled.any { List job -> job[1] == 'continueGroupDeviceMembershipUpdate' }
-
-    when:
-    List job = appScript.scheduled.find { List item -> item[1] == 'continueGroupDeviceMembershipUpdate' }
-    appScript.continueGroupDeviceMembershipUpdate(job[2].data as Map)
-
-    then:
-    appScript.appMemoryMap('pendingGroupStateUpdates').size() == 11
+    !group.events.any { Map event -> event.name == 'switch' }
+    group.currentValues.switch == 'on'
   }
 
   def "parent app emits player and group attributes with child sendEvent"() {
@@ -3406,15 +3448,7 @@ class SonosAdvancedAppSpec extends Specification {
 
   private void putTopology(Map<String, String> groups) {
     // groups: coordinatorId -> comma-separated member ids
-    Map<String, List<Map>> byGroup = [:]
-    groups.each { String coordinatorId, String members ->
-      byGroup["GROUP-${coordinatorId}".toString()] = [
-        [name: 'groupCoordinatorId', value: coordinatorId],
-        [name: 'groupPlayerIds', value: members]
-      ]
-    }
-    appScript.putPlayerUpnpEvents([service: 'ZGT', sourceDni: coordinator.deviceNetworkId, eventsByGroupId: byGroup])
-    runScheduledCallbacks(['processUpnpNotificationCallback'])
+    reportZgt(groups, false)
   }
 
   private void groupedTopology() {
@@ -3742,10 +3776,7 @@ class SonosAdvancedAppSpec extends Specification {
     !appScript.scheduled.any { List job -> job[1] == 'recalculateVolumeStateCallback' }
 
     when: 'the extra player leaves the group'
-    appScript.putPlayerUpnpEvents([service: 'ZGT', sourceDni: coordinator.deviceNetworkId, eventsByGroupId: [
-      'GROUP-RINCON_COORD': [[name: 'groupCoordinatorId', value: 'RINCON_COORD'], [name: 'groupPlayerIds', value: 'RINCON_COORD,RINCON_FOLLOW']],
-      'GROUP-RINCON_EXTRA': [[name: 'groupCoordinatorId', value: 'RINCON_EXTRA'], [name: 'groupPlayerIds', value: 'RINCON_EXTRA']]]])
-    runScheduledCallbacks(['processUpnpNotificationCallback'])
+    putTopology(['RINCON_COORD': 'RINCON_COORD,RINCON_FOLLOW', 'RINCON_EXTRA': 'RINCON_EXTRA'])
 
     then:
     appScript.scheduled.any { List job -> job[1] == 'recalculateVolumeStateCallback' } &&
@@ -3761,6 +3792,48 @@ class SonosAdvancedAppSpec extends Specification {
     group.emittedAttributes().mute == 'muted'
     childEventsFor('DNI-RINCON_COORD').any { Map e -> e.name == 'groupVolume' && e.value == 16 }
     childEventsFor('DNI-RINCON_EXTRA').any { Map e -> e.name == 'groupVolume' && e.value == 40 }
+  }
+
+  def "a new coordinator's group volume that beats the regrouping topology is applied when the topology lands"() {
+    given: 'the extra player is a follower of the coordinator'
+    publishPreferences(true, false)
+    putTopology(['RINCON_COORD': 'RINCON_COORD,RINCON_FOLLOW,RINCON_EXTRA'])
+    settle()
+    reportGrc('RINCON_COORD', 9)
+    assert childEventsFor('DNI-RINCON_EXTRA').any { Map e -> e.name == 'groupVolume' && e.value == 9 }
+    appScript.childEvents.clear()
+
+    when: 'it leaves the group and reports its own group volume before the new topology arrives'
+    reportGrc('RINCON_EXTRA', 30)
+
+    then: 'the report is held, not applied under the old topology'
+    !childEventsFor('DNI-RINCON_EXTRA').any { Map e -> e.name == 'groupVolume' }
+    appScript.appMemoryMap('pendingGroupRenderingBySource')['RINCON_EXTRA'].groupVolume == 30
+
+    when: 'the regrouping topology arrives'
+    putTopology(['RINCON_COORD': 'RINCON_COORD,RINCON_FOLLOW', 'RINCON_EXTRA': 'RINCON_EXTRA'])
+    settle()
+
+    then:
+    childEventsFor('DNI-RINCON_EXTRA').any { Map e -> e.name == 'groupVolume' && e.value == 30 }
+    !appScript.appMemoryMap('pendingGroupRenderingBySource').containsKey('RINCON_EXTRA')
+  }
+
+  def "a group volume report from a player that stays a follower expires instead of applying later"() {
+    given:
+    putTopology(['RINCON_COORD': 'RINCON_COORD,RINCON_FOLLOW,RINCON_EXTRA'])
+    settle()
+    reportGrc('RINCON_EXTRA', 30)
+    assert appScript.appMemoryMap('pendingGroupRenderingBySource').containsKey('RINCON_EXTRA')
+
+    when:
+    Long held = appScript.appMemoryMap('pendingGroupRenderingBySource')['RINCON_EXTRA'].heldAsFollowerAt as Long
+    appScript.appMemoryMap('pendingGroupRenderingBySource')['RINCON_EXTRA'].heldAsFollowerAt = held - appScript.GRC_FOLLOWER_HOLD_MS
+    appScript.applyPendingGroupRendering()
+
+    then:
+    !appScript.appMemoryMap('pendingGroupRenderingBySource').containsKey('RINCON_EXTRA')
+    !childEventsFor('DNI-RINCON_EXTRA').any { Map e -> e.name == 'groupVolume' && e.value == 30 }
   }
 
   def "only affected group devices are republished when an unrelated player reports"() {
@@ -4339,18 +4412,14 @@ class SonosAdvancedAppSpec extends Specification {
     follower.events.isEmpty()
   }
 
-  def "pure ZGT setter stores every reporter latest wins without child calls"() {
-    given:
-    List<Map> coordinatorEvents = [[name: 'groupCoordinatorId', value: 'RINCON_COORD']]
-    List<Map> followerEvents = [[name: 'groupCoordinatorId', value: 'RINCON_FOLLOW']]
+  def "the ZGT entry point stores topology without child calls"() {
     when:
-    appScript.putZgtTopology(coordinator.deviceNetworkId, ['GROUP-1': coordinatorEvents])
-    Map stored = appScript.putZgtTopology(follower.deviceNetworkId, ['GROUP-2': followerEvents])
+    appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId,
+      followersByCoordinator: ['RINCON_COORD': ['RINCON_FOLLOW']], groupNamesById: ['RINCON_COORD:1': 'Downstairs']])
 
     then:
-    stored.keySet() == ['GROUP-2'] as Set
-    appScript.getStoredZgtEventsMap().keySet() == ['GROUP-2'] as Set
-    appScript.state.zgtLastReport.sourcePlayerDni == follower.deviceNetworkId
+    appScript.getStoredZgtEventsMap().keySet() == ['RINCON_COORD:1'] as Set
+    appScript.state.zgtLastReport.sourcePlayerDni == coordinator.deviceNetworkId
     appScript.state.zgtLastReport.observedAt > 0L
     coordinator.events.isEmpty()
     follower.events.isEmpty()
@@ -4464,7 +4533,8 @@ class SonosAdvancedAppSpec extends Specification {
     follower.events*.name as Set == ['groupMemberCount', 'groupMemberNames', 'groupPlayerIds'] as Set
     coordinator.events*.name as Set == ['groupMemberCount', 'groupMemberNames', 'groupPlayerIds'] as Set
     extra.events*.name as Set == ['groupCoordinatorId', 'groupCoordinatorName', 'groupId', 'groupMemberCount',
-      'groupMemberNames', 'groupPlayerIds', 'isGroupCoordinator', 'isGrouped'] as Set
+      'groupMemberNames', 'groupName', 'groupPlayerIds', 'isGroupCoordinator', 'isGrouped'] as Set
+    extra.currentValues.groupName == 'Downstairs'
     group.events*.name.containsAll(['currentlyJoinedPlayers', 'switch'])
     group.currentValues.currentlyJoinedPlayers == 'Living Room, Office, Kitchen'
   }
@@ -5956,27 +6026,35 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.atomicState.readyForZgt.dni == follower.deviceNetworkId
   }
 
-  def "an equal ZGT snapshot whose stored roster projection is stale repairs the roster"() {
-    given:
-    Closure<Map> payload = { Long seq -> [sourceDni: coordinator.deviceNetworkId, epoch: 1L, sequence: seq,
-      followersByCoordinator: ['RINCON_COORD': ['RINCON_FOLLOW', 'RINCON_EXTRA']], groupNamesById: ['RINCON_COORD:1': 'Downstairs']] }
-    appScript.setZgtPayload(payload(1L))
-    Map<String, List<Map>> current = appScript.getStoredZgtEventsMap()
-    assert current['RINCON_COORD:1'].find { it.name == 'groupPlayerIds' }.value == 'RINCON_COORD,RINCON_EXTRA,RINCON_FOLLOW'
+  def "membership readers derive from the accepted ZGT payload, so a leftover state copy cannot make them stale"() {
+    given: 'the retired state copy still holds an older roster on a running hub'
+    appScript.state.zgtEventsByGroupId = ['RINCON_COORD:1': [[name: 'groupCoordinatorId', value: 'RINCON_COORD'],
+      [name: 'groupPlayerIds', value: 'RINCON_COORD,RINCON_FOLLOW,RINCON_EXTRA']]]
 
-    and: 'a reverse-order commit left an older roster behind while the snapshot stayed current'
-    appScript.state.zgtEventsByGroupId = ['RINCON_COORD:1': current['RINCON_COORD:1'].collect { Map e ->
-      e.name == 'groupPlayerIds' ? [name: 'groupPlayerIds', value: 'RINCON_COORD'] : e }]
-    appScript.scheduled.clear()
-    appScript.appMemoryMap('pendingVolumeRecalculation').clear()
-
-    when:
-    appScript.setZgtPayload(payload(2L))
+    when: 'the speakers ungroup'
+    appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId,
+      followersByCoordinator: ['RINCON_COORD': [], 'RINCON_EXTRA': []],
+      groupNamesById: ['RINCON_COORD:1': 'Living Room', 'RINCON_EXTRA:2': 'Office']])
+    Map<String, String> coordinators = appScript.buildPlayerCoordinatorMap(appScript.getStoredZgtEventsMap())
 
     then:
-    appScript.getStoredZgtEventsMap()['RINCON_COORD:1'].find { it.name == 'groupPlayerIds' }.value == 'RINCON_COORD,RINCON_EXTRA,RINCON_FOLLOW'
+    coordinators['RINCON_EXTRA'] == 'RINCON_EXTRA'
+    coordinators['RINCON_COORD'] == 'RINCON_COORD'
     appScript.scheduled.any { List job -> job[1] == 'recalculateVolumeStateCallback' }
   }
+
+  def "orphan pruning removes the retired topology copy"() {
+    given:
+    appScript.state.zgtEventsByGroupId = ['G': []]
+    appScript.state.groupMembershipApplyGenerations = ['RINCON_COORD': 3L]
+
+    when:
+    Map result = appScript.pruneOrphanedAppPersistence()
+
+    then:
+    result.stateRemoved.containsAll(['zgtEventsByGroupId', 'groupMembershipApplyGenerations'])
+  }
+
 
   def "ZGT without a source player is dropped"() {
     when:
@@ -6014,6 +6092,25 @@ class SonosAdvancedAppSpec extends Specification {
     extra.currentValues.groupId == 'RINCON_EXTRA:new'
     group.currentValues.currentlyJoinedPlayers == ''
     group.currentValues.switch == 'off'
+  }
+
+  def "ZGT publication names each player's group from its own group in the report"() {
+    given:
+    coordinator.updateDataValue('name', 'Living Room')
+    follower.updateDataValue('name', 'Kitchen')
+    extra.updateDataValue('name', 'Office')
+    follower.currentValues.groupName = 'Kids Room'
+
+    when:
+    appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId,
+      followersByCoordinator: ['RINCON_COORD': ['RINCON_EXTRA'], 'RINCON_FOLLOW': []],
+      groupNamesById: ['RINCON_COORD:1': 'Downstairs', 'RINCON_FOLLOW:2': 'Kitchen']])
+    appScript.publishZgtPlayerAttributes()
+
+    then:
+    coordinator.currentValues.groupName == 'Downstairs'
+    extra.currentValues.groupName == 'Downstairs'
+    follower.currentValues.groupName == 'Kitchen'
   }
 
   def "ZGT group switch requires the configured coordinator and exact follower roster"() {
@@ -6088,17 +6185,15 @@ class SonosAdvancedAppSpec extends Specification {
     unconfigured.emittedAttributes().switch == 'off'
   }
 
-  def "GRC and AVT are not accepted by the parent ZGT notification queue"() {
+  def "ZGT, GRC and AVT are not accepted by the parent UPnP notification queue"() {
     given:
-    Map<String, List<Map>> topology = [
-      'GROUP-1': [
-        [name: 'groupCoordinatorId', value: 'RINCON_COORD'],
-        [name: 'groupPlayerIds', value: 'RINCON_COORD,RINCON_FOLLOW'],
-        [name: 'groupName', value: 'Kitchen + Kids Room']
-      ]
-    ]
-    appScript.putPlayerUpnpEvents([service: 'ZGT', sourceDni: coordinator.deviceNetworkId, eventsByGroupId: topology])
+    reportZgt(['RINCON_COORD': 'RINCON_COORD,RINCON_FOLLOW'])
     runScheduledCallbacks()
+    appScript.scheduled.clear()
+    appScript.putPlayerUpnpEvents([service: 'ZGT', sourceDni: coordinator.deviceNetworkId, eventsByGroupId: [
+      'GROUP-X': [[name: 'groupCoordinatorId', value: 'RINCON_FOLLOW'], [name: 'groupPlayerIds', value: 'RINCON_FOLLOW']]]])
+    assert appScript.scheduled.isEmpty()
+    assert appScript.buildPlayerCoordinatorMap(appScript.getStoredZgtEventsMap())['RINCON_FOLLOW'] == 'RINCON_COORD'
     coordinator.events.clear()
     follower.events.clear()
     group.events.clear()
@@ -6124,9 +6219,8 @@ class SonosAdvancedAppSpec extends Specification {
 
   void seedAvtRegistry() {
     appScript.state.groupDeviceCoordinatorsByDni = ['GROUP-DNI': 'RINCON_COORD']
-    appScript.state.zgtEventsByGroupId = ['GROUP-1': [
-      [name: 'groupCoordinatorId', value: 'RINCON_COORD'],
-      [name: 'groupPlayerIds', value: 'RINCON_COORD,RINCON_FOLLOW']]]
+    appScript.atomicState.zgtPayload = [followersByCoordinator: ['RINCON_COORD': ['RINCON_FOLLOW']],
+      groupNamesById: ['RINCON_COORD:1': 'Downstairs']]
     // The AVT path must never obtain a child device handle (handles deadlock the app gate).
     appScript.metaClass.getChildDevice = { Object dni -> throw new IllegalStateException("child handle requested for ${dni}") }
   }
@@ -6223,14 +6317,9 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.childEvents.clear()
 
     when:
-    appScript.putPlayerUpnpEvents([service: 'ZGT', sourceDni: coordinator.deviceNetworkId, eventsByGroupId: [
-      'GROUP-KITCHEN': [[name: 'groupCoordinatorId', value: 'RINCON_COORD'], [name: 'groupPlayerIds', value: 'RINCON_COORD']],
-      'GROUP-KIDS': [[name: 'groupCoordinatorId', value: 'RINCON_FOLLOW'], [name: 'groupPlayerIds', value: 'RINCON_FOLLOW']]
-    ]])
+    reportZgt(['RINCON_COORD': 'RINCON_COORD', 'RINCON_FOLLOW': 'RINCON_FOLLOW'])
     runScheduledCallbacks()
-    appScript.putPlayerUpnpEvents([service: 'ZGT', sourceDni: coordinator.deviceNetworkId, eventsByGroupId: [
-      'GROUP-1': [[name: 'groupCoordinatorId', value: 'RINCON_COORD'], [name: 'groupPlayerIds', value: 'RINCON_COORD,RINCON_FOLLOW']]
-    ]])
+    reportZgt(['RINCON_COORD': 'RINCON_COORD,RINCON_FOLLOW'])
     runScheduledCallbacks()
 
     then:
@@ -6254,19 +6343,11 @@ class SonosAdvancedAppSpec extends Specification {
 
   def "ZGT coordinator changes do not alter player AVT subscriptions"() {
     given:
-    appScript.putPlayerUpnpEvents([service: 'ZGT', sourceDni: coordinator.deviceNetworkId, eventsByGroupId: [
-      'GROUP-1': [
-        [name: 'groupCoordinatorId', value: 'RINCON_COORD'],
-        [name: 'groupPlayerIds', value: 'RINCON_COORD,RINCON_FOLLOW']
-      ]
-    ]])
+    reportZgt(['RINCON_COORD': 'RINCON_COORD,RINCON_FOLLOW'])
     runScheduledCallbacks()
 
     when:
-    appScript.putPlayerUpnpEvents([service: 'ZGT', sourceDni: coordinator.deviceNetworkId, eventsByGroupId: [
-      'GROUP-COORD': [[name: 'groupCoordinatorId', value: 'RINCON_COORD'], [name: 'groupPlayerIds', value: 'RINCON_COORD']],
-      'GROUP-FOLLOW': [[name: 'groupCoordinatorId', value: 'RINCON_FOLLOW'], [name: 'groupPlayerIds', value: 'RINCON_FOLLOW']]
-    ]])
+    reportZgt(['RINCON_COORD': 'RINCON_COORD', 'RINCON_FOLLOW': 'RINCON_FOLLOW'])
     runScheduledCallbacks()
 
     then:

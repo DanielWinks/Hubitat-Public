@@ -1744,7 +1744,6 @@ class SonosAdvPlayerSpec extends Specification {
       putPlayerUpnpEvents: { Map payload -> parentPlayerUpdates << new LinkedHashMap(payload) },
       putAvtEvents: { String rincon, List<Map> events, Object epoch, Object sequence -> parentPlayerUpdates << [kind:'avtEvents', rincon:rincon, events:new ArrayList(events)] },
       putRcEvents: { String dni, List<Map> events, Object epoch, Object sequence -> parentPlayerUpdates << [kind:'rcEvents', dni:dni, events:new ArrayList(events), epoch:epoch, sequence:sequence] },
-      putZgtTopology: { String sourceDni, Map eventsByGroupId -> parentPlayerUpdates << [kind:'zgtTopology', sourceDni:sourceDni, eventsByGroupId:new LinkedHashMap(eventsByGroupId)] },
       setZgtPayload: { Map payload -> parentPlayerUpdates << [kind:'zgtPayload', payload:new LinkedHashMap(payload)] },
       playerArrived: { String rincon, String dni, String name -> parentPlayerPresence << [kind:'arrived', rincon:rincon, dni:dni, name:name] },
       playerDeparted: { String rincon, String dni, String name -> parentPlayerPresence << [kind:'departed', rincon:rincon, dni:dni, name:name] },
@@ -1771,7 +1770,6 @@ class SonosAdvPlayerSpec extends Specification {
       putAvtEvents: { String rincon, List<Map> events, Object epoch, Object sequence -> parentPlayerUpdates << [kind:'avtEvents', rincon:rincon, events:new ArrayList(events)] },
       putRcEvents: { String dni, List<Map> events, Object epoch, Object sequence -> parentPlayerUpdates << [kind:'rcEvents', dni:dni, events:new ArrayList(events), epoch:epoch, sequence:sequence] },
       putPlayerUpnpEvents: { Map payload -> parentPlayerUpdates << new LinkedHashMap(payload) },
-      putZgtTopology: { String sourceDni, Map eventsByGroupId -> parentPlayerUpdates << [kind:'zgtTopology', sourceDni:sourceDni, eventsByGroupId:new LinkedHashMap(eventsByGroupId)] },
       setZgtPayload: { Map payload -> parentPlayerUpdates << [kind:'zgtPayload', payload:new LinkedHashMap(payload)] },
       playerPreferencesUpdated: { Map payload -> parentPlayerUpdates << [kind:'playerPreferences', payload:new LinkedHashMap(payload)] },
       playerArrived: { String rincon, String dni, String name -> parentPlayerPresence << [kind:'arrived', rincon:rincon, dni:dni, name:name] },
@@ -4692,6 +4690,30 @@ class SonosAdvPlayerSpec extends Specification {
     topology.groups.collectEntries { Map group -> [(group.groupId): group.groupName] } == [
       'G-CORA': 'Cora’s Room', 'G-ARC': 'Arc', 'G-KITCHEN': 'Kitchen'
     ]
+  }
+
+  def "live ZGT payload names only the reporting player's group with the notification group name"() {
+    given:
+    String zoneState = '<ZoneGroups>' +
+      '<ZoneGroup ID="RINCON_KIDS:1" Coordinator="RINCON_KIDS">' +
+      '<ZoneGroupMember UUID="RINCON_KIDS" ZoneName="Kids Room"/>' +
+      '</ZoneGroup>' +
+      '<ZoneGroup ID="RINCON_KITCHEN:2" Coordinator="RINCON_KITCHEN">' +
+      '<ZoneGroupMember UUID="RINCON_KITCHEN" ZoneName="Kitchen"/>' +
+      '<ZoneGroupMember UUID="RINCON_CORA" ZoneName="Cora"/>' +
+      '</ZoneGroup>' +
+      '</ZoneGroups>'
+    String escapedState = zoneState.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
+    String xml = '<propertyset><property><ZoneGroupName>Kids Room</ZoneGroupName><ZoneGroupState>' +
+      escapedState + '</ZoneGroupState></property></propertyset>'
+    driver.metaClass.getId = { -> 'RINCON_KIDS' }
+
+    when:
+    Map payload = driver.zgtParse(xml)
+
+    then:
+    payload.groupNamesById == ['RINCON_KIDS:1': 'Kids Room', 'RINCON_KITCHEN:2': 'Kitchen']
+    payload.followersByCoordinator == ['RINCON_KIDS': [], 'RINCON_KITCHEN': ['RINCON_CORA']]
   }
 
   def "ZGT notification with unrelated service properties relays parsed topology"() {

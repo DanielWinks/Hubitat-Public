@@ -4724,7 +4724,7 @@ Map<String, String> parseAlarmClockPayload(String xmlBody) {
 /** Parse a complete ZGT snapshot into coordinator followers and group names. */
 Map<String, Object> zgtParse(String xmlBody) {
   if(!isPlausibleXmlPayload(xmlBody)) { return null }
-  Map snapshot = parseZgtFullSnapshot(xmlBody)
+  Map snapshot = parseZgtFullSnapshot(xmlBody, getId())
   if(!(snapshot?.groups instanceof List)) { return null }
   return zgtPayloadFromGroups((List<Map>)snapshot.groups)
 }
@@ -4916,7 +4916,7 @@ Map<String, List<String>> parseChannelMap(String raw) {
 }
 
 @CompileStatic
-Map parseZgtFullSnapshot(String xmlString) {
+Map parseZgtFullSnapshot(String xmlString, String reporterId = null) {
   if(!isPlausibleXmlPayload(xmlString)) { return null }
   try {
     XmlSlurper parser = new XmlSlurper()
@@ -4956,7 +4956,10 @@ Map parseZgtFullSnapshot(String xmlString) {
           moreInfo: member['@MoreInfo'].toString(), secondaries: secs ]
       }
       String coordinatorName = members.find { Map it -> it.playerId == coordId }?.zoneName
-      String gname = group['@ZoneGroupName'].toString() ?: (outerName && members.any { Map it -> it.playerId } ? outerName : coordinatorName)
+      // The notification-level ZoneGroupName is the reporting player's own group name. It names only the group
+      // that contains the reporter; every other group is named by its own attribute or its coordinator.
+      Boolean reporterGroup = reporterId && members.any { Map it -> it.playerId == reporterId }
+      String gname = group['@ZoneGroupName'].toString() ?: (outerName && reporterGroup ? outerName : coordinatorName)
       if(!gname) { gname = coordinatorName }
       groups << [ groupId: gid, coordinatorId: coordId, coordinatorName: coordinatorName, groupName: gname, members: members ]
     }

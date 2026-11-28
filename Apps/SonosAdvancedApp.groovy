@@ -440,12 +440,9 @@ preferences {
   currentRepeatOneMode: 'off', currentRepeatAllMode: 'off', currentCrossfadeMode: 'off', currentShuffleMode: 'off'
 ]
 @Field static final Integer GROUP_STATE_DRAIN_MAX_ITEMS = 8
-@Field static final Integer GROUP_MEMBERSHIP_APPLY_BATCH_SIZE = 8
-@Field static final String GROUP_MEMBERSHIP_GENERATIONS_STATE_KEY = 'groupMembershipApplyGenerations'
 @Field static final String DEVICE_COMMAND_CLEAR_TIMES_STATE_KEY = 'deviceCommandClearTimes'
 @Field static final String AVT_EVENTS_BY_DNI_STATE_KEY = 'avtEventsByDni'
 @Field static final String GROUP_DEVICE_COORDINATORS_STATE_KEY = 'groupDeviceCoordinatorsByDni'
-@Field static final String ZGT_EVENTS_STATE_KEY = 'zgtEventsByGroupId'
 @Field static final String PLAYER_READINGS_STATE_KEY = 'playerReadingsByRincon'
 @Field static final String GROUP_RENDERING_STATE_KEY = 'groupRenderingByCoordinator'
 @Field static final String PENDING_GROUP_RENDERING_STATE_KEY = 'pendingGroupRenderingBySource'
@@ -490,6 +487,8 @@ preferences {
 @Field static final Integer TOPOLOGY_CHANGE_SUPPRESSION_SECONDS = 15
 @Field static final Integer GROUP_OPERATION_DEADLINE_SECONDS = 240
 @Field static final Integer GROUPING_CONTEXT_TTL_SECONDS = 15
+// How long a GroupRenderingControl report from an apparent follower waits for the topology that regroups it.
+@Field static final Long GRC_FOLLOWER_HOLD_MS = 15000L
 @Field static final Integer GROUP_OPERATION_MAX_TOPOLOGY_ATTEMPTS = 4
 @Field static final Integer GROUP_OPERATION_COMMAND_WAIT_SECONDS = 3
 @Field static final Integer GROUP_OPERATION_TOPOLOGY_COMMAND_WAIT_SECONDS = 10
@@ -520,9 +519,7 @@ preferences {
 // =============================================================================
 @Field final Set<String> ACTIVE_APP_STATE_KEYS = Collections.unmodifiableSet(new HashSet<String>([
   ZGT_LAST_REPORT_STATE_KEY,
-  GROUP_MEMBERSHIP_GENERATIONS_STATE_KEY,
   GROUP_DEVICE_COORDINATORS_STATE_KEY,
-  ZGT_EVENTS_STATE_KEY,
   GROUPING_CONTEXTS_STATE_KEY,
   LEGACY_DISCOVERY_SECONDARIES_STATE_KEY,
   PENDING_PLAYER_PROVISIONING_REQUESTS_KEY,
@@ -3897,7 +3894,7 @@ void subscribeToGroupCommandRequests() {
     subscribe(playerDevice, 'groupMemberCount', 'topologyAttributeHandler')
     subscribe(playerDevice, 'isGroupCoordinator', 'topologyAttributeHandler')
     subscribe(playerDevice, 'groupPlayerIds', 'topologyAttributeHandler')
-    // ZGT household topology now delivered via parent.putZgtTopology() (in-memory DTO) — no Current State publication or subscription
+    // ZGT household topology arrives through parent.setZgtPayload(); no Current State publication or subscription
     subscribedPlayers++
   }
   getCurrentGroupDevices().each { ChildDeviceWrapper groupDevice ->
@@ -4642,7 +4639,6 @@ void processTopologyPayload(ChildDeviceWrapper player, Map payload) {
       noteLockWait('work', workWaitStart)
       String playerDni = player?.getDeviceNetworkId()?.toString()
       if(player == null || !(payload instanceof Map)) { return }
-      updateGroupDevices(payload.coordinatorId?.toString(), normalizeGroupPlayerIds(payload.playerIds))
       Map operation = getActiveGroupOperation()
       String playerId = player.getDataValue('id')?.toString()
       if(operation != null && playerId && normalizeGroupPlayerIds(operation.requiredPlayerIds).contains(playerId)) {
@@ -8053,17 +8049,20 @@ void setZgtPayload(Map<String, Object> payload) {
       if(!acceptSequence("${payload.sourceDni}:zgt".toString(), payload.epoch, payload.sequence)) { return }
       Object previousSnapshot = atomicState[ZGT_PAYLOAD_STATE_KEY]
       recordZgtPayloadDelivery(payload.sourceDni?.toString())
+      state[ZGT_LAST_REPORT_STATE_KEY] = [sourcePlayerDni: payload.sourceDni?.toString(), observedAt: now()]
+      // This snapshot is the only topology store: every membership reader derives from it, so nothing can lag it.
       // Sonos repeats unchanged topology and reorders members between reports. Followers are sorted above, so an
-      // equal snapshot means the topology did not change: skip the store and the volume recalculation. The roster
-      // projection commits per key when an execution ends, so two reports can commit in the wrong order; the skip
-      // therefore also requires the stored projection to match, and a repeated current report repairs a stale one.
-      // Player names are resolved live, so a rename or recreated child still needs publication;
-      // changedChildAttributes makes the no-change case emit nothing.
+      // equal snapshot means the topology did not change: skip the write and the volume recalculation. Player
+      // names are resolved live, so a rename or recreated child still needs publication; changedChildAttributes
+      // makes the no-change case emit nothing.
       publish = true
-      Map<String, List<Map>> projection = buildZgtEventProjection(snapshot)
-      if(!(previousSnapshot instanceof Map && previousSnapshot == snapshot && getStoredZgtEventsMap() == projection)) {
+      if(previousSnapshot != snapshot) {
         atomicState[ZGT_PAYLOAD_STATE_KEY] = snapshot
-        membershipChanged = storeUpnpTopology([sourceDni: 'elected-subscriber', eventsByGroupId: projection])
+        Map<String, List<Map>> previous = previousSnapshot instanceof Map
+            ? buildZgtEventProjection((Map<String, Object>)previousSnapshot, false) : [:]
+        // Group membership changes move every derived group volume and mute value.
+        membershipChanged = rosterMembershipByCoordinator(previous) !=
+            rosterMembershipByCoordinator(buildZgtEventProjection(snapshot, false))
       }
     }
     if(publish) { runInMillis(1, 'publishZgtPlayerAttributes', [overwrite: true]) }
@@ -8161,7 +8160,7 @@ void recordZgtPayloadDelivery(String sourceDni) {
 }
 
 /** Convert the two-map transport into the existing internal topology event shape. */
-Map<String, List<Map>> buildZgtEventProjection(Map<String, Object> payload) {
+Map<String, List<Map>> buildZgtEventProjection(Map<String, Object> payload, Boolean includeNames = true) {
   Map<String, List<String>> followers = payload?.followersByCoordinator instanceof Map
       ? (Map<String, List<String>>)payload.followersByCoordinator : [:]
   Map<String, String> names = payload?.groupNamesById instanceof Map
@@ -8173,19 +8172,20 @@ Map<String, List<Map>> buildZgtEventProjection(Map<String, Object> payload) {
     List<String> memberIds = [coordinator]
     memberIds.addAll(ids ?: [])
     memberIds = memberIds.unique()
-    List<String> memberNames = memberIds.collect { String id -> getPlayerNameForRincon(id) }
-    String coordinatorName = getPlayerNameForRincon(coordinator)
     List<Map> events = [
       [name: 'groupCoordinatorId', value: coordinator],
-      [name: 'groupCoordinatorName', value: coordinatorName],
       [name: 'groupId', value: groupId],
       [name: 'groupMemberCount', value: memberIds.size()],
-      [name: 'groupMemberNames', value: memberNames.toString()],
       [name: 'groupPlayerIds', value: memberIds.join(',')],
       [name: 'isGroupCoordinator', value: 'on'],
-      [name: 'isGrouped', value: memberIds.size() > 1 ? 'on' : 'off'],
-      [name: 'groupName', value: names[groupId]]
+      [name: 'isGrouped', value: memberIds.size() > 1 ? 'on' : 'off']
     ]
+    if(includeNames) {
+      // Names resolve child devices, so membership-only readers (volume, routing) skip them.
+      events << [name: 'groupCoordinatorName', value: getPlayerNameForRincon(coordinator)]
+      events << [name: 'groupMemberNames', value: memberIds.collect { String id -> getPlayerNameForRincon(id) }.toString()]
+      events << [name: 'groupName', value: names[groupId]]
+    }
     projection[groupId] = events
   }
   return projection
@@ -8229,6 +8229,9 @@ void publishZgtPlayerAttributes() {
         groupId: groupId,
         groupMemberCount: members.size(),
         groupMemberNames: memberNames.toString(),
+        // The driver names each group from its own ZoneGroupName or its coordinator; a player outside any
+        // reported group is named after itself.
+        groupName: (groupId ? groupNames[groupId]?.toString() : null) ?: coordinatorName,
         groupPlayerIds: members.join(','),
         isGroupCoordinator: rincon == coordinator ? 'on' : 'off',
         isGrouped: members.size() > 1 ? 'on' : 'off'
@@ -8250,7 +8253,13 @@ Map<String, List<String>> sortedZgtFollowers(Map<String, List<String>> followers
   return sorted
 }
 
-/** Publish live membership and exact configuration status to every group child; followers must be pre-sorted. */
+/**
+ * Publish live membership and configuration status to every group child; followers must be pre-sorted. This is the
+ * only writer of a group device's switch and currentlyJoinedPlayers, so every update comes from one accepted ZGT
+ * snapshot and two sources can never disagree. A group joined additively within the last
+ * GROUPING_CONTEXT_TTL_SECONDS is on when the live group contains its configured players; otherwise the live group
+ * must match them exactly. Either way the configured coordinator must lead it.
+ */
 void publishZgtGroupAttributes(Map<String, List<String>> followersByCoordinator) {
   Map<String, String> coordinatorByPlayer = [:]
   (followersByCoordinator ?: [:]).each { String coordinator, List<String> followers ->
@@ -8277,8 +8286,12 @@ void publishZgtGroupAttributes(Map<String, List<String>> followersByCoordinator)
     if(configuredMembers.isEmpty() && configuredCoordinator) { configuredMembers = [configuredCoordinator] }
     Set<String> configuredSet = new LinkedHashSet<String>(configuredMembers)
     Set<String> activeSet = new LinkedHashSet<String>(activeMembers)
+    String groupingMode = normalizeGroupOperationMode(
+        getFreshGroupingContext(groupDevice.getDeviceNetworkId()?.toString())?.mode, GROUPING_MODE_EXPLICIT)
+    Boolean membershipSatisfied = groupingMode == GROUPING_MODE_ADDITIVE
+        ? activeSet.containsAll(configuredSet) : configuredSet == activeSet
     Boolean exactMatch = configuredCoordinator != null && activeCoordinator == configuredCoordinator &&
-        configuredSet == activeSet
+        membershipSatisfied
     List<String> memberNames = activeMembers.collect { String id ->
       ChildDeviceWrapper player = playersById[id]
       player?.getDataValue('name')?.toString() ?: player?.label?.toString() ?: id
@@ -8292,23 +8305,6 @@ void publishZgtGroupAttributes(Map<String, List<String>> followersByCoordinator)
   }
 }
 
-/** App data only (no child calls), so it is safe to run from a child entry point. */
-Map<String, List<Map>> putZgtTopology(String sourceDni, Map<String, List<Map>> eventsByGroupId) {
-  Map<String, List<Map>> stored = [:]
-  if(eventsByGroupId instanceof Map) {
-    eventsByGroupId.each { Object key, Object value ->
-      String groupId = key?.toString()
-      List<Map> events = value instanceof List ? (List<Map>)value : []
-      if(groupId && !events.isEmpty()) {
-        stored[groupId] = events.collect { Map event -> new LinkedHashMap(event) }
-      }
-    }
-  }
-  state[ZGT_EVENTS_STATE_KEY] = stored
-  state[ZGT_LAST_REPORT_STATE_KEY] = [sourcePlayerDni: sourceDni, observedAt: now()]
-  return stored
-}
-
 void playerArrived(String rincon, String dni, String name) {
   logInfo("Sonos player arrived: ${name} (${rincon}, ${dni})")
 }
@@ -8320,16 +8316,10 @@ void playerDeparted(String rincon, String dni, String name) {
 /** Accept AlarmClock/AlarmRunning notifications and process each from its own execution. AVT uses putAvtEvents. */
 void putPlayerUpnpEvents(Map payload) {
   String service = payload?.service?.toString()
-  if(service != 'ZGT' && service != 'AlarmClock' && service != 'AlarmRunning') { return }
+  // Topology arrives only through setZgtPayload, the single membership path.
+  if(service != 'AlarmClock' && service != 'AlarmRunning') { return }
   Map copy = new LinkedHashMap(payload)
   if(payload.events instanceof List) { copy.events = ((List<Map>)payload.events).collect { Map e -> new LinkedHashMap(e) } }
-  if(payload.eventsByGroupId instanceof Map) {
-    Map<String, List<Map>> groups = [:]
-    ((Map)payload.eventsByGroupId).each { Object id, Object rawEvents ->
-      if(rawEvents instanceof List) { groups[id.toString()] = ((List<Map>)rawEvents).collect { Map e -> new LinkedHashMap(e) } }
-    }
-    copy.eventsByGroupId = groups
-  }
   if(!acceptSequence("${copy.sourceDni}:${service}".toString(), copy.epoch, copy.sequence)) { return }
   runInMillis(1, 'processUpnpNotificationCallback', [overwrite: false, data: copy])
 }
@@ -8341,41 +8331,8 @@ void processUpnpNotificationCallback(Map notification) {
 
 void processUpnpNotification(Map notification) {
   String service = notification?.service?.toString()
-  if(service == 'ZGT') { processUpnpTopologyNotification(notification) }
-  else if(service == 'AlarmClock') { processAlarmClockNotification(notification) }
+  if(service == 'AlarmClock') { processAlarmClockNotification(notification) }
   else if(service == 'AlarmRunning') { processAlarmRunningNotification(notification) }
-}
-
-/** Store a topology notification and schedule volume recalculation; writes no child. */
-Boolean storeUpnpTopology(Map notification) {
-  String sourceDni = notification?.sourceDni?.toString()
-  Map<String, List<Map>> next = notification?.eventsByGroupId instanceof Map
-      ? (Map<String, List<Map>>)notification.eventsByGroupId : [:]
-  if(!sourceDni) { return false }
-  Map<String, List<Map>> previous = getStoredZgtEventsMap()
-  putZgtTopology(sourceDni, next)
-  // Group membership changes move every derived group volume and mute value.
-  return rosterMembershipByCoordinator(previous) != rosterMembershipByCoordinator(getStoredZgtEventsMap())
-}
-
-void processUpnpTopologyNotification(Map notification) {
-  String sourceDni = notification?.sourceDni?.toString()
-  Map<String, List<Map>> next = notification?.eventsByGroupId instanceof Map
-      ? (Map<String, List<Map>>)notification.eventsByGroupId : [:]
-  if(!sourceDni) { return }
-  Boolean membershipChanged = storeUpnpTopology(notification)
-  if(membershipChanged) { queueVolumeRecalculation([], [], true) }
-  next.each { String groupId, List<Map> events ->
-    String coordinatorId = events.find { Map e -> e?.name?.toString() == 'groupCoordinatorId' }?.value?.toString()
-    List<String> members = normalizeGroupPlayerIds(events.find { Map e -> e?.name?.toString() == 'groupPlayerIds' }?.value?.toString())
-    if(coordinatorId && !members.contains(coordinatorId)) { members.add(0, coordinatorId) }
-    members.unique().each { String id ->
-      List<Map> playerTopologyEvents = new ArrayList<Map>(events.collect { Map event -> new LinkedHashMap(event) })
-      playerTopologyEvents << [name: 'groupId', value: groupId]
-      playerTopologyEvents << [name: 'isGroupCoordinator', value: id == coordinatorId ? 'on' : 'off']
-      deliverUpnpEventsToPlayer(id, playerTopologyEvents)
-    }
-  }
 }
 
 /**
@@ -8701,18 +8658,6 @@ List<String> getGroupDeviceDnisForCoordinator(String coordinatorId) {
   return registry.findAll { String dni, String id -> id == coordinatorId }.keySet().toList()
 }
 
-void deliverUpnpEventsToPlayer(String rincon, List<Map> events, String artworkSourceId = null) {
-  ChildDeviceWrapper player = findPlayerBySonosId(rincon)
-  if(player == null || !events) { return }
-  List<Map> targetEvents = formatUpnpEventsForChild(events, artworkSourceId ?: rincon, player)
-  targetEvents.each { Map event ->
-    String name = event?.name?.toString()
-    if(name && event.containsKey('value') && !isPlayerAttributeDisabled(player, name)) {
-      sendParentChildEvent(player, name, event.value)
-    }
-  }
-}
-
 // =============================================================================
 // Calculated group volume and mute
 // =============================================================================
@@ -8995,18 +8940,32 @@ void recalculateVolumeState(Collection<String> changedPlayerIds, Collection<Stri
   }
 }
 
-/** Apply held GRC reports whose source topology now identifies; coordinators apply, followers are dropped. */
+/**
+ * Apply held GRC reports now that topology places their source. A source that leads its group applies. A source
+ * held while unknown that topology now shows as a follower is dropped. A source held as a follower stays held
+ * until GRC_FOLLOWER_HOLD_MS passes, because the regroup that makes it a coordinator may not have arrived yet.
+ * A follower-held report older than that is dropped even if the source now leads a group.
+ */
 void applyPendingGroupRendering() {
   Map<String, Map> pending = memoryMapCopy(PENDING_GROUP_RENDERING_STATE_KEY)
   if(pending.isEmpty()) { return }
   Map<String, String> coordinators = buildPlayerCoordinatorMap(getStoredZgtEventsMap())
-  Map<String, Map> resolved = pending.findAll { String id, Map report -> coordinators[id] != null }
+  Long currentTime = now()
+  Closure<Boolean> expired = { Map report ->
+    return report.heldAsFollowerAt != null && currentTime - (report.heldAsFollowerAt as Long) >= GRC_FOLLOWER_HOLD_MS
+  }
+  Map<String, Map> resolved = pending.findAll { String id, Map report ->
+    if(coordinators[id] == id) { return true }
+    if(coordinators[id] == null) { return false }
+    return report.heldAsFollowerAt == null || expired(report)
+  }
   if(resolved.isEmpty()) { return }
   withMemoryMap(PENDING_GROUP_RENDERING_STATE_KEY) { Map<String, Map> live ->
     resolved.keySet().each { String id -> live.remove(id) }
   }
   resolved.each { String id, Map report ->
-    if(coordinators[id] == id) { applyDirectGroupRendering(id, report) }
+    // A report held as a follower past the hold window is stale; its volume may predate the regroup.
+    if(coordinators[id] == id && !expired(report)) { applyDirectGroupRendering(id, report) }
   }
 }
 
@@ -9016,8 +8975,9 @@ Map<String, Map> getGroupRenderingMap() {
 
 /**
  * Apply a coordinator's GroupRenderingControl report to every player in its live group and to the group
- * devices that follow that live group. Followers never receive GRC; one that does is ignored so the
- * coordinator's report stays authoritative. Reports are cached for replay to later followers.
+ * devices that follow that live group. A report from a player topology does not show leading a group is held
+ * (see applyPendingGroupRendering) so the coordinator's report stays authoritative. Reports are cached for replay
+ * to later followers.
  */
 void applyDirectGroupRendering(String sourceId, Map args) {
   Map<String, Object> attributes = [:]
@@ -9041,7 +9001,16 @@ void applyDirectGroupRendering(String sourceId, Map args) {
     return
   }
   if(coordinators[sourceId] != sourceId) {
-    logDebug("Ignoring GroupRenderingControl from ${sourceId}; topology reports coordinator=${coordinators[sourceId]}")
+    // A player that just left a group reports its new group's volume before the regrouping topology arrives.
+    // Hold the latest report briefly so the topology change can apply it; one that stays a follower expires.
+    withMemoryMap(PENDING_GROUP_RENDERING_STATE_KEY) { Map<String, Map> pending ->
+      Map held = new LinkedHashMap(pending[sourceId] instanceof Map ? (Map)pending[sourceId] : [:])
+      if(volume != null) { held.groupVolume = volume }
+      if(mute != null) { held.groupMute = mute }
+      held.heldAsFollowerAt = now()
+      pending[sourceId] = held
+    }
+    logDebug("Holding GroupRenderingControl from ${sourceId}; topology reports coordinator=${coordinators[sourceId]}")
     return
   }
   withMemoryMap(GROUP_RENDERING_STATE_KEY) { Map<String, Map> cache ->
@@ -9088,13 +9057,6 @@ Boolean isPlayerAttributeDisabledByDni(String dni, String attributeName) {
 Map<String, Object> getPreferenceSnapshotByDni(String stateKey, String dni) {
   Map snapshots = atomicState[stateKey] instanceof Map ? (Map)atomicState[stateKey] : [:]
   return snapshots[dni] instanceof Map ? (Map<String, Object>)snapshots[dni] : [:]
-}
-
-/** Apply the artwork display preference and Hubitat image markup at the parent fanout boundary. */
-List<Map> formatUpnpEventsForChild(List<Map> events, String artworkSourceId, ChildDeviceWrapper target) {
-  if(target == null) { return formatUpnpEventsForDni(events, artworkSourceId, null, false) }
-  return formatUpnpEventsForDni(events, artworkSourceId, target.getDeviceNetworkId()?.toString(),
-      target.getDataValue('id') == null)
 }
 
 /** Preferences come from the app-held DNI snapshots, so this never needs a child device handle. */
@@ -9211,12 +9173,6 @@ List<String> parseConcatenatedAlbumArtUrls(String value) {
   return urls
 }
 
-void sendParentChildEvent(ChildDeviceWrapper child, String name, Object value) {
-  if(child == null || !name || value == null) { return }
-  try { child.sendEvent(name: name, value: value) }
-  catch(Exception e) { logWarn("Could not send ${name} to ${child.getDeviceNetworkId()}: ${e.message}") }
-}
-
 Map<String, String> buildPlayerCoordinatorMap(Map<String, List<Map>> topology) {
   Map<String, String> coordinators = [:]
   (topology ?: [:]).each { String groupId, List<Map> events ->
@@ -9230,22 +9186,21 @@ Map<String, String> buildPlayerCoordinatorMap(Map<String, List<Map>> topology) {
   return coordinators
 }
 
-List<Map> getStoredZgtEvents(String groupId) {
-  Map<String, List<Map>> snapshots = state[ZGT_EVENTS_STATE_KEY] instanceof Map
-      ? (Map<String, List<Map>>)state[ZGT_EVENTS_STATE_KEY] : [:]
-  List<Map> stored = snapshots[groupId?.toString()] as List<Map>
-  return stored != null ? new ArrayList<Map>(stored) : []
-}
-
+/**
+ * Live group membership, derived from the latest accepted ZGT payload. That payload is the only topology store, so a
+ * reader can never see membership older than what publishZgtPlayerAttributes delivered. Names are left out; readers
+ * that need them call buildZgtEventProjection with names.
+ */
 Map<String, List<Map>> getStoredZgtEventsMap() {
-  return state[ZGT_EVENTS_STATE_KEY] instanceof Map
-      ? new LinkedHashMap<String, List<Map>>((Map<String, List<Map>>)state[ZGT_EVENTS_STATE_KEY]) : [:]
+  Object payload = atomicState[ZGT_PAYLOAD_STATE_KEY]
+  return payload instanceof Map ? buildZgtEventProjection((Map<String, Object>)payload, false) : [:]
 }
 
 Map getCurrentReceivedZgtTopology() {
   // Reads the app's own ZGT events store (the driver keeps no topology copy).
   try {
-    Map<String, List<Map>> stored = getStoredZgtEventsMap()
+    Object payload = atomicState[ZGT_PAYLOAD_STATE_KEY]
+    Map<String, List<Map>> stored = payload instanceof Map ? buildZgtEventProjection((Map<String, Object>)payload) : [:]
     if(stored.isEmpty()) { return [:] }
     Map report = state[ZGT_LAST_REPORT_STATE_KEY] instanceof Map
         ? (Map)state[ZGT_LAST_REPORT_STATE_KEY] : [:]
@@ -9786,7 +9741,7 @@ void executeGroupMuteCommand(ChildDeviceWrapper coordinator, List<ChildDeviceWra
   }
 }
 
-/** The coordinator's current playback attributes as a group device mirrors them (plus joined-player names). */
+/** The coordinator's current playback attributes as a group device mirrors them. */
 Map<String, Object> buildGroupPlaybackAttributes(ChildDeviceWrapper groupDevice, ChildDeviceWrapper coordinator) {
   Map<String, Object> attributes = [:]
   ['status', 'transportStatus', 'trackData', 'trackDescription', 'currentTrackDuration',
@@ -9814,11 +9769,7 @@ Map<String, Object> buildGroupPlaybackAttributes(ChildDeviceWrapper groupDevice,
     attributes.albumArtMedium = 'Disabled in Preferences'
     attributes.albumArtLarge = 'Disabled in Preferences'
   }
-
-  Object memberNames = coordinator.currentValue('groupMemberNames', true)
-  if(memberNames != null) {
-    attributes.currentlyJoinedPlayers = memberNames.toString().replaceAll(/^\[|\]$/, '').trim()
-  }
+  // Membership (switch, currentlyJoinedPlayers) is published only by publishZgtGroupAttributes.
   return attributes
 }
 
@@ -9935,26 +9886,6 @@ List<ChildDeviceWrapper> getGroupDevicesForCoordinator(String coordinatorId) {
   return result
 }
 
-/**
- * Single-pass partition of all child devices into group devices (for a coordinator)
- * and a RINCON lookup map (for player name resolution).
- * Returns [groupDevices: List<ChildDeviceWrapper>, rinconMap: Map<String, ChildDeviceWrapper>]
- * NOT @CompileStatic — requires dynamic access to app.getChildDevices().
- */
-Map getGroupDevicesAndRinconMap(String coordinatorId) {
-  List<ChildDeviceWrapper> groupsForCoord = []
-  Map<String, ChildDeviceWrapper> rinconMap = [:]
-  app.getChildDevices().each { child ->
-    String id = child.getDataValue('id')
-    if(id) {
-      rinconMap[id] = child
-    } else if(child.getDataValue('groupCoordinatorId') == coordinatorId) {
-      groupsForCoord.add(child)
-    }
-  }
-  return [groupDevices: groupsForCoord, rinconMap: rinconMap]
-}
-
 List<String> getAllPlayersForGroupDevice(DeviceWrapper device) {
   Map configuredGroup = getConfiguredGroupDefinition(device)
   String coordinatorId = device.getDataValue('groupCoordinatorId') as String ?: configuredGroup.groupCoordinatorId as String
@@ -10016,83 +9947,6 @@ String unEscapeMetaData(String text) {
 // =============================================================================
 // Component Methods for Child Event Processing
 // =============================================================================
-void updateGroupDevices(String coordinatorId, List<String> playersInGroup) {
-  timedExecution('updateGroupDevices') {
-    logDebug('updateGroupDevices')
-    if(!coordinatorId || !playersInGroup) {
-      return
-    }
-    // Single pass over all children: partition into group devices (for this coordinator)
-    // and a RINCON lookup map (for player name resolution). Avoids two separate getChildDevices() calls.
-    Map partitioned = getGroupDevicesAndRinconMap(coordinatorId)
-    List<ChildDeviceWrapper> groupsForCoord = (List<ChildDeviceWrapper>)partitioned['groupDevices']
-    Map<String, ChildDeviceWrapper> rinconMap = (Map<String, ChildDeviceWrapper>)partitioned['rinconMap']
-    List<String> groupDnis = groupsForCoord.collect { ChildDeviceWrapper gd -> gd.getDeviceNetworkId() }
-    logDebug("updateGroupDevices: coordinator=${coordinatorId}, players=${playersInGroup}, matchingGroups=${groupDnis}")
-    Map<String, String> playerNames = [:]
-    rinconMap.each { String id, ChildDeviceWrapper player ->
-      playerNames[id] = player.getDataValue('name')?.toString() ?: id
-    }
-    ChildDeviceWrapper callerDevice = rinconMap[coordinatorId]
-    Boolean isCallerActualCoordinator = isSonosCoordinator(callerDevice)
-    Map<String, Long> generations = state[GROUP_MEMBERSHIP_GENERATIONS_STATE_KEY] instanceof Map
-        ? (Map<String, Long>)state[GROUP_MEMBERSHIP_GENERATIONS_STATE_KEY] : [:]
-    Long generation = ((generations[coordinatorId] ?: 0L) as Long) + 1L
-    generations[coordinatorId] = generation
-    state[GROUP_MEMBERSHIP_GENERATIONS_STATE_KEY] = generations
-    applyGroupDeviceMembershipBatch(coordinatorId, new ArrayList<String>(playersInGroup), groupDnis,
-        playerNames, isCallerActualCoordinator, generation, 0)
-  }
-}
-
-/** Apply membership to a bounded number of group devices per invocation. */
-void applyGroupDeviceMembershipBatch(String coordinatorId, List<String> playersInGroup,
-    List<String> groupDnis, Map<String, String> playerNames, Boolean isCallerActualCoordinator,
-    Long generation, Integer cursor) {
-  Map<String, Long> generations = state[GROUP_MEMBERSHIP_GENERATIONS_STATE_KEY] instanceof Map
-      ? (Map<String, Long>)state[GROUP_MEMBERSHIP_GENERATIONS_STATE_KEY] : [:]
-  if(((generations[coordinatorId] ?: 0L) as Long) != generation) { return }
-  List<String> joinedPlayerNames = playersInGroup.collect { String rincon -> playerNames[rincon] ?: rincon }
-  String joinedPlayersValue = joinedPlayerNames.join(', ')
-  ChildDeviceWrapper callerDevice = getCurrentPlayerDevices().find { ChildDeviceWrapper player ->
-    player.getDataValue('id') == coordinatorId
-  }
-  Integer end = Math.min(groupDnis.size(), cursor + GROUP_MEMBERSHIP_APPLY_BATCH_SIZE)
-  while(cursor < end) {
-    String groupDni = groupDnis[cursor++]
-    ChildDeviceWrapper gd = getChildDevice(groupDni)
-    if(gd == null) { continue }
-    Boolean wasActive = gd.currentValue('switch', true) == 'on'
-    HashSet<String> configuredPlayers = new HashSet<String>(getAllPlayersForGroupDevice(gd))
-    HashSet<String> observedPlayers = new HashSet<String>(normalizeGroupPlayerIds(playersInGroup))
-    String rememberedMode = getFreshGroupingContext(gd.getDeviceNetworkId())?.mode as String
-    String groupingMode = normalizeGroupOperationMode(rememberedMode, GROUPING_MODE_EXPLICIT)
-    Boolean membershipSatisfied = groupingMode == GROUPING_MODE_EXPLICIT
-        ? configuredPlayers.equals(observedPlayers)
-        : observedPlayers.containsAll(configuredPlayers)
-    Boolean shouldBeActive = membershipSatisfied && isCallerActualCoordinator
-    Map<String, Object> attributes = new LinkedHashMap<String, Object>()
-    attributes['switch'] = shouldBeActive ? 'on' : 'off'
-    attributes['currentlyJoinedPlayers'] = joinedPlayersValue
-    queueGroupDeviceState(gd.getDeviceNetworkId(), attributes)
-  }
-  if(cursor < groupDnis.size()) {
-    runIn(1, 'continueGroupDeviceMembershipUpdate', [overwrite: false, data: [
-      coordinatorId: coordinatorId, playersInGroup: playersInGroup, groupDnis: groupDnis,
-      playerNames: playerNames, isCallerActualCoordinator: isCallerActualCoordinator,
-      generation: generation, cursor: cursor]])
-  }
-}
-
-void continueGroupDeviceMembershipUpdate(Map data = [:]) {
-  applyGroupDeviceMembershipBatch(data.coordinatorId?.toString(),
-      data.playersInGroup instanceof List ? (List<String>)data.playersInGroup : [],
-      data.groupDnis instanceof List ? (List<String>)data.groupDnis : [],
-      data.playerNames instanceof Map ? (Map<String, String>)data.playerNames : [:],
-      data.isCallerActualCoordinator == true, (data.generation ?: 0L) as Long,
-      (data.cursor ?: 0) as Integer)
-}
-
 void queueGroupDeviceState(String groupDni, Map attributes) {
   if(!groupDni || !attributes || attributes.isEmpty()) {
     return
