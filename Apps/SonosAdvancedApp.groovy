@@ -382,6 +382,18 @@ preferences {
 @Field static final Long STARTUP_PLAYER_BUSY_POLL_MS = 5000L
 @Field static final Long STARTUP_PLAYER_HARD_LIMIT_MS = 90000L
 @Field static final Long STARTUP_CATALOG_TIMEOUT_MS = 30000L
+// The sequencer actions each stage handles. Any other queued callback that arrives in that stage does nothing, so
+// a burst of check-in callbacks cannot re-run a stage handler.
+@Field static final Map<String, List<String>> STARTUP_STAGE_ACTIONS = [
+  settle: ['start', 'lagReady'],
+  collect: ['start', 'request', 'collect', 'collectQuiet', 'collectCap'],
+  elect: ['collectComplete'],
+  zgt: ['ack'],
+  playerLag: ['lagReady'],
+  player: ['ack'],
+  catalogs: ['ack'],
+  opening: ['open']
+].asImmutable()
 @Field static final List<String> GROUP_VOLUME_ATTRIBUTES = ['volume', 'groupVolume', 'mute', 'groupMute'].asImmutable()
 // Re-election asks go to one player at a time; the next is asked only while nobody holds the election.
 @Field static final Long ZGT_REELECTION_STAGGER_MS = 400L
@@ -753,7 +765,7 @@ Object timedExecution(String name, Closure body) {
   finally {
     Long elapsed = Math.max(0L, now() - startedAt)
     reportSlowExecution(name, startedAt)
-    recordStartupExecution(elapsed)
+    recordStartupExecution(name, elapsed)
   }
 }
 
@@ -1798,7 +1810,7 @@ Map newPlayerStartupSession(String reason, Boolean boot, Map previous = null) {
   // check in, and the session must still reach Open.
   Long collectStartedAt = boot ? null : startedAt
   return [token: UUID.randomUUID().toString(), reason: reason, kind: boot ? 'boot' : 'short',
-    forceElectionReset: boot == true, electionResetDone: false,
+    forceElectionReset: boot == true, electionResetDone: false, electionClaimed: false, openClaimed: false,
     stage: boot ? 'settle' : 'collect', status: 'running', startedAt: startedAt,
     stageStartedAt: startedAt, stageTimings: [:], expectedDnis: [], registered: registered,
     collectStartedAt: collectStartedAt, collectQuietAt: collectStartedAt, collectQuietJobAt: null,
@@ -1809,26 +1821,51 @@ Map newPlayerStartupSession(String reason, Boolean boot, Map previous = null) {
     skippedPlayers: [], catalogRequestSent: false, catalogStartedAt: null,
     zgt: [candidateDni: null, revision: null, candidates: [], tried: [], failures: 0, payloadCount: 0,
       lastPayloadAt: null, quiet: false, ack: null, skippedElection: false, available: false],
-    counters: [recalculateVolumeRuns: 0, notifyCounts: [:], appExecutionMs: 0]]
+    counters: [recalculateVolumeRuns: 0, notifyCounts: [:], timedByMethod: [:]]]
 }
 
 /** Open or promote a startup session outside a child entry point. */
 void beginPlayerStartupSession(String reason, Boolean boot = false) {
   String token = null
+  Boolean created = false
+  Boolean promoteToSettle = false
+  String keptStage = null
+  Long uptimeSeconds = getHubUptimeSeconds()
+  Long bootStartedAt = uptimeSeconds > 0L ? now() - (uptimeSeconds * 1000L) : now() + 1L
   synchronized(appLock('startup')) {
     Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
         ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
-    if(current != null && current.status == 'running' && boot != true) { return }
-    if(current != null && current.status == 'running' && boot == true && current.kind == 'boot') {
-      current.forceElectionReset = true
-      token = current.token?.toString()
+    Boolean running = current != null && current.status == 'running'
+    Boolean fromThisBoot = current != null && current.startedAt instanceof Number &&
+        ((Number)current.startedAt).longValue() >= bootStartedAt
+    if(running && boot != true) { return }
+    if(boot == true && fromThisBoot) {
+      // Players checked in before systemStart arrived, so this boot already has a session. Keep its progress.
+      keptStage = current.stage?.toString()
+      if(running && keptStage in ['settle', 'collect']) {
+        current.kind = 'boot'
+        current.forceElectionReset = true
+        token = current.token?.toString()
+        promoteToSettle = keptStage == 'collect'
+      }
     } else {
-      Map created = newPlayerStartupSession(reason, boot, current?.status == 'running' ? current : null)
-      appMemory().put(PLAYER_STARTUP_SESSION_MEMORY_KEY, created)
-      token = created.token?.toString()
+      Map session = newPlayerStartupSession(reason, boot, running ? current : null)
+      appMemory().put(PLAYER_STARTUP_SESSION_MEMORY_KEY, session)
+      token = session.token?.toString()
+      created = true
     }
   }
+  if(keptStage != null && token == null) {
+    logDebug("Keeping this boot's player startup session (stage ${keptStage}); ${reason} does not restart it")
+    return
+  }
   if(!token) { return }
+  if(promoteToSettle) {
+    startupTransitionStage(token, 'settle')
+    startupScheduleLagProbe(token)
+    return
+  }
+  if(!created) { return }
   unschedule('recalculateVolumeStateCallback')
   withMemoryMap(PENDING_VOLUME_RECALC_MEMORY_KEY) { Map<String, Map> pending ->
     Map request = pending['request']
@@ -1885,6 +1922,10 @@ void startupAdmitLatePlayer(Map session, String dni) {
 
 /** First child entry point: record the check-in, then let a callback advance the sequencer. */
 void playerInitRequested(String dni, String reason) {
+  timedExecution('playerInitRequested') { playerInitRequestedBody(dni, reason) }
+}
+
+void playerInitRequestedBody(String dni, String reason) {
   if(!dni) { return }
   String token = null
   Boolean dropManual = false
@@ -1930,6 +1971,10 @@ void playerInitRequested(String dni, String reason) {
 
 /** Second child entry point: record the ack and let a new execution decide what runs next. */
 void playerStartupPhaseComplete(String dni, String phase, String token, Boolean degraded) {
+  timedExecution('playerStartupPhaseComplete') { playerStartupPhaseCompleteBody(dni, phase, token, degraded) }
+}
+
+void playerStartupPhaseCompleteBody(String dni, String phase, String token, Boolean degraded) {
   if(!dni || !phase || !token) { return }
   Boolean accepted = false
   synchronized(appLock('startup')) {
@@ -1957,6 +2002,10 @@ void playerStartupPhaseComplete(String dni, String phase, String token, Boolean 
 
 /** Read-only startup status for the driver's 120-second fallback. */
 String playerStartupStatus(String dni) {
+  return (String)timedExecution('playerStartupStatus') { playerStartupStatusBody(dni) }
+}
+
+String playerStartupStatusBody(String dni) {
   if(!dni) { return 'unknown' }
   synchronized(appLock('startup')) {
     Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
@@ -1975,6 +2024,10 @@ String playerStartupStatus(String dni) {
 
 /** Record one measured UPnP notification while a startup session is active. */
 void playerNotifyObserved(String dni, String service, Object epoch, Object sequence) {
+  timedExecution('playerNotifyObserved') { playerNotifyObservedBody(dni, service, epoch, sequence) }
+}
+
+void playerNotifyObservedBody(String dni, String service, Object epoch, Object sequence) {
   if(!dni || !service) { return }
   recordStartupNotify(service)
 }
@@ -1997,6 +2050,11 @@ Map copyPlayerStartupSession(Map current) {
   if(current.counters instanceof Map) {
     Map counters = new LinkedHashMap((Map)current.counters)
     if(counters.notifyCounts instanceof Map) { counters.notifyCounts = new LinkedHashMap((Map)counters.notifyCounts) }
+    if(counters.timedByMethod instanceof Map) {
+      Map<String, Map> byMethod = [:]
+      ((Map<String, Map>)counters.timedByMethod).each { String key, Map value -> byMethod[key] = new LinkedHashMap(value) }
+      counters.timedByMethod = byMethod
+    }
     copy.counters = counters
   }
   ['expectedDnis', 'participants', 'playerQueue', 'degradedPlayers', 'skippedPlayers', 'lagSamples'].each { String key ->
@@ -2040,8 +2098,9 @@ void recordStartupNotify(String service) {
   }
 }
 
-void recordStartupExecution(Long elapsedMs) {
-  if(elapsedMs == null || elapsedMs <= 0L) { return }
+/** Count each timed method during a session. Timed methods can nest, so these figures must not be summed. Sub-millisecond runs are skipped to avoid taking the lock for them. */
+void recordStartupExecution(String name, Long elapsedMs) {
+  if(!name || elapsedMs == null || elapsedMs <= 0L) { return }
   Map observed = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
       ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
   if(observed == null || observed.status != 'running') { return }
@@ -2050,7 +2109,12 @@ void recordStartupExecution(Long elapsedMs) {
         ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
     if(session == null || session.status != 'running') { return }
     Map counters = (Map)session.counters
-    counters.appExecutionMs = ((counters.appExecutionMs ?: 0L) as Long) + elapsedMs
+    Map<String, Map> byMethod = counters.timedByMethod instanceof Map ? (Map<String, Map>)counters.timedByMethod : [:]
+    Map entry = byMethod[name] ?: [count: 0, ms: 0L]
+    entry.count = ((entry.count ?: 0) as Integer) + 1
+    entry.ms = ((entry.ms ?: 0L) as Long) + elapsedMs
+    byMethod[name] = entry
+    counters.timedByMethod = byMethod
   }
 }
 
@@ -2074,11 +2138,27 @@ Long getHubUptimeSeconds() {
   }
 }
 
-void startupTransitionStage(String token, String nextStage) {
+/**
+ * Claim a one-time step of the running session. Several queued callbacks can reach the same step at once; only
+ * the first caller that finds the flag unset gets true.
+ */
+Boolean startupClaimOnce(String token, String flag) {
+  if(!token || !flag) { return false }
   synchronized(appLock('startup')) {
     Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
         ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
-    if(session == null || session.status != 'running' || session.token?.toString() != token || session.stage == nextStage) { return }
+    if(session == null || session.status != 'running' || session.token?.toString() != token) { return false }
+    if(session[flag] == true) { return false }
+    session[flag] = true
+    return true
+  }
+}
+
+Boolean startupTransitionStage(String token, String nextStage) {
+  synchronized(appLock('startup')) {
+    Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(session == null || session.status != 'running' || session.token?.toString() != token || session.stage == nextStage) { return false }
     Long nowMs = now()
     String previous = session.stage?.toString()
     Map<String, Long> timings = session.stageTimings instanceof Map ? (Map<String, Long>)session.stageTimings : [:]
@@ -2098,6 +2178,7 @@ void startupTransitionStage(String token, String nextStage) {
       session.collectQuietJobAt = null
       session.collectCapJobAt = null
     }
+    return true
   }
 }
 
@@ -2106,18 +2187,17 @@ void startupScheduleLagProbe(String token) {
 }
 
 void startupSequencerCallback(Map data = [:]) {
+  timedExecution('startupSequencerCallback') { startupSequencerCallbackBody(data) }
+}
+
+void startupSequencerCallbackBody(Map data) {
   String token = data?.token?.toString()
   if(!token) { return }
   Map session = playerStartupSessionSnapshot()
   if(session == null || session.status != 'running' || session.token?.toString() != token) { return }
 
   if(session.electionResetDone != true && (session.forceElectionReset == true || getHubUptimeSeconds() < 60L)) {
-    resetZgtElectionAfterStart()
-    synchronized(appLock('startup')) {
-      Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
-          ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
-      if(current?.token?.toString() == token) { current.electionResetDone = true }
-    }
+    if(startupClaimOnce(token, 'electionResetDone')) { resetZgtElectionAfterStart() }
     session = playerStartupSessionSnapshot()
     if(session == null || session.token?.toString() != token) { return }
   }
@@ -2133,6 +2213,14 @@ void startupSequencerCallback(Map data = [:]) {
     }
     startupTransitionStage(token, 'settle')
     startupScheduleLagProbe(token)
+    return
+  }
+
+  String stage = session.stage?.toString()
+  String action = data?.action?.toString()
+  List<String> allowedActions = STARTUP_STAGE_ACTIONS[stage] ?: []
+  if(!allowedActions.contains(action)) {
+    logDebug("Ignoring startup callback action ${action ?: 'none'} in stage ${stage ?: 'none'}")
     return
   }
 
@@ -2226,6 +2314,10 @@ void startupCollectPlayers(String token, String action) {
 }
 
 void startupLagProbe(Map data = [:]) {
+  timedExecution('startupLagProbe') { startupLagProbeBody(data) }
+}
+
+void startupLagProbeBody(Map data) {
   String token = data?.token?.toString()
   if(!token || data?.scheduledAt == null) { return }
   Long lagMs = Math.max(0L, now() - (data.scheduledAt as Long))
@@ -2266,6 +2358,7 @@ void startupLagProbe(Map data = [:]) {
 
 /** Select a checked-in, mains-powered owner, or retain the live owner for a short session. */
 void startupRunElection(String token) {
+  if(!startupClaimOnce(token, 'electionClaimed')) { return }
   Map session = playerStartupSessionSnapshot()
   if(session == null || session.token?.toString() != token) { return }
 
@@ -2461,6 +2554,10 @@ void startupReleaseZgtOwner(String dni, Long revision) {
 
 /** A valid ZGT report restarts this replaceable quiet timer after it is stored in app memory. */
 void startupZgtPayloadCallback(Map data = [:]) {
+  timedExecution('startupZgtPayloadCallback') { startupZgtPayloadCallbackBody(data) }
+}
+
+void startupZgtPayloadCallbackBody(Map data) {
   String token = data?.token?.toString()
   Long revision = data?.revision != null ? (data.revision as Long) : null
   Map session = playerStartupSessionSnapshot()
@@ -2472,6 +2569,10 @@ void startupZgtPayloadCallback(Map data = [:]) {
 }
 
 void startupZgtQuietTimeout(Map data = [:]) {
+  timedExecution('startupZgtQuietTimeout') { startupZgtQuietTimeoutBody(data) }
+}
+
+void startupZgtQuietTimeoutBody(Map data) {
   String token = data?.token?.toString()
   Long revision = data?.revision != null ? (data.revision as Long) : null
   Map session = playerStartupSessionSnapshot()
@@ -2498,6 +2599,10 @@ void startupZgtQuietTimeout(Map data = [:]) {
 }
 
 void startupZgtTimeout(Map data = [:]) {
+  timedExecution('startupZgtTimeout') { startupZgtTimeoutBody(data) }
+}
+
+void startupZgtTimeoutBody(Map data) {
   String token = data?.token?.toString()
   Long revision = data?.revision != null ? (data.revision as Long) : null
   Map session = playerStartupSessionSnapshot()
@@ -2730,6 +2835,10 @@ void startupHandlePlayerAck(String token) {
 }
 
 void startupPlayerAckTimeout(Map data = [:]) {
+  timedExecution('startupPlayerAckTimeout') { startupPlayerAckTimeoutBody(data) }
+}
+
+void startupPlayerAckTimeoutBody(Map data) {
   String token = data?.token?.toString()
   String dni = data?.dni?.toString()
   Map session = playerStartupSessionSnapshot()
@@ -2844,6 +2953,10 @@ void startupHandleCatalogStage(String token) {
 }
 
 void startupCatalogTimeout(Map data = [:]) {
+  timedExecution('startupCatalogTimeout') { startupCatalogTimeoutBody(data) }
+}
+
+void startupCatalogTimeoutBody(Map data) {
   String token = data?.token?.toString()
   Map session = playerStartupSessionSnapshot()
   if(!token || session == null || session.status != 'running' || session.stage != 'catalogs' ||
@@ -2853,9 +2966,10 @@ void startupCatalogTimeout(Map data = [:]) {
 }
 
 void startupOpenAfterCatalogs(String token, Boolean degraded) {
+  // The catalog ack and its timeout can both get here; only the caller that moves the stage schedules Open.
+  if(!startupTransitionStage(token, 'opening')) { return }
   if(degraded == true) { logWarn('Opening startup after degraded catalog refresh') }
   unschedule('startupCatalogTimeout')
-  startupTransitionStage(token, 'opening')
   runInMillis(1, 'startupSequencerCallback', [data: [token: token, action: 'open'], overwrite: false])
 }
 
@@ -2863,6 +2977,7 @@ void startupOpenAfterCatalogs(String token, Boolean degraded) {
 void startupOpenSession(String token) {
   Map session = playerStartupSessionSnapshot()
   if(session == null || session.status != 'running' || session.stage != 'opening' || session.token?.toString() != token) { return }
+  if(!startupClaimOnce(token, 'openClaimed')) { return }
   unschedule('startupLagProbe')
   unschedule('startupZgtTimeout')
   unschedule('startupZgtQuietTimeout')
@@ -2971,6 +3086,18 @@ Long startupPercentile(List<Long> samples, Integer percentile) {
   return sorted[index]
 }
 
+/** The methods with the most timed milliseconds, largest first, as [name: [count:, ms:]]. */
+Map<String, Map> startupTopTimedMethods(Map byMethod, Integer limit) {
+  Map<String, Map> top = [:]
+  if(!(byMethod instanceof Map)) { return top }
+  List<Map.Entry> entries = new ArrayList<Map.Entry>(((Map)byMethod).entrySet())
+  entries.sort { Map.Entry left, Map.Entry right ->
+    (((Map)right.value).ms as Long) <=> (((Map)left.value).ms as Long)
+  }
+  entries.take(limit).each { Map.Entry entry -> top[entry.key.toString()] = (Map)entry.value }
+  return top
+}
+
 void startupLogSummary(String token) {
   Map session = playerStartupSessionSnapshot()
   if(session == null || session.token?.toString() != token) { return }
@@ -2984,7 +3111,7 @@ void startupLogSummary(String token) {
     skippedPlayers: session.skippedPlayers ?: [],
     recalculateVolumeRuns: ((Map)session.counters).recalculateVolumeRuns ?: 0,
     notifyCounts: ((Map)session.counters).notifyCounts ?: [:],
-    appExecutionMs: ((Map)session.counters).appExecutionMs ?: 0L]
+    timedByMethod: startupTopTimedMethods((Map)((Map)session.counters).timedByMethod, 10)]
   logInfo("Deferred startup summary: ${JsonOutput.toJson(summary)}")
 }
 

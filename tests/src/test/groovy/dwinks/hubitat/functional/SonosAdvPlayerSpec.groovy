@@ -447,6 +447,49 @@ class SonosAdvPlayerSpec extends Specification {
     acknowledgements.last() == [dni: 'SONOS-TEST-DNI', phase: 'catalogs', token: 'catalog-failed-token', degraded: true]
   }
 
+  def "a catalog change during the startup browse makes the owner browse again and ack without degradation"() {
+    given:
+    driver.runtimeState.catalogRefreshOwner = true
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    List<Map> acknowledgements = []
+    driver.metaClass.getParent = { -> new Expando(
+      playerStartupPhaseComplete: { String dni, String phase, String token, Boolean degraded ->
+        acknowledgements << [dni: dni, phase: phase, token: token, degraded: degraded]
+      },
+      putCatalogSnapshot: { String dni, String type, List<Map> records -> }
+    ) }
+    driver.metaClass.subscribeToContentDirectory = { String token, String phase ->
+      driver.settleStartupWork(phase, token, 'subscribe:contentDirectory', false)
+    }
+
+    when: 'the startup browse is in flight and a ContentDirectory NOTIFY changes the catalog and asks again'
+    driver.startupRefreshCatalogs('rebrowse-token')
+    Map firstFavorites = driver.asyncCalls.find { Map request -> request.cb == 'favoritesBrowseCallback' }
+    driver.invalidateCatalog('favorites')
+    driver.browseFavorites(true)
+
+    then: 'the second request waits on the browse in flight instead of settling as degraded'
+    acknowledgements.isEmpty()
+    driver.asyncCalls.count { Map request -> request.cb == 'favoritesBrowseCallback' } == 1
+
+    when: 'the in-flight browse answers for the old catalog'
+    driver.favoritesBrowseCallback(new AsyncResponse(status: 200, data: browseResponse(emptyDidl(), 0, 0)), firstFavorites.data)
+
+    then: 'it is discarded and the owner browses again'
+    acknowledgements.isEmpty()
+    driver.asyncCalls.count { Map request -> request.cb == 'favoritesBrowseCallback' } == 2
+
+    when: 'the new favorites browse and the playlists browse answer'
+    Map secondFavorites = driver.asyncCalls.findAll { Map request -> request.cb == 'favoritesBrowseCallback' }.last()
+    driver.favoritesBrowseCallback(new AsyncResponse(status: 200, data: browseResponse(emptyDidl(), 0, 0)), secondFavorites.data)
+    Map playlistRequest = driver.asyncCalls.find { Map request -> request.cb == 'playlistsBrowseCallback' }
+    driver.playlistsBrowseCallback(new AsyncResponse(status: 200, data: browseResponse(emptyDidl(), 0, 0)), playlistRequest.data)
+
+    then:
+    !driver.startupBusy()
+    acknowledgements == [[dni: 'SONOS-TEST-DNI', phase: 'catalogs', token: 'rebrowse-token', degraded: false]]
+  }
+
   def "finished catalog browses queue normalized snapshots for the parent app"() {
     given:
     driver.device.dataValues.deviceIp = '192.168.1.50'
@@ -2006,6 +2049,30 @@ class SonosAdvPlayerSpec extends Specification {
 
     then:
     driver.beginStartupPhase('full', 'new-token', ['profile'])
+  }
+
+  def "an elected player that still holds a live ZGT lease releases it and subscribes afresh"() {
+    given:
+    driver.runtimeState.clear()
+    driver.setSid('zgt', 'uuid:old-zgt')
+    driver.subscriptionExpiryEpochs.put('SONOS-TEST-DNI-zgt', Instant.now().getEpochSecond() + 1800L)
+
+    expect:
+    driver.subValid('zgt')
+
+    when:
+    driver.startupSubscribeZgt('fresh-token')
+
+    then: 'the first request releases the old lease'
+    driver.getSid('zgt') == null
+    rawRequests[0].startsWith('UNSUBSCRIBE ')
+    rawRequests[0].contains('SID: uuid:old-zgt')
+
+    when:
+    rawConnections[0].options.inputReader.call('HTTP/1.1 200 OK\r\n\r\n')
+
+    then: 'a new ZGT SUBSCRIBE follows'
+    rawRequests.drop(1).any { String request -> request.startsWith('SUBSCRIBE /ZoneGroupTopology/Event') }
   }
 
   def "startupOwnsZgt requires the owner flag and a live ZGT lease"() {

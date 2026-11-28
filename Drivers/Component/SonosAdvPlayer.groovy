@@ -1656,8 +1656,23 @@ void startupSubscribeZgt(String token) {
   if(!beginStartupPhase('zgt', token, ['subscribe:zgt', 'subscribe:alarmClock'])) { return }
   runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] = isZgtElectionEligible()
   runtimeState[CATALOG_REFRESH_OWNER_RUNTIME_KEY] = true
+  // The app waits for a topology report for this election. A lease that is still live would send none.
+  releaseHeldSidsForFreshSubscribe(['zgt', 'alarmClock'])
   subscribeToZgtEvents(token, 'zgt')
   subscribeToAlarmClockEvents(token, 'zgt')
+}
+
+/**
+ * Release any lease this player still holds for these services, so the SUBSCRIBE that follows is a new one and
+ * the speaker sends its full initial NOTIFY. The UNSUBSCRIBE carries the SID captured now and runs first in this
+ * player's request queue; its completion deletes only that SID, never the new one.
+ */
+void releaseHeldSidsForFreshSubscribe(List<String> sidKeys) {
+  sidKeys.each { String sidKey ->
+    if(getSid(sidKey) == null) { return }
+    enqueueUnsubscribeForHeldSid(sidKey)
+    deleteSid(sidKey)
+  }
 }
 
 /** Start the per-player network setup after the app has paced this player. */
@@ -1864,6 +1879,23 @@ void settleStartupCatalogBrowse(Map data, String catalogType, Boolean degraded) 
   String token = data?.startupToken?.toString()
   if(!token || data?.startupPhase?.toString() != 'catalogs') { return }
   settleStartupWork('catalogs', token, "browse:${catalogType}".toString(), degraded == true)
+}
+
+/** Startup work waiting on a browse that was already in flight when the catalog phase asked for one. */
+void rememberStartupBrowseWaiter(String catalogType, Map startupContext) {
+  if(!catalogType || !(startupContext?.startupToken)) { return }
+  runtimeState["catalogStartupWaiter:${catalogType}".toString()] = new LinkedHashMap(startupContext)
+}
+
+void settleStartupBrowseWaiter(String catalogType, Boolean degraded) {
+  Object waiter = runtimeState.remove("catalogStartupWaiter:${catalogType}".toString())
+  if(waiter instanceof Map) { settleStartupCatalogBrowse((Map)waiter, catalogType, degraded == true) }
+}
+
+/** A browse finished: settle its own startup work and any work that waited on it. */
+void finishStartupCatalogBrowse(Map data, String catalogType, Boolean degraded) {
+  settleStartupCatalogBrowse(data, catalogType, degraded == true)
+  settleStartupBrowseWaiter(catalogType, degraded == true)
 }
 
 
@@ -8495,7 +8527,8 @@ void getFavorites() {
 void browseFavorites(Boolean shared) {
   Map startupContext = currentStartupBrowseContext()
   if(getDriverStateValue('favoritesBrowseRequestId')) {
-    settleStartupCatalogBrowse(startupContext, 'favorites', true)
+    // The browse in flight answers this request too, and settles any startup work waiting on it.
+    rememberStartupBrowseWaiter('favorites', startupContext)
     return
   }
   String host = getLocalUpnpHostForGroupOperation()
@@ -8534,7 +8567,7 @@ void favoritesBrowseCallback(AsyncResponse response, Map data = null) {
   if(response?.status != 200 || response.hasError()) {
     recordCatalogBrowseFailure('favorites', data.requestId?.toString())
     logWarn("Sonos favorites UPnP Browse failed (HTTP ${response?.status}): ${response?.getErrorMessage()}")
-    settleStartupCatalogBrowse(data, 'favorites', true)
+    finishStartupCatalogBrowse(data, 'favorites', true)
     return
   }
   try {
@@ -8605,18 +8638,24 @@ void favoritesBrowseCallback(AsyncResponse response, Map data = null) {
     removeDriverStateValue('favoritesBrowseItems')
     if(!stored) {
       logDebug('Discarded a Sonos favorites browse that started before the catalog changed')
-      settleStartupCatalogBrowse(data, 'favorites', true)
+      if(isCatalogRefreshOwner()) {
+        // The owner loads the shared catalog: browse again for the new version. That browse carries the running
+        // startup context, so the startup work settles when it answers.
+        browseFavorites(true)
+        return
+      }
+      finishStartupCatalogBrowse(data, 'favorites', true)
       return
     }
     logInfo("Loaded ${accumulated.size()} Sonos favorites through UPnP (total=${total}, updateId=${findSoapBodyField(envelope, 'UpdateID') ?: 'unknown'})")
     sendCatalogSnapshotToParent('favorites', accumulated)
     rematchLatestUpnpPlaybackSnapshot()
     completePendingRandomMediaLoads('favorite')
-    settleStartupCatalogBrowse(data, 'favorites', false)
+    finishStartupCatalogBrowse(data, 'favorites', false)
   } catch(Exception e) {
     recordCatalogBrowseFailure('favorites', data?.requestId?.toString())
     logWarn("Could not parse Sonos favorites UPnP Browse response: ${e.message}")
-    settleStartupCatalogBrowse(data, 'favorites', true)
+    finishStartupCatalogBrowse(data, 'favorites', true)
   }
 }
 
@@ -8657,7 +8696,8 @@ void getPlaylists() {
 void browsePlaylists(Boolean shared) {
   Map startupContext = currentStartupBrowseContext()
   if(getDriverStateValue('playlistsBrowseRequestId')) {
-    settleStartupCatalogBrowse(startupContext, 'playlists', true)
+    // The browse in flight answers this request too, and settles any startup work waiting on it.
+    rememberStartupBrowseWaiter('playlists', startupContext)
     return
   }
   String host = getLocalUpnpHostForGroupOperation()
@@ -8695,7 +8735,7 @@ void playlistsBrowseCallback(AsyncResponse response, Map data = null) {
   if(response?.status != 200 || response.hasError()) {
     recordCatalogBrowseFailure('playlists', data.requestId?.toString())
     logWarn("Sonos Playlists UPnP Browse failed (HTTP ${response?.status}): ${response?.getErrorMessage()}")
-    settleStartupCatalogBrowse(data, 'playlists', true)
+    finishStartupCatalogBrowse(data, 'playlists', true)
     return
   }
   try {
@@ -8747,7 +8787,11 @@ void playlistsBrowseCallback(AsyncResponse response, Map data = null) {
       removeDriverStateValue('playlistsBrowseRequestId')
       removeDriverStateValue('playlistsBrowseItems')
       logDebug('Discarded a Sonos Playlists browse that started before the catalog changed')
-      settleStartupCatalogBrowse(data, 'playlists', true)
+      if(isCatalogRefreshOwner()) {
+        browsePlaylists(true)
+        return
+      }
+      finishStartupCatalogBrowse(data, 'playlists', true)
       return
     }
     String html = '<html><body><div class="playlists-container">'
@@ -8764,11 +8808,11 @@ void playlistsBrowseCallback(AsyncResponse response, Map data = null) {
     sendCatalogSnapshotToParent('playlists', accumulated)
     rematchLatestUpnpPlaybackSnapshot()
     completePendingRandomMediaLoads('playlist')
-    settleStartupCatalogBrowse(data, 'playlists', false)
+    finishStartupCatalogBrowse(data, 'playlists', false)
   } catch(Exception e) {
     recordCatalogBrowseFailure('playlists', data?.requestId?.toString())
     logWarn("Could not parse Sonos Playlists UPnP Browse response: ${e.message}")
-    settleStartupCatalogBrowse(data, 'playlists', true)
+    finishStartupCatalogBrowse(data, 'playlists', true)
   }
 }
 

@@ -5434,6 +5434,166 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.appMemoryMap(appScript.PENDING_VOLUME_RECALC_MEMORY_KEY).isEmpty()
   }
 
+  def "startup entry points are counted in the session's timed methods"() {
+    given:
+    Map clock = installStartupClock()
+    appScript.metaClass.now = { -> clock.millis = (clock.millis as Long) + 1L }
+    appScript.appMemory().remove(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+
+    when:
+    appScript.playerInitRequested(coordinator.deviceNetworkId, 'firstSinceLoad')
+    appScript.playerStartupStatus(coordinator.deviceNetworkId)
+    Map session = (Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+
+    then:
+    session.counters.timedByMethod.playerInitRequested.count == 1
+    session.counters.timedByMethod.playerStartupStatus.count == 1
+    appScript.playerStartupStatus(coordinator.deviceNetworkId) == 'queued'
+  }
+
+  def "the startup summary reports timed methods with counts and no app-time total"() {
+    given:
+    Map clock = installStartupClock()
+    createStartupSession('timed-token', 'player', [])
+
+    when: 'sub-millisecond runs are skipped, so each body takes time'
+    appScript.timedExecution('alpha') { clock.millis += 5L; 1 }
+    appScript.timedExecution('alpha') { clock.millis += 5L; 2 }
+    appScript.timedExecution('beta') { clock.millis += 5L; 3 }
+    appScript.startupLogSummary('timed-token')
+    String summary = appScript.logs.find { String line -> line.contains('Deferred startup summary') }
+
+    then:
+    summary.contains('"timedByMethod"')
+    summary.contains('"alpha":{"count":2')
+    summary.contains('"beta":{"count":1')
+    !summary.contains('appExecution' + 'Ms')
+  }
+
+  def "systemStart keeps a session this boot already started"() {
+    given:
+    installStartupClock(120L)
+
+    when: 'the session is past Collect'
+    Map session = createStartupSession('boot-zgt-token', 'zgt', [coordinator.deviceNetworkId])
+    appScript.scheduled.clear()
+    appScript.systemStartHandler()
+
+    then:
+    appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY).token == 'boot-zgt-token'
+    session.stage == 'zgt'
+    !appScript.scheduled.any { List job -> job[1] == 'startupSequencerCallback' }
+
+    when: 'the session is still in Collect'
+    session = createStartupSession('boot-collect-token', 'collect', [coordinator.deviceNetworkId])
+    session.kind = 'short'
+    appScript.systemStartHandler()
+
+    then:
+    appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY).token == 'boot-collect-token'
+    session.kind == 'boot'
+    session.forceElectionReset
+    session.stage == 'settle'
+    appScript.scheduled.any { List job -> job[1] == 'startupLagProbe' }
+
+    when: 'this boot\'s session already finished'
+    session = createStartupSession('boot-done-token', 'open', [coordinator.deviceNetworkId])
+    session.status = 'done'
+    appScript.systemStartHandler()
+
+    then:
+    appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY).token == 'boot-done-token'
+
+    when: 'a running session is older than this boot'
+    session = createStartupSession('old-boot-token', 'zgt', [coordinator.deviceNetworkId])
+    session.startedAt = appScript.now() - 200000L
+    appScript.systemStartHandler()
+    Map replaced = (Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+
+    then:
+    replaced.token != 'old-boot-token'
+    replaced.kind == 'boot'
+    replaced.stage == 'settle'
+  }
+
+  def "a catalog ack and its timeout schedule Open once and Open runs one consolidated pass"() {
+    given:
+    installStartupClock()
+    createStartupSession('open-once-token', 'catalogs', [coordinator.deviceNetworkId])
+    List<Boolean> passes = []
+    appScript.metaClass.recalculateVolumeState = { Collection<String> p, Collection<String> g, Boolean all -> passes << all }
+
+    when:
+    appScript.startupOpenAfterCatalogs('open-once-token', false)
+    appScript.startupOpenAfterCatalogs('open-once-token', true)
+
+    then:
+    appScript.scheduled.count { List job -> job[1] == 'startupSequencerCallback' && job[2].data.action == 'open' } == 1
+    !appScript.logs.any { String line -> line.contains('Opening startup after degraded catalog refresh') }
+
+    when:
+    appScript.startupSequencerCallback([token: 'open-once-token', action: 'open'])
+    appScript.startupSequencerCallback([token: 'open-once-token', action: 'open'])
+
+    then:
+    passes == [true]
+  }
+
+  def "two election runs in one session elect once and keep the election"() {
+    given:
+    installStartupClock()
+    clearZgtElection()
+    follower.dataValues.hasBattery = 'true'
+    Map session = createStartupSession('race-token', 'elect', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    session.kind = 'boot'
+
+    when:
+    appScript.startupRunElection('race-token')
+    session.stage = 'elect'
+    appScript.startupRunElection('race-token')
+
+    then:
+    coordinator.startupCalls == [[phase: 'zgt', token: 'race-token']]
+    appScript.atomicState.readyForZgt.dni == coordinator.deviceNetworkId
+    session.electionClaimed == true
+  }
+
+  def "queued check-in callbacks in Elect do not run the election; the election runs once"() {
+    given:
+    installStartupClock()
+    clearZgtElection()
+    follower.dataValues.hasBattery = 'true'
+    Map session = createStartupSession('gate-token', 'elect', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    session.kind = 'boot'
+
+    when: 'six check-in callbacks that were queued during Collect run after it closed'
+    (0..<6).each { Integer index -> appScript.startupSequencerCallback([token: 'gate-token', action: 'request']) }
+
+    then:
+    coordinator.startupCalls.isEmpty()
+    session.stage == 'elect'
+
+    when: 'the collectComplete callback runs twice'
+    appScript.startupSequencerCallback([token: 'gate-token', action: 'collectComplete'])
+    appScript.startupSequencerCallback([token: 'gate-token', action: 'collectComplete'])
+
+    then:
+    coordinator.startupCalls == [[phase: 'zgt', token: 'gate-token']]
+    appScript.atomicState.readyForZgt.dni == coordinator.deviceNetworkId
+  }
+
+  def "a one-time startup step can be claimed once per session"() {
+    given:
+    installStartupClock()
+    createStartupSession('claim-token', 'elect', [coordinator.deviceNetworkId])
+
+    expect:
+    appScript.startupClaimOnce('claim-token', 'electionClaimed')
+    !appScript.startupClaimOnce('claim-token', 'electionClaimed')
+    !appScript.startupClaimOnce('other-token', 'openClaimed')
+    appScript.startupClaimOnce('claim-token', 'openClaimed')
+  }
+
   def "slow execution threshold is exclusive and logs a WARN naming the method"() {
     expect:
     !appScript.isSlowExecution(1000L)
