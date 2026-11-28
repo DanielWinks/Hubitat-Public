@@ -63,6 +63,9 @@ class SonosAppPlayerDouble extends ChildDeviceWrapper {
   Boolean startupBusy() { return startupBusyValue }
   Boolean startupOwnsZgtValue = true
   Boolean startupOwnsZgt() { return startupOwnsZgtValue }
+  Closure startupResponsiveHook = null
+  Integer startupResponsiveCalls = 0
+  Boolean startupResponsive() { startupResponsiveCalls++; startupResponsiveHook?.call(); return true }
   Boolean playerSetUpValue = true
   Boolean playerSetUpThisLoad() { return playerSetUpValue }
   List<Map> loggingOverrides = []
@@ -5562,7 +5565,7 @@ class SonosAdvancedAppSpec extends Specification {
 
   def "a short session with no check-ins still reaches the end of Collect"() {
     given:
-    Map clock = installStartupClock()
+    Map clock = installStartupClock(600L)
     appScript.appMemory().remove(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
 
     when:
@@ -5605,6 +5608,72 @@ class SonosAdvancedAppSpec extends Specification {
     session.lagSamples == [0L, 10L]
     session.lowLagReady
     session.lagBackstops == 0
+  }
+
+  def "the per-player wait holds until a call into the next player returns promptly"() {
+    given:
+    Map clock = installStartupClock()
+    Map session = createStartupSession('call-token', 'playerLag')
+    session.playerQueue = [coordinator.deviceNetworkId]
+    session.playerIndex = 0
+    coordinator.startupResponsiveHook = { -> clock.millis += 15000L }
+
+    when: 'scheduler lag is low but the call into the player stalls, as after a hub start'
+    appScript.startupLagProbe([token: 'call-token', scheduledAt: clock.millis])
+    appScript.startupLagProbe([token: 'call-token', scheduledAt: clock.millis])
+
+    then:
+    session.callSamples == [15000L, 15000L]
+    session.lowLagCount == 0
+    !session.lowLagReady
+
+    when: 'calls return promptly again'
+    coordinator.startupResponsiveHook = null
+    appScript.startupLagProbe([token: 'call-token', scheduledAt: clock.millis])
+    appScript.startupLagProbe([token: 'call-token', scheduledAt: clock.millis])
+
+    then:
+    session.callSamples == [15000L, 15000L, 0L, 0L]
+    session.lowLagReady
+    coordinator.startupResponsiveCalls == 4
+  }
+
+  def "settle rotates the responsiveness call through the players"() {
+    given:
+    Map clock = installStartupClock(90L)
+    Map session = createStartupSession('settle-call-token', 'settle')
+
+    when:
+    appScript.startupLagProbe([token: 'settle-call-token', scheduledAt: clock.millis])
+    appScript.startupLagProbe([token: 'settle-call-token', scheduledAt: clock.millis])
+
+    then:
+    session.callSamples.size() == 2
+    session.lowLagReady
+  }
+
+  def "a session that starts within three minutes of a hub start settles as a boot session"() {
+    given:
+    Map clock = installStartupClock(65L)
+    Map session = createStartupSession('late-boot-token', 'collect')
+    session.kind = 'short'
+
+    when:
+    appScript.startupSequencerCallback([token: 'late-boot-token', action: 'collect'])
+
+    then:
+    session.kind == 'boot'
+    session.stage == 'settle'
+
+    when: 'a later session is a short session'
+    clock.uptime = appScript.STARTUP_BOOT_UPTIME_SECONDS
+    Map later = createStartupSession('later-token', 'collect')
+    later.kind = 'short'
+    appScript.startupSequencerCallback([token: 'later-token', action: 'collect'])
+
+    then:
+    later.kind == 'short'
+    later.stage != 'settle'
   }
 
   def "a persisted owner that lost its live subscription to a driver reload is elected again"() {

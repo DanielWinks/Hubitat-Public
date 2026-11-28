@@ -5408,6 +5408,47 @@ class SonosAdvPlayerSpec extends Specification {
     driver.state.lastError == 'Playlist load failed'
   }
 
+  def "initialization skips legacy cleanup once the runtime migration is recorded"() {
+    given:
+    driver.state.parentCommandSequence = 4
+    driver.runtimeState.playbackState = 'PLAYING'
+
+    when: 'the migration has not been recorded yet'
+    driver.unschedules.clear()
+    driver.clearPendingCommandsForInitialization()
+
+    then: 'older releases leave state and jobs behind, so they are removed'
+    !driver.state.containsKey('parentCommandSequence')
+    driver.unschedules.contains('relayZgtToParent')
+    !driver.runtimeState.containsKey('playbackState')
+
+    when: 'the migration is recorded'
+    driver.migrateLegacyRuntimeState()
+    driver.state.parentCommandSequence = 9
+    driver.runtimeState.playbackState = 'PLAYING'
+    driver.unschedules.clear()
+    driver.clearPendingCommandsForInitialization()
+
+    then: 'each skipped unschedule and atomicState write saves a database round trip at boot'
+    driver.state.parentCommandSequence == 9
+    !driver.unschedules.contains('relayZgtToParent')
+    driver.unschedules.contains('drainTransportCommandQueue')
+    !driver.runtimeState.containsKey('playbackState')
+  }
+
+  def "deleting a SID removes only the device data values that exist"() {
+    given:
+    List<String> removed = []
+    driver.device.updateDataValue('avTransport', 'uuid:sid-1')
+    driver.device.metaClass.removeDataValue = { String key -> removed << key }
+
+    when:
+    driver.deleteSid('avTransport')
+
+    then:
+    removed == ['avTransport']
+  }
+
   def "runtime migration marker survives the device data prune so migration runs once"() {
     given:
     driver.migrateLegacyRuntimeState()

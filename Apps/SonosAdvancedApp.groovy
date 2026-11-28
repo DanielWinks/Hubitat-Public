@@ -405,6 +405,12 @@ preferences {
 @Field static final Long VOLUME_RECALC_COALESCE_MS = 500L
 @Field static final Long VOLUME_RECALC_JOB_STALE_MS = 10000L
 @Field static final Long STARTUP_LOW_LAG_THRESHOLD_MS = 250L
+// For a few minutes after a hub start, a call from the app into a player can wait 10-17 s before the player's code
+// runs (C-7, 2026-11-28), even while scheduler lag stays low. A session that starts in this window is a boot session,
+// and its settle and per-player waits also time a no-op call into a player until such calls return promptly.
+@Field static final Long STARTUP_BOOT_UPTIME_SECONDS = 180L
+@Field static final Long STARTUP_SETTLE_MIN_UPTIME_SECONDS = 60L
+@Field static final Long STARTUP_PLAYER_CALL_READY_MS = 1000L
 @Field static final Long STARTUP_LAG_BACKSTOP_MS = 60000L
 @Field static final Long STARTUP_LAG_SAMPLE_INTERVAL_MS = 1000L
 @Field static final Long STARTUP_COLLECT_QUIET_MS = 3000L
@@ -1763,7 +1769,7 @@ void refreshGroupDeviceCoordinators(List<ChildDeviceWrapper> children = null) {
 }
 
 void configure(Boolean startup = false) {
-  if(startup) { beginPlayerStartupSession('appInitialize', getHubUptimeSeconds() < 60L) }
+  if(startup) { beginPlayerStartupSession('appInitialize', getHubUptimeSeconds() < STARTUP_BOOT_UPTIME_SECONDS) }
   applyLogLevelChange()
   synchronizeDiscoveryChildLogLevel()
   queueChildLoggingOverridePush()
@@ -1863,7 +1869,7 @@ Map newPlayerStartupSession(String reason, Boolean boot, Map previous = null) {
     stageStartedAt: startedAt, stageTimings: [:], expectedDnis: [], registered: registered,
     collectStartedAt: collectStartedAt, collectQuietAt: collectStartedAt, collectQuietJobAt: null,
     collectCapAt: collectStartedAt != null ? collectStartedAt + STARTUP_COLLECT_CAP_MS : null, collectCapJobAt: null,
-    lowLagCount: 0, lowLagReady: false, lagWaitStartedAt: startedAt, lagSamples: [],
+    lowLagCount: 0, lowLagReady: false, lagWaitStartedAt: startedAt, lagSamples: [], callSamples: [],
     lagBackstops: 0, backstops: 0, participants: [], ownerDni: null, currentDni: null, playerQueue: [], playerIndex: 0,
     playerWaitStartedAt: null, playerHardLimitAt: null, playerTimings: [:], degradedPlayers: [],
     skippedPlayers: [], catalogRequestSent: false, catalogStartedAt: null,
@@ -2107,7 +2113,7 @@ Map copyPlayerStartupSession(Map current) {
     }
     copy.counters = counters
   }
-  ['expectedDnis', 'participants', 'playerQueue', 'degradedPlayers', 'skippedPlayers', 'lagSamples'].each { String key ->
+  ['expectedDnis', 'participants', 'playerQueue', 'degradedPlayers', 'skippedPlayers', 'lagSamples', 'callSamples'].each { String key ->
     if(current[key] instanceof Collection) { copy[key] = new ArrayList((Collection)current[key]) }
   }
   return copy
@@ -2275,13 +2281,13 @@ void startupSequencerCallbackBody(Map data) {
   Map session = playerStartupSessionSnapshot()
   if(session == null || session.status != 'running' || session.token?.toString() != token) { return }
 
-  if(session.electionResetDone != true && (session.forceElectionReset == true || getHubUptimeSeconds() < 60L)) {
+  if(session.electionResetDone != true && (session.forceElectionReset == true || getHubUptimeSeconds() < STARTUP_BOOT_UPTIME_SECONDS)) {
     if(startupClaimOnce(token, 'electionResetDone')) { resetZgtElectionAfterStart() }
     session = playerStartupSessionSnapshot()
     if(session == null || session.token?.toString() != token) { return }
   }
 
-  if(session.stage == 'collect' && session.kind != 'boot' && getHubUptimeSeconds() < 60L) {
+  if(session.stage == 'collect' && session.kind != 'boot' && getHubUptimeSeconds() < STARTUP_BOOT_UPTIME_SECONDS) {
     synchronized(appLock('startup')) {
       Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
           ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
@@ -2305,7 +2311,7 @@ void startupSequencerCallbackBody(Map data) {
 
   switch(session.stage?.toString()) {
     case 'settle':
-      if(session.lowLagReady == true && (getHubUptimeSeconds() >= 60L || session.lagBackstops > 0)) {
+      if(session.lowLagReady == true && (getHubUptimeSeconds() >= STARTUP_SETTLE_MIN_UPTIME_SECONDS || session.lagBackstops > 0)) {
         startupTransitionStage(token, 'collect')
         runInMillis(1, 'startupSequencerCallback', [data: [token: token, action: 'collect'], overwrite: false])
       } else {
@@ -2400,6 +2406,7 @@ void startupLagProbeBody(Map data) {
   String token = data?.token?.toString()
   if(!token || data?.scheduledAt == null) { return }
   Long lagMs = Math.max(0L, now() - (data.scheduledAt as Long))
+  Long callMs = startupTimePlayerCall(token)
   Long uptimeSeconds = getHubUptimeSeconds()
   Boolean continueProbe = false
   Boolean ready = false
@@ -2412,10 +2419,19 @@ void startupLagProbeBody(Map data) {
     samples.add(lagMs)
     if(samples.size() > 256) { samples.remove(0) }
     session.lagSamples = samples
-    session.lowLagCount = lagMs < STARTUP_LOW_LAG_THRESHOLD_MS ? ((session.lowLagCount ?: 0) as Integer) + 1 : 0
+    Boolean callReady = true
+    if(callMs != null) {
+      List<Long> calls = session.callSamples instanceof List ? (List<Long>)session.callSamples : []
+      calls.add(callMs)
+      if(calls.size() > 256) { calls.remove(0) }
+      session.callSamples = calls
+      callReady = callMs < STARTUP_PLAYER_CALL_READY_MS
+    }
+    session.lowLagCount = lagMs < STARTUP_LOW_LAG_THRESHOLD_MS && callReady
+        ? ((session.lowLagCount ?: 0) as Integer) + 1 : 0
     Long waitStartedAt = (session.lagWaitStartedAt ?: now()) as Long
     Boolean backstop = now() - waitStartedAt >= STARTUP_LAG_BACKSTOP_MS
-    if(session.lowLagCount >= 2 && (session.stage != 'settle' || uptimeSeconds >= 60L)) {
+    if(session.lowLagCount >= 2 && (session.stage != 'settle' || uptimeSeconds >= STARTUP_SETTLE_MIN_UPTIME_SECONDS)) {
       ready = true
     } else if(backstop) {
       session.lagBackstops = ((session.lagBackstops ?: 0) as Integer) + 1
@@ -2433,6 +2449,36 @@ void startupLagProbeBody(Map data) {
   } else {
     runInMillis(1, 'startupSequencerCallback', [data: [token: token, action: 'lagReady'], overwrite: false])
   }
+}
+
+/**
+ * Time a no-op call into the player startup will call next: in Settle each sample rotates through the players, and
+ * in the per-player wait it is the next queued player. Runs outside every app lock. Returns null when no player is
+ * available or the session is not waiting.
+ */
+Long startupTimePlayerCall(String token) {
+  Map session = playerStartupSessionSnapshot()
+  if(session == null || session.status != 'running' || session.token?.toString() != token) { return null }
+  ChildDeviceWrapper target = null
+  if(session.stage == 'settle') {
+    List<ChildDeviceWrapper> players = getCurrentPlayerDevices()
+    Integer sampleCount = session.callSamples instanceof List ? ((List)session.callSamples).size() : 0
+    target = players.isEmpty() ? null : players[sampleCount % players.size()]
+  } else if(session.stage == 'playerLag') {
+    List<String> queue = session.playerQueue instanceof List ? (List<String>)session.playerQueue : []
+    Integer index = (session.playerIndex ?: 0) as Integer
+    target = index < queue.size() ? getChildDevice(queue[index]) : null
+  }
+  if(target == null) { return null }
+  Long startedAt = now()
+  try {
+    target.startupResponsive()
+  } catch(Exception e) {
+    logDebug("Responsiveness probe into ${target.getDeviceNetworkId()} failed: ${e.message}")
+  }
+  Long elapsed = Math.max(0L, now() - startedAt)
+  logExecutionTimer('child.startupResponsive', elapsed)
+  return elapsed
 }
 
 /** Select a checked-in, mains-powered owner, or retain the live owner for a short session. */
@@ -3228,10 +3274,12 @@ void startupLogSummary(String token) {
   if(session == null || session.token?.toString() != token) { return }
   List<Long> lagSamples = session.lagSamples instanceof List ? (List<Long>)session.lagSamples : []
   Long maxLag = lagSamples.isEmpty() ? 0L : lagSamples.max() as Long
+  List<Long> callSamples = session.callSamples instanceof List ? (List<Long>)session.callSamples : []
   Map summary = [reason: session.reason, kind: session.kind,
     totalMs: now() - ((session.startedAt ?: now()) as Long), stages: session.stageTimings ?: [:],
     players: session.playerTimings ?: [:], lagSamples: lagSamples.size(), lagMaxMs: maxLag,
     lagP50Ms: startupPercentile(lagSamples, 50), lagP90Ms: startupPercentile(lagSamples, 90),
+    callSamples: callSamples.size(), callMaxMs: callSamples.isEmpty() ? 0L : callSamples.max() as Long,
     backstops: session.backstops ?: 0, degradedPlayers: session.degradedPlayers ?: [],
     skippedPlayers: session.skippedPlayers ?: [],
     recalculateVolumeRuns: ((Map)session.counters).recalculateVolumeRuns ?: 0,

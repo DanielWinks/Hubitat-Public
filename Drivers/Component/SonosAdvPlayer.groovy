@@ -1698,17 +1698,18 @@ void preparePlayerInitialization(Boolean preserveZgtOwned) {
 
 void preparePlayerInitializationTimed(Boolean preserveZgtOwned) {
   runtimeState.remove(INITIALIZED_RUNTIME_KEY)
+  // Each step is timed so execution timers show which one costs the seconds this takes at boot.
   if(isWebsocketConnected() || runtimeState[WS_CONNECT_PENDING_STATE_KEY] == true) {
-    try { wsClose() }
+    try { timedExecution('prepare.wsClose') { wsClose() } }
     catch(Exception e) { logDebug("Could not close WebSocket before player initialization: ${e.message}") }
   }
-  resetWebSocketRecoveryState()
+  timedExecution('prepare.resetWebSocketRecoveryState') { resetWebSocketRecoveryState() }
   runtimeState.remove(WS_CONNECT_PENDING_STATE_KEY)
-  setWebSocketStatus('closed')
-  clearPendingCommandsForInitialization()
-  clearPlayerSubscriptionsForInitialization(preserveZgtOwned)
+  timedExecution('prepare.setWebSocketStatus') { setWebSocketStatus('closed') }
+  timedExecution('prepare.clearPendingCommands') { clearPendingCommandsForInitialization() }
+  timedExecution('prepare.clearPlayerSubscriptions') { clearPlayerSubscriptionsForInitialization(preserveZgtOwned) }
   synchronized(runtimeState) { runtimeState.remove(AVT_SENT_RUNTIME_KEY) }
-  migrateLegacyRuntimeState()
+  timedExecution('prepare.migrateLegacyRuntimeState') { migrateLegacyRuntimeState() }
   clearLegacyBridgeAttributesForInitialization()
   reconcileChildDevices()
   runtimeState[LOCAL_PREP_RUNTIME_KEY] = true
@@ -1741,13 +1742,13 @@ void startupSubscribeZgt(String token) {
 }
 
 void startupSubscribeZgtTimed(String token) {
-  if(!beginStartupPhase('zgt', token, ['subscribe:zgt', 'subscribe:alarmClock'])) { return }
-  runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] = isZgtElectionEligible()
+  if(!timedExecution('zgt.beginStartupPhase') { beginStartupPhase('zgt', token, ['subscribe:zgt', 'subscribe:alarmClock']) }) { return }
+  runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] = timedExecution('zgt.isZgtElectionEligible') { isZgtElectionEligible() }
   runtimeState[CATALOG_REFRESH_OWNER_RUNTIME_KEY] = true
   // The app waits for a topology report for this election. A lease that is still live would send none.
-  releaseHeldSidsForFreshSubscribe(['zgt', 'alarmClock'])
-  subscribeToZgtEvents(token, 'zgt')
-  subscribeToAlarmClockEvents(token, 'zgt')
+  timedExecution('zgt.releaseHeldSids') { releaseHeldSidsForFreshSubscribe(['zgt', 'alarmClock']) }
+  timedExecution('zgt.subscribeToZgtEvents') { subscribeToZgtEvents(token, 'zgt') }
+  timedExecution('zgt.subscribeToAlarmClockEvents') { subscribeToAlarmClockEvents(token, 'zgt') }
 }
 
 /**
@@ -1778,20 +1779,20 @@ void startupFullInitTimed(String token) {
     finally { runtimeState.remove(STARTUP_PREPARING_RUNTIME_KEY) }
   }
   runtimeState[PROFILE_INIT_TOKEN_RUNTIME_KEY] = token
-  runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] = isZgtElectionEligible()
-  subscribeToMrRcEvents(token, 'full')
-  subscribeToMrGrcEvents(token, 'full')
+  runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] = timedExecution('full.isZgtElectionEligible') { isZgtElectionEligible() }
+  timedExecution('full.subscribeToMrRcEvents') { subscribeToMrRcEvents(token, 'full') }
+  timedExecution('full.subscribeToMrGrcEvents') { subscribeToMrGrcEvents(token, 'full') }
   if(hasHTPlaybackCapability()) {
     addStartupWork('full', token, 'subscribe:htControl')
-    subscribeToHtControlEvents(token, 'full')
+    timedExecution('full.subscribeToHtControlEvents') { subscribeToHtControlEvents(token, 'full') }
   }
-  subscribeToAVTransport(token, 'full')
-  wsConnect()
+  timedExecution('full.subscribeToAVTransport') { subscribeToAVTransport(token, 'full') }
+  timedExecution('full.wsConnect') { wsConnect() }
   settleStartupWebSocketIfOpen(token)
-  scheduleWebsocketHealthCheck()
-  requestPlayerProfile(1, token)
+  timedExecution('full.scheduleWebsocketHealthCheck') { scheduleWebsocketHealthCheck() }
+  timedExecution('full.requestPlayerProfile') { requestPlayerProfile(1, token) }
   runtimeState[INITIALIZED_RUNTIME_KEY] = true
-  syncDiagnosticState()
+  timedExecution('full.syncDiagnosticState') { syncDiagnosticState() }
 }
 
 /**
@@ -1802,6 +1803,12 @@ void startupFullInitTimed(String token) {
 void settleStartupWebSocketIfOpen(String token) {
   if(isWebsocketConnected()) { settleStartupWork('full', token, 'websocket', false) }
 }
+
+/**
+ * No-op the app times during startup: after a hub start, a call into a player can wait seconds before it runs, and
+ * startup holds until such calls return promptly.
+ */
+Boolean startupResponsive() { return true }
 
 /** Only the elected owner reads the notification service and refreshes shared catalogs. */
 void startupRefreshCatalogs(String token) {
@@ -2167,6 +2174,9 @@ void clearPendingCommandsForInitialization() {
   }
   cancelVolumeFade()
 
+  // Every unschedule and atomicState write costs a database round trip (about 170 ms each on a C-7 at boot), so
+  // cleanup of what older releases left behind runs only until the runtime migration has been recorded.
+  Boolean legacyCleanupDone = device.getDataValue(RUNTIME_MIGRATION_MARKER_KEY) == RUNTIME_MIGRATION_VERSION
   // Older releases persisted command queues, request tokens and playback readings in state/atomicState.
   // Remove them before migrateLegacyRuntimeState() can copy them back into runtimeState.
   ['pendingParentAppTtsRequests', 'pendingParentCoordinatorCommands',
@@ -2176,25 +2186,27 @@ void clearPendingCommandsForInitialization() {
    TRANSPORT_QUEUE_KEY, TRANSPORT_ACTIVE_KEY,
    'groupAnnouncementStream', 'announcementPlaybackRestore', 'directStreamTtsRestore',
    ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY, 'streamTransportIntentGuid'].each { String key ->
-    state.remove(key)
-    atomicState.remove(key)
+    if(!legacyCleanupDone) {
+      state.remove(key)
+      atomicState.remove(key)
+    }
     runtimeState.remove(key)
   }
-  ['drainParentCoordinatorCommandQueue', 'retryParentCoordinatorCommand', 'flushParentAppRequests',
-   'flushPendingGroupTopologyOperationEvents', 'relayZgtToParent', 'relayParsedUpnpToParent', 'relayAvtToParent',
-   'relayCoordinatorEventsRequest', 'relayCatalogSnapshotsToParent', 'publishPlayerPreferenceSnapshot',
-   'relayPlayerReadingToParent'].each { String retired ->
-    unschedule(retired)
+  if(!legacyCleanupDone) {
+    ['drainParentCoordinatorCommandQueue', 'retryParentCoordinatorCommand', 'flushParentAppRequests',
+     'flushPendingGroupTopologyOperationEvents', 'relayZgtToParent', 'relayParsedUpnpToParent', 'relayAvtToParent',
+     'relayCoordinatorEventsRequest', 'relayCatalogSnapshotsToParent', 'publishPlayerPreferenceSnapshot',
+     'relayPlayerReadingToParent'].each { String retired ->
+      unschedule(retired)
+    }
+    device.deleteCurrentState('sonosPlayerStateUpdate')
+    device.deleteCurrentState('sonosPlayerAppRequest')
   }
   unschedule('drainTransportCommandQueue')
   unschedule('watchTransportCommand')
   unschedule('retryUnconfirmedTransportCommand')
   unschedule('transportCommandDeadline')
-
-  invalidateUpnpRequestsForDevice()
-
-  device.deleteCurrentState('sonosPlayerStateUpdate')
-  device.deleteCurrentState('sonosPlayerAppRequest')
+  // clearPlayerSubscriptionsForInitialization(), which preparation runs next, invalidates the UPnP queue.
   logInfo("Cleared pending player commands for initialization (${dni})")
 }
 
@@ -5967,7 +5979,10 @@ void deleteSid(String sid) {
   if(getHeldSids().remove(sid) != null) { logDebug("Removing SID for ${sid}") }
   clearPendingSubscribeToken(sid)
   clearSubscriptionExpiry(sid)
-  SUBSCRIPTION_DATA_KEYS[sid]?.each { String dataKey -> device.removeDataValue(dataKey) }
+  // Removing a data value writes to the database even when it is absent, so skip the ones that are not there.
+  SUBSCRIPTION_DATA_KEYS[sid]?.each { String dataKey ->
+    if(device.getDataValue(dataKey) != null) { device.removeDataValue(dataKey) }
+  }
 }
 
 // Device data keys that show each subscription's SID and lease expiry. The in-memory values are the source of truth;
