@@ -36,6 +36,8 @@ class SonosAppPlayerDouble extends ChildDeviceWrapper {
     zgtCallOrder << "release:${deviceNetworkId}".toString()
   }
   void reevaluateZgtElection() { zgtReelectionRequests++ }
+  Integer avtSnapshotResends = 0
+  void resendAvtSnapshot() { avtSnapshotResends++ }
 
   Object getSetting(String name) { reads << "getSetting:${name}".toString(); return settings[name] }
   Object currentValue(String n, boolean skipCache = false) { reads << "currentValue:${n}".toString(); return currentValues[n] }
@@ -244,6 +246,7 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.scheduled.clear()
     appScript.pageHrefs.clear()
     appScript.state.clear()
+    appScript.resetAppRuntimeMemory()
     topologyObservationSequence = 0L
     rcObservationSequence = 0L
     SonosAppPlayerDouble.zgtCallOrder.clear()
@@ -392,6 +395,7 @@ class SonosAdvancedAppSpec extends Specification {
   def "legacy list-shaped election keeps its first entry as winner"() {
     given:
     appScript.atomicState.readyForZgt = [coordinator.deviceNetworkId, follower.deviceNetworkId]
+    appScript.appMemory().put('zgtElectionSession', true)
 
     expect:
     appScript.readyForZgt(follower.deviceNetworkId) == 'wait'
@@ -3395,6 +3399,8 @@ class SonosAdvancedAppSpec extends Specification {
   /** Apply queued recalculation and batched group state, returning what the group device emitted. */
   private Map settle() {
     group.events.clear()
+    // The helper checks what a recalculation delivers, so the device must not already hold the values.
+    ['volume', 'groupVolume', 'mute', 'groupMute'].each { String name -> group.currentValues.remove(name) }
     runScheduledCallbacks()
     appScript.drainGroupStateUpdates()
     return group.emittedAttributes()
@@ -3501,7 +3507,8 @@ class SonosAdvancedAppSpec extends Specification {
     then:
     appScript.atomicState.groupPreferencesByDni['GROUP-DNI'].useProportionalVolume == false
     appScript.atomicState.groupPreferencesByDni['GROUP-DNI'].controlUngroupedIndividually == true
-    appScript.scheduled.any { List job -> job[1] == 'recalculateVolumeStateCallback' && job[2].data.groups == ['GROUP-DNI'] }
+    appScript.scheduled.any { List job -> job[1] == 'recalculateVolumeStateCallback' } &&
+        appScript.appMemoryMap('pendingVolumeRecalculation').request.groups == ['GROUP-DNI'] as Set
     !appScript.metaClass.respondsTo(appScript, 'seedGroupPreferenceSnapshots')
     group.reads.isEmpty()
   }
@@ -3568,7 +3575,8 @@ class SonosAdvancedAppSpec extends Specification {
     then:
     appScript.atomicState.groupPreferencesByDni['GROUP-DNI'].useProportionalVolume == false
     appScript.atomicState.groupPreferencesByDni['GROUP-DNI'].controlUngroupedIndividually == false
-    appScript.scheduled.any { List job -> job[1] == 'recalculateVolumeStateCallback' && job[2].data.groups == ['GROUP-DNI'] }
+    appScript.scheduled.any { List job -> job[1] == 'recalculateVolumeStateCallback' } &&
+        appScript.appMemoryMap('pendingVolumeRecalculation').request.groups == ['GROUP-DNI'] as Set
 
     when:
     Map attributes = settle()
@@ -3687,7 +3695,8 @@ class SonosAdvancedAppSpec extends Specification {
     runScheduledCallbacks(['processUpnpNotificationCallback'])
 
     then:
-    appScript.scheduled.any { List job -> job[1] == 'recalculateVolumeStateCallback' && job[2].data.all == true }
+    appScript.scheduled.any { List job -> job[1] == 'recalculateVolumeStateCallback' } &&
+        appScript.appMemoryMap('pendingVolumeRecalculation').request.all == true
 
     when: 'each coordinator reports its new group state'
     settle()
@@ -3732,8 +3741,8 @@ class SonosAdvancedAppSpec extends Specification {
 
     then:
     [coordinator, follower, extra].every { it.reads.isEmpty() }
-    // Delivering to the group device reads only its switch, for the active-group guard.
-    group.reads.every { String read -> read == 'currentValue:switch' }
+    // Delivering to the group device reads its switch (active-group guard) and the volume attributes it skips when unchanged.
+    group.reads.every { String read -> read in ['currentValue:switch', 'currentValue:volume', 'currentValue:groupVolume', 'currentValue:mute', 'currentValue:groupMute'] }
     group.emittedAttributes().volume == 15
   }
 
@@ -4498,7 +4507,7 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.atomicState.zgtPayload != null
   }
 
-  def "a handoff is one callback that informs the winner, then releases the displaced holder, with one revision"() {
+  def "a handoff queues one callback per player: the winner is answered and the displaced holder released, each calling only its player"() {
     given:
     appScript.atomicState.readyForZgt = [dni: coordinator.deviceNetworkId, electedAt: appScript.now() - 400000L, deviceIp: null, lastPayloadAt: null]
     appScript.scheduled.clear()
@@ -4513,24 +4522,476 @@ class SonosAdvancedAppSpec extends Specification {
       followersByCoordinator: ['RINCON_COORD': []], groupNamesById: ['RINCON_COORD:1': 'Old']]) == null
     appScript.atomicState.zgtPayload == null
 
-    and: 'exactly one handoff callback is queued and no separate release job can overtake it'
+    and: 'the answer and the release are separate jobs'
     appScript.scheduled.count { List job -> job[1] == 'deliverZgtElection' } == 1
-    appScript.scheduled.count { List job -> job[1] == 'deliverZgtRelease' } == 1
+    appScript.scheduled.count { List job -> job[1] == 'deliverZgtRelease' } >= 1
+    !appScript.scheduled.any { List job -> job[1] == 'deliverZgtElection' && job[2].data.containsKey('releaseDni') }
 
-    when: 'the dropped payload already queued its own cooldown-limited release; only the handoff is under test'
-    appScript.scheduled.removeAll { List job -> job[1] == 'deliverZgtRelease' }
-    Map data = appScript.scheduled.find { List job -> job[1] == 'deliverZgtElection' }[2].data
+    when: 'each job runs on its own, in either order'
+    Map answer = appScript.scheduled.find { List job -> job[1] == 'deliverZgtElection' }[2].data
+    Map release = appScript.scheduled.find { List job -> job[1] == 'deliverZgtRelease' }[2].data
     Long revision = appScript.atomicState.readyForZgt.electedAt as Long
-    appScript.deliverZgtElection(data)
+    appScript.deliverZgtRelease(release)
 
-    then: 'the winner hears first, then the old holder is released, both at the election revision'
-    data.releaseDni == coordinator.deviceNetworkId
-    data.revision == revision
-    SonosAppPlayerDouble.zgtCallOrder == ["result:${follower.deviceNetworkId}".toString(), "release:${coordinator.deviceNetworkId}".toString()]
+    then: 'the release touched only the old holder'
+    coordinator.zgtReleaseRevisions == [revision]
+    follower.zgtElectionResults.isEmpty()
+
+    when:
+    appScript.deliverZgtElection(answer)
+
+    then: 'the answer touched only the winner, at the election revision'
+    answer.revision == revision
     follower.zgtElectionResults == ['proceed']
     follower.zgtElectionRevisions == [revision]
-    coordinator.zgtReleaseRevisions == [revision]
     follower.zgtReleases == 0
+    coordinator.zgtElectionResults.isEmpty()
+  }
+
+  def "a wait goes to the driver only for a player that was told to proceed"() {
+    given:
+    Long revision = appScript.now()
+    seedElection(coordinator.deviceNetworkId, revision)
+
+    when: 'the follower never held anything'
+    appScript.deliverZgtElection([playerDni: follower.deviceNetworkId, result: 'wait', revision: revision])
+
+    then:
+    follower.zgtElectionResults.isEmpty()
+
+    when: 'the coordinator is told to proceed and later loses the election'
+    appScript.deliverZgtElection([playerDni: coordinator.deviceNetworkId, result: 'proceed', revision: revision])
+    Long next = revision + 5000L
+    seedElection(follower.deviceNetworkId, next)
+    appScript.deliverZgtElection([playerDni: coordinator.deviceNetworkId, result: 'wait', revision: next])
+
+    then:
+    coordinator.zgtElectionResults == ['proceed', 'wait']
+    coordinator.zgtElectionRevisions == [revision, next]
+  }
+
+  def "a release for a player that holds the election now is skipped, and a stale one carries the current revision"() {
+    given:
+    Long current = appScript.now()
+    seedElection(follower.deviceNetworkId, current)
+
+    when:
+    appScript.deliverZgtRelease([playerDni: follower.deviceNetworkId, revision: current - 5000L])
+    appScript.deliverZgtRelease([playerDni: coordinator.deviceNetworkId, revision: current - 5000L])
+
+    then:
+    follower.zgtReleases == 0
+    coordinator.zgtReleaseRevisions == [current]
+  }
+
+  def "re-election asks players one at a time and stops once an election exists"() {
+    given:
+    clearZgtElection()
+    appScript.scheduled.clear()
+
+    when:
+    appScript.requestZgtReelection([excludeDni: 'nobody'])
+
+    then: 'only the first candidate was asked and the next ask is its own job'
+    [coordinator, follower, extra].sum { it.zgtReelectionRequests } == 1
+    appScript.scheduled.count { List job -> job[1] == 'askNextZgtReelectionCandidate' } == 1
+
+    when: 'that player wins the election before the next ask runs'
+    String asked = [coordinator, follower, extra].find { it.zgtReelectionRequests == 1 }.deviceNetworkId
+    appScript.electZgt(asked)
+    runScheduledCallbacks(['askNextZgtReelectionCandidate'])
+
+    then: 'nobody else is asked'
+    [coordinator, follower, extra].sum { it.zgtReelectionRequests } == 1
+  }
+
+  private Map seedElection(String dni, Long electedAt) {
+    Map election = [dni: dni, electedAt: electedAt, deviceIp: null, lastPayloadAt: null]
+    appScript.atomicState.readyForZgt = election
+    appScript.appMemory().put('zgtElectionSession', true)
+    return election
+  }
+
+  def "a stale proceed becomes wait carrying the current election revision"() {
+    given:
+    Long oldRevision = appScript.now() - 20000L
+    Long currentRevision = appScript.now()
+    seedElection(follower.deviceNetworkId, currentRevision)
+
+    when: 'the coordinator is answered for an election it has since lost'
+    appScript.deliverZgtElection([playerDni: coordinator.deviceNetworkId, result: 'proceed', revision: oldRevision])
+
+    then: 'it was never told to proceed, so there is nothing to release and no driver call'
+    coordinator.zgtElectionResults.isEmpty()
+
+    when: 'the same stale answer reaches a player that was told to proceed earlier'
+    appScript.withMemoryMap('zgtGrantedPlayers') { Map granted -> granted[coordinator.deviceNetworkId] = [revision: oldRevision] }
+    appScript.deliverZgtElection([playerDni: coordinator.deviceNetworkId, result: 'proceed', revision: oldRevision])
+
+    then: 'it hears wait at the current revision, which releases it'
+    coordinator.zgtElectionResults == ['wait']
+    coordinator.zgtElectionRevisions == [currentRevision]
+  }
+
+  def "a proceed for an election that was cleared is delivered as wait"() {
+    given:
+    Long oldRevision = appScript.now() - 20000L
+    clearZgtElection()
+    appScript.withMemoryMap('zgtGrantedPlayers') { Map granted -> granted[coordinator.deviceNetworkId] = [revision: oldRevision] }
+
+    when:
+    appScript.deliverZgtElection([playerDni: coordinator.deviceNetworkId, result: 'proceed', revision: oldRevision])
+
+    then:
+    coordinator.zgtElectionResults == ['wait']
+  }
+
+  def "a proceed for the current election is delivered as written"() {
+    given:
+    Long revision = appScript.now()
+    seedElection(coordinator.deviceNetworkId, revision)
+
+    when:
+    appScript.deliverZgtElection([playerDni: coordinator.deviceNetworkId, result: 'proceed', revision: revision])
+
+    then:
+    coordinator.zgtElectionResults == ['proceed']
+    coordinator.zgtElectionRevisions == [revision]
+  }
+
+  def "a late wait or older proceed never reaches the player that holds the election now"() {
+    given:
+    Long oldRevision = appScript.now() - 20000L
+    Long currentRevision = appScript.now()
+    seedElection(follower.deviceNetworkId, currentRevision)
+
+    when:
+    appScript.deliverZgtElection([playerDni: follower.deviceNetworkId, result: 'wait', revision: oldRevision])
+    appScript.deliverZgtElection([playerDni: follower.deviceNetworkId, result: 'proceed', revision: oldRevision])
+
+    then: 'the winner is neither told to wait (which would unsubscribe it) nor re-answered'
+    follower.zgtElectionResults.isEmpty()
+    follower.zgtReleases == 0
+  }
+
+  def "the displaced holder is released with the current revision, never the stale one, and the holder is never released"() {
+    given:
+    Long oldRevision = appScript.now() - 20000L
+    Long currentRevision = appScript.now()
+    seedElection(follower.deviceNetworkId, currentRevision)
+
+    appScript.withMemoryMap('zgtGrantedPlayers') { Map granted -> granted[extra.deviceNetworkId] = [revision: oldRevision] }
+
+    when:
+    appScript.deliverZgtRelease([playerDni: coordinator.deviceNetworkId, revision: oldRevision])
+    appScript.deliverZgtRelease([playerDni: follower.deviceNetworkId, revision: oldRevision])
+    appScript.deliverZgtElection([playerDni: extra.deviceNetworkId, result: 'wait', revision: oldRevision])
+
+    then:
+    coordinator.zgtReleaseRevisions == [currentRevision]
+    follower.zgtReleases == 0
+    extra.zgtElectionResults == ['wait']
+    extra.zgtElectionRevisions == [currentRevision]
+  }
+
+  def "a superseded election never leaves two players told to subscribe"() {
+    given: 'the coordinator is elected, then evicted and the follower elected before either answer is delivered'
+    clearZgtElection()
+    appScript.playerAppRequestHandler([channel: 'playerAppRequest', action: 'requestZgtElection',
+      sourceDni: coordinator.deviceNetworkId, requestId: 'a', args: [:]])
+    appScript.evictZgtSubscriber(coordinator.deviceNetworkId, 'test')
+    appScript.playerAppRequestHandler([channel: 'playerAppRequest', action: 'requestZgtElection',
+      sourceDni: follower.deviceNetworkId, requestId: 'b', args: [:]])
+    List<Map> deliveries = appScript.scheduled.findAll { List job -> job[1] == 'deliverZgtElection' }.collect { List job -> (Map)job[2].data }
+
+    when: 'the answers are delivered late, in election order'
+    deliveries.each { Map data -> appScript.deliverZgtElection(data) }
+
+    then:
+    deliveries.size() == 2
+    coordinator.zgtElectionResults.isEmpty() // its answer was stale and it never held anything
+    follower.zgtElectionResults == ['proceed']
+    appScript.atomicState.readyForZgt.dni == follower.deviceNetworkId
+  }
+
+  def "an election stored before a hub reboot is cleared at startup so the first election is clean"() {
+    given:
+    Long staleAt = appScript.now() - 600000L
+    appScript.resetAppRuntimeMemory()
+    appScript.atomicState.readyForZgt = [dni: coordinator.deviceNetworkId, electedAt: staleAt, deviceIp: null, lastPayloadAt: staleAt + 1000L]
+    appScript.scheduled.clear()
+
+    when:
+    appScript.systemStartHandler()
+
+    then:
+    appScript.atomicState.readyForZgt == null
+
+    when: 'the first player to ask after the reboot is elected with a new revision and payload window'
+    Map outcome = appScript.electZgt(follower.deviceNetworkId)
+    appScript.scheduled.clear()
+    appScript.checkZgtElectionPayload()
+
+    then: 'the pre-reboot electedAt no longer applies, so the fresh election is not evicted'
+    outcome.result == 'proceed'
+    (outcome.revision as Long) > staleAt
+    appScript.atomicState.readyForZgt.dni == follower.deviceNetworkId
+    appScript.atomicState.readyForZgt.lastPayloadAt == null
+    !appScript.scheduled.any { List job -> job[1] == 'requestZgtReelection' }
+
+    and: 'the election arms the payload timer for its own window'
+    appScript.electZgt(extra.deviceNetworkId).result == 'wait'
+  }
+
+  def "startup does not clear an election a player already won since the hub started"() {
+    given:
+    appScript.resetAppRuntimeMemory()
+    appScript.atomicState.remove('readyForZgt')
+    appScript.electZgt(follower.deviceNetworkId)
+
+    when:
+    appScript.systemStartHandler()
+
+    then:
+    appScript.atomicState.readyForZgt.dni == follower.deviceNetworkId
+  }
+
+  def "an election from before the reboot is discarded even if a player asks before the startup handler runs"() {
+    given:
+    appScript.resetAppRuntimeMemory()
+    Long staleAt = appScript.now() - 100000L
+    appScript.atomicState.readyForZgt = [dni: coordinator.deviceNetworkId, electedAt: staleAt, deviceIp: null, lastPayloadAt: null]
+
+    when:
+    Map outcome = appScript.electZgt(follower.deviceNetworkId)
+
+    then: 'the follower is elected and the old holder is released with the new revision'
+    outcome.result == 'proceed'
+    outcome.previousDni == coordinator.deviceNetworkId
+    appScript.atomicState.readyForZgt.dni == follower.deviceNetworkId
+    (appScript.atomicState.readyForZgt.electedAt as Long) > staleAt
+  }
+
+  def "slow execution threshold is exclusive and logs a WARN naming the method"() {
+    expect:
+    !appScript.isSlowExecution(1000L)
+    appScript.isSlowExecution(1001L)
+    !appScript.isSlowExecution(null)
+    appScript.isSlowExecution(51L, 50L)
+
+    when:
+    appScript.logs.clear()
+    Boolean fast = appScript.reportSlowExecution('fastMethod', appScript.now())
+    Boolean slow = appScript.reportSlowExecution('slowMethod', appScript.now() - 1500L)
+
+    then:
+    !fast
+    slow
+    appScript.logs.count { String line -> line.startsWith('WARN') && line.contains('slowMethod') } == 1
+    !appScript.logs.any { String line -> line.contains('fastMethod') }
+  }
+
+  def "timedExecution returns the body's value and reports a slow body"() {
+    when:
+    appScript.logs.clear()
+    Object value = appScript.timedExecution('quick') { 42 }
+
+    then:
+    value == 42
+    appScript.logs.isEmpty()
+
+    when:
+    Object slowValue = appScript.timedExecution('sleeper') { Thread.sleep(1100); 'done' }
+
+    then:
+    slowValue == 'done'
+    appScript.logs.any { String line -> line.startsWith('WARN') && line.contains('sleeper') }
+  }
+
+  def "a lock wait over the threshold is logged separately, naming the lock"() {
+    when:
+    appScript.logs.clear()
+    appScript.noteLockWait('zgt', appScript.now())
+    appScript.noteLockWait('zgt', appScript.now() - 2000L)
+
+    then:
+    appScript.logs.count { String line -> line.startsWith('WARN') && line.contains('Slow lock wait') && line.contains('zgt') } == 1
+  }
+
+  def "slow-execution warnings follow the log level"() {
+    given:
+    appScript.settings = [logLevel: 'error']
+    appScript.logs.clear()
+
+    when:
+    appScript.reportSlowExecution('quietMethod', appScript.now() - 5000L)
+
+    then:
+    appScript.logs.isEmpty()
+  }
+
+  def "diagnostic counters are logged at debug once the minute ends and then start over"() {
+    given:
+    appScript.resetDiagnosticCounters()
+    appScript.logs.clear()
+    Long t0 = 9000000000000L + appScript.now()
+
+    when:
+    appScript.countDiagnostic('setZgtPayload:A:requested=false', t0)
+    appScript.countDiagnostic('setZgtPayload:A:requested=false', t0 + 10000L)
+    appScript.countDiagnostic('topologyAttributeHandler', t0 + 20000L)
+
+    then: 'nothing is logged while the window is open'
+    !appScript.logs.any { String line -> line.contains('Counts for the last minute') }
+
+    when:
+    appScript.countDiagnostic('topologyAttributeHandler', t0 + 61000L)
+
+    then:
+    appScript.logs.any { String line ->
+      line.startsWith('DEBUG') && line.contains('setZgtPayload:A:requested=false=2') && line.contains('topologyAttributeHandler=1')
+    }
+
+    when:
+    appScript.logs.clear()
+    appScript.countDiagnostic('topologyAttributeHandler', t0 + 130000L)
+
+    then: 'the next window holds only what was counted since'
+    appScript.logs.any { String line -> line.contains('topologyAttributeHandler=1') && !line.contains('setZgtPayload') }
+  }
+
+  def "setZgtPayload counts reports by source and requested flag"() {
+    given:
+    Map payload = [sourceDni: coordinator.deviceNetworkId, epoch: 1L, sequence: 1L, requested: true,
+      followersByCoordinator: ['RINCON_COORD': ['RINCON_FOLLOW']], groupNamesById: ['RINCON_COORD:1': 'Downstairs']]
+    appScript.resetDiagnosticCounters()
+    Long base = 8000000000000L + appScript.now()
+    appScript.countDiagnostic('prime', base)
+
+    when:
+    appScript.setZgtPayload(payload)
+    appScript.logs.clear()
+    appScript.countDiagnostic('flush', base + 70000L)
+
+    then:
+    appScript.logs.any { String line -> line.contains("setZgtPayload:${coordinator.deviceNetworkId}:requested=true=1") }
+  }
+
+  def "a follower asking for a coordinator with no cached AVT makes the coordinator resend its last full set"() {
+    given:
+    appScript.resetAppRuntimeMemory()
+
+    when:
+    appScript.requestCoordinatorEvents('RINCON_COORD', follower.deviceNetworkId)
+    runScheduledCallbacks(['requestAvtSnapshotCallback'])
+
+    then:
+    coordinator.avtSnapshotResends == 1
+  }
+
+  def "a burst of volume recalculation requests merges into one pending job covering every input"() {
+    given:
+    appScript.scheduled.clear()
+
+    when:
+    appScript.queueVolumeRecalculation(['RINCON_COORD'], [], false)
+    appScript.queueVolumeRecalculation(['RINCON_FOLLOW'], ['GROUP-DNI'], false)
+    appScript.queueVolumeRecalculation([], [], true)
+
+    then:
+    appScript.scheduled.count { List job -> job[1] == 'recalculateVolumeStateCallback' } == 1
+    appScript.scheduled.find { List job -> job[1] == 'recalculateVolumeStateCallback' }[2].overwrite == true
+    Map request = appScript.appMemoryMap('pendingVolumeRecalculation').request
+    request.players == ['RINCON_COORD', 'RINCON_FOLLOW'] as Set
+    request.groups == ['GROUP-DNI'] as Set
+    request.all == true
+
+    when: 'the job runs once and claims everything'
+    List<List> calls = []
+    appScript.metaClass.recalculateVolumeState = { Collection p, Collection g, Boolean a -> calls << [p, g, a] }
+    appScript.recalculateVolumeStateCallback()
+    appScript.recalculateVolumeStateCallback()
+
+    then: 'a second run finds nothing to do'
+    calls.size() == 1
+    calls[0][0] as Set == ['RINCON_COORD', 'RINCON_FOLLOW'] as Set
+    calls[0][2] == true
+    !appScript.appMemoryMap('pendingVolumeRecalculation').containsKey('request')
+  }
+
+  def "a request queued after the job ran schedules a new job, and a lost job is rescheduled once stale"() {
+    given:
+    appScript.queueVolumeRecalculation(['RINCON_COORD'], [], false)
+    runScheduledCallbacks(['recalculateVolumeStateCallback'])
+    appScript.scheduled.clear()
+
+    when:
+    appScript.queueVolumeRecalculation(['RINCON_FOLLOW'], [], false)
+
+    then:
+    appScript.scheduled.count { List job -> job[1] == 'recalculateVolumeStateCallback' } == 1
+
+    when: 'its job is lost and ten seconds pass'
+    appScript.scheduled.clear()
+    appScript.appMemoryMap('pendingVolumeRecalculation').request.queuedAt = appScript.now() - 11000L
+    appScript.queueVolumeRecalculation(['RINCON_EXTRA'], [], false)
+
+    then:
+    appScript.scheduled.count { List job -> job[1] == 'recalculateVolumeStateCallback' } == 1
+    appScript.appMemoryMap('pendingVolumeRecalculation').request.players.containsAll(['RINCON_FOLLOW', 'RINCON_EXTRA'])
+  }
+
+  def "a membership recalculation sends group volume and mute only to players that do not hold them"() {
+    given:
+    groupedTopology()
+    publishPreferences(false, false)
+    reportGrc('RINCON_COORD', 24, 'unmuted')
+    [coordinator, follower, extra].each { it.currentValues.groupVolume = 24; it.currentValues.groupMute = 'unmuted' }
+    extra.currentValues.groupVolume = 10
+    appScript.childEvents.clear()
+
+    when:
+    appScript.recalculateVolumeState([], [], true)
+
+    then: 'only the member whose value differs gets an event'
+    appScript.childEvents.findAll { Map e -> e.name == 'groupVolume' }*.device == [extra.deviceNetworkId]
+    !appScript.childEvents.any { Map e -> e.name == 'groupMute' }
+  }
+
+  def "an unchanged group device volume is not delivered again, a changed one is"() {
+    given:
+    groupedTopology()
+    publishPreferences(false, false)
+    group.currentValues.volume = 24
+    group.currentValues.groupVolume = 24
+    group.currentValues.mute = 'unmuted'
+    group.currentValues.groupMute = 'unmuted'
+    group.events.clear()
+
+    when:
+    appScript.queueGroupDeviceState('GROUP-DNI', [volume: 24, groupVolume: 24, mute: 'unmuted', groupMute: 'unmuted'])
+    appScript.drainGroupStateUpdates()
+
+    then:
+    group.emittedAttributes().isEmpty()
+
+    when:
+    appScript.queueGroupDeviceState('GROUP-DNI', [volume: 30, groupVolume: 30, mute: 'unmuted', groupMute: 'unmuted'])
+    appScript.drainGroupStateUpdates()
+
+    then:
+    group.emittedAttributes().volume == 30
+    group.emittedAttributes().groupVolume == 30
+    !group.emittedAttributes().containsKey('mute')
+  }
+
+  def "resolving members for a recalculation builds the RINCON lookup once"() {
+    when:
+    Map<String, ChildDeviceWrapper> byRincon = appScript.buildPlayersByRincon()
+
+    then:
+    byRincon.keySet() == ['RINCON_COORD', 'RINCON_FOLLOW', 'RINCON_EXTRA'] as Set
+    byRincon['RINCON_FOLLOW'].is(follower)
   }
 
   def "a release for a non-owner's stray payload carries the current election revision"() {
@@ -4584,6 +5045,7 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.state.zgtEventsByGroupId = ['RINCON_COORD:1': current['RINCON_COORD:1'].collect { Map e ->
       e.name == 'groupPlayerIds' ? [name: 'groupPlayerIds', value: 'RINCON_COORD'] : e }]
     appScript.scheduled.clear()
+    appScript.appMemoryMap('pendingVolumeRecalculation').clear()
 
     when:
     appScript.setZgtPayload(payload(2L))
@@ -4819,10 +5281,15 @@ class SonosAdvancedAppSpec extends Specification {
 
     when:
     appScript.requestCoordinatorEvents('RINCON_UNKNOWN', 'DNI-RINCON_FOLLOW')
-    appScript.requestCoordinatorEvents('RINCON_COORD', 'DNI-RINCON_FOLLOW')
 
     then:
     appScript.scheduled.isEmpty()
+
+    when: 'a known coordinator has no cache, the player is asked for its last full set instead of replaying'
+    appScript.requestCoordinatorEvents('RINCON_COORD', 'DNI-RINCON_FOLLOW')
+
+    then:
+    appScript.scheduled*.getAt(1) == ['requestAvtSnapshotCallback']
   }
 
   def "ZGT topology changes never replay AVT and the AVT cache is cleared at hub start"() {

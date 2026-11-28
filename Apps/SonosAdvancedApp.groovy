@@ -357,6 +357,20 @@ preferences {
 // A player told to release its ZGT subscription is not told again inside this window.
 @Field static final Long ZGT_RELEASE_COOLDOWN_MS = 60000L
 @Field static final String ZGT_RELEASE_REQUESTS_MEMORY_KEY = 'zgtReleaseRequests'
+// Set in app memory when an election is made (or the stored one is cleared at startup). App memory is empty after a
+// hub reboot, so an election stored without this marker is from before the reboot and must not answer anyone.
+@Field static final String ZGT_ELECTION_SESSION_MEMORY_KEY = 'zgtElectionSession'
+// Players this app told to proceed and has not since told to wait or release: the only ones that can hold a ZGT
+// subscription because of an election, so a plain `wait` for anyone else needs no driver call. Re-derivable memory: it
+// is empty after a hub start, when every player's subscriptions are gone too.
+@Field static final String ZGT_GRANTED_MEMORY_KEY = 'zgtGrantedPlayers'
+// Volume recalculation requests merge into one pending request per burst.
+@Field static final String PENDING_VOLUME_RECALC_MEMORY_KEY = 'pendingVolumeRecalculation'
+@Field static final Long VOLUME_RECALC_COALESCE_MS = 500L
+@Field static final Long VOLUME_RECALC_JOB_STALE_MS = 10000L
+@Field static final List<String> GROUP_VOLUME_ATTRIBUTES = ['volume', 'groupVolume', 'mute', 'groupMute'].asImmutable()
+// Re-election asks go to one player at a time; the next is asked only while nobody holds the election.
+@Field static final Long ZGT_REELECTION_STAGGER_MS = 400L
 @Field static final String LAST_PROCESSED_TOPOLOGY_STATE_KEY = 'lastProcessedTopologyByDni'
 @Field static final String ALARM_REQUEST_ATTRIBUTE = 'sonosAlarmRequest'
 @Field static final List<String> SHARED_PLAYER_PLAYBACK_ATTRIBUTES = [
@@ -531,7 +545,8 @@ preferences {
   AUDIO_CLIP_QUEUES_STATE_KEY, GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY, AVT_EVENTS_BY_DNI_STATE_KEY,
   PLAYER_READINGS_STATE_KEY, GROUP_RENDERING_STATE_KEY, PENDING_GROUP_RENDERING_STATE_KEY,
   DEVICE_COMMAND_CLEAR_TIMES_STATE_KEY, PENDING_GROUP_STATE_QUEUE_KEY, CATALOG_SNAPSHOTS_MEMORY_KEY, GROUP_COMMAND_INBOX_MEMORY_KEY,
-  UNMUTE_RESTORE_LEVELS_MEMORY_KEY, HUB_SESSION_MEMORY_KEY, ZGT_RELEASE_REQUESTS_MEMORY_KEY
+  UNMUTE_RESTORE_LEVELS_MEMORY_KEY, HUB_SESSION_MEMORY_KEY, ZGT_RELEASE_REQUESTS_MEMORY_KEY,
+  ZGT_ELECTION_SESSION_MEMORY_KEY, ZGT_GRANTED_MEMORY_KEY, PENDING_VOLUME_RECALC_MEMORY_KEY
 ]
 @Field final List<String> ATOMIC_MIGRATED_STATE_KEYS = [
   ZGT_PAYLOAD_STATE_KEY,
@@ -679,16 +694,103 @@ void saveAppMemoryMap(String key, Map<String, Map> value) {
 
 /** Run fn with the live in-memory map for key while holding that key's lock. */
 Object withMemoryMap(String key, Closure fn) {
-  synchronized(appLock("memory:${key}".toString())) { return fn.call(appMemoryMap(key)) }
+  Long waitStart = now()
+  synchronized(appLock("memory:${key}".toString())) {
+    noteLockWait("memory:${key}", waitStart)
+    return fn.call(appMemoryMap(key))
+  }
 }
 
 Map<String, Map> memoryMapCopy(String key) {
   return (Map<String, Map>)withMemoryMap(key) { Map<String, Map> live -> new LinkedHashMap<String, Map>(live) }
 }
 
+// =============================================================================
+// Slow-execution diagnostics
+// Executions of the key entry points that take over SLOW_EXECUTION_THRESHOLD_MS log a WARN naming the method, and a
+// wait for an app lock over the threshold is logged separately. Counters log once a minute at debug. Both ride on the
+// level-gated log helpers; the cost per call is one now() read and, once a minute, one debug line.
+// =============================================================================
+@Field static final Long SLOW_EXECUTION_THRESHOLD_MS = 1000L
+@Field static final Long DIAGNOSTIC_COUNTER_WINDOW_MS = 60000L
+@Field static final String DIAGNOSTIC_WINDOW_START_KEY = '@windowStart'
+@Field static final ConcurrentHashMap<String, Long> DIAGNOSTIC_COUNTERS = new ConcurrentHashMap<String, Long>()
+
+/** True when an execution or lock wait took longer than the threshold. */
+@CompileStatic
+Boolean isSlowExecution(Long elapsedMs, Long thresholdMs = SLOW_EXECUTION_THRESHOLD_MS) {
+  return elapsedMs != null && elapsedMs > thresholdMs
+}
+
+/** Log a WARN when `name` ran longer than the threshold; returns true when it did. */
+Boolean reportSlowExecution(String name, Long startedAt, Long thresholdMs = SLOW_EXECUTION_THRESHOLD_MS) {
+  Long elapsed = now() - startedAt
+  if(!isSlowExecution(elapsed, thresholdMs)) { return false }
+  logWarn("Slow execution: ${name} took ${elapsed} ms (threshold ${thresholdMs} ms); lock waits over the threshold are logged separately")
+  return true
+}
+
+/** Run body and report it when it was slow. Whatever the body returns is returned. */
+Object timedExecution(String name, Closure body) {
+  Long startedAt = now()
+  try { return body.call() }
+  finally { reportSlowExecution(name, startedAt) }
+}
+
+/** Call as the first statement inside a synchronized(appLock(...)) block, with the time taken before entering it. */
+void noteLockWait(String lockName, Long waitStartedAt) {
+  Long waited = now() - waitStartedAt
+  if(isSlowExecution(waited)) {
+    logWarn("Slow lock wait: ${lockName} was held by another execution for ${waited} ms")
+  }
+}
+
+/** Test and diagnostics hook: forget every counter and start a new window. */
+void resetDiagnosticCounters() {
+  synchronized(DIAGNOSTIC_COUNTERS) { DIAGNOSTIC_COUNTERS.clear() }
+}
+
+/** Finish the counter window when it is over and return its counts; null while it is still open. */
+Map<String, Long> rollDiagnosticCounters(Long nowMs) {
+  String prefix = "${app.id}|".toString()
+  String startKey = prefix + DIAGNOSTIC_WINDOW_START_KEY
+  Map<String, Long> finished = null
+  synchronized(DIAGNOSTIC_COUNTERS) {
+    Long windowStart = DIAGNOSTIC_COUNTERS.get(startKey)
+    if(windowStart == null) {
+      DIAGNOSTIC_COUNTERS.put(startKey, nowMs)
+      return null
+    }
+    if(nowMs - windowStart < DIAGNOSTIC_COUNTER_WINDOW_MS) { return null }
+    finished = new TreeMap<String, Long>()
+    List<String> keys = new ArrayList<String>(DIAGNOSTIC_COUNTERS.keySet())
+    keys.each { String key ->
+      if(key.startsWith(prefix) && key != startKey) {
+        finished.put(key.substring(prefix.length()), DIAGNOSTIC_COUNTERS.remove(key))
+      }
+    }
+    DIAGNOSTIC_COUNTERS.put(startKey, nowMs)
+  }
+  return finished
+}
+
+/** Count one occurrence of `name` in the current one-minute window; the previous window is logged at debug when it ends. */
+void countDiagnostic(String name, Long nowMs = now()) {
+  Map<String, Long> finished = rollDiagnosticCounters(nowMs)
+  if(finished != null && !finished.isEmpty()) {
+    logDebug("Counts for the last minute: ${finished.collect { String key, Long count -> "${key}=${count}" }.join(', ')}")
+  }
+  String key = "${app.id}|${name}".toString()
+  synchronized(DIAGNOSTIC_COUNTERS) {
+    DIAGNOSTIC_COUNTERS.put(key, (DIAGNOSTIC_COUNTERS.get(key) ?: 0L) + 1L)
+  }
+}
+
 /** Read-modify-write an atomicState key under its lock. The closure receives the current value. */
 Object mutateAppData(String key, Closure fn) {
+  Long waitStart = now()
   synchronized(appLock("atomic:${key}")) {
+    noteLockWait("atomic:${key}", waitStart)
     Object current = atomicState[key]
     Object next = fn.call(current)
     // A no-change pass (including a volume command's unchanged preference merge) must not rewrite the value.
@@ -720,7 +822,9 @@ Boolean advanceSequenceMark(String memoryKey, String streamKey, Object epochRaw,
   Long epoch = sequenceNumber(epochRaw)
   Long sequence = sequenceNumber(sequenceRaw)
   if(epoch == null || sequence == null) { return true }
+  Long waitStart = now()
   synchronized(appLock('sequence')) {
+    noteLockWait('sequence', waitStart)
     Map<String, Map> marks = appMemoryMap(memoryKey)
     Map mark = marks.get(streamKey)
     if(mark != null) {
@@ -1652,6 +1756,7 @@ void synchronizeDiscoveryChildLogLevel() {
 void systemStartHandler(Object event = null) {
   // Players re-subscribe after boot and Sonos sends a full AVT on subscribe, so the cache refills itself.
   appMemory().remove(AVT_EVENTS_BY_DNI_STATE_KEY)
+  resetZgtElectionAfterStart()
 }
 
 
@@ -3087,30 +3192,33 @@ void applyPlayerAttributeUpdate(String playerDni, Map<String, Object> attributes
  * WebSocket update queues up to four attribute events; the last-processed
  * snapshot dedupes the burst so downstream work runs once per change. */
 void topologyAttributeHandler(Event event) {
-  ChildDeviceWrapper player = resolveTopologyEventPlayer(event)
-  if(player == null) { return }
-  String playerDni = player.getDeviceNetworkId()?.toString()
-  String coordinatorId = player.currentValue('groupCoordinatorId', true)?.toString()
-      ?: player.getDataValue('groupCoordinatorId')?.toString()
-  String groupPlayerIdsRaw = player.currentValue('groupPlayerIds', true)?.toString()
-      ?: player.getDataValue('groupPlayerIds')?.toString()
-  List<String> playerIds = normalizeGroupPlayerIds(groupPlayerIdsRaw)
-  Boolean duplicate = false
-  mutateAppData(LAST_PROCESSED_TOPOLOGY_STATE_KEY) { Object current ->
-    Map<String, Map> lastProcessed = current instanceof Map ? new LinkedHashMap<String, Map>((Map<String, Map>)current) : [:]
-    Map previous = lastProcessed[playerDni]
-    if(previous != null && previous.coordinatorId?.toString() == coordinatorId &&
-        normalizeGroupPlayerIds(previous.playerIds) == playerIds) {
-      duplicate = true
-      return current
+  countDiagnostic('topologyAttributeHandler')
+  timedExecution('topologyAttributeHandler') {
+    ChildDeviceWrapper player = resolveTopologyEventPlayer(event)
+    if(player == null) { return }
+    String playerDni = player.getDeviceNetworkId()?.toString()
+    String coordinatorId = player.currentValue('groupCoordinatorId', true)?.toString()
+        ?: player.getDataValue('groupCoordinatorId')?.toString()
+    String groupPlayerIdsRaw = player.currentValue('groupPlayerIds', true)?.toString()
+        ?: player.getDataValue('groupPlayerIds')?.toString()
+    List<String> playerIds = normalizeGroupPlayerIds(groupPlayerIdsRaw)
+    Boolean duplicate = false
+    mutateAppData(LAST_PROCESSED_TOPOLOGY_STATE_KEY) { Object current ->
+      Map<String, Map> lastProcessed = current instanceof Map ? new LinkedHashMap<String, Map>((Map<String, Map>)current) : [:]
+      Map previous = lastProcessed[playerDni]
+      if(previous != null && previous.coordinatorId?.toString() == coordinatorId &&
+          normalizeGroupPlayerIds(previous.playerIds) == playerIds) {
+        duplicate = true
+        return current
+      }
+      lastProcessed[playerDni] = [coordinatorId: coordinatorId, playerIds: playerIds]
+      return lastProcessed
     }
-    lastProcessed[playerDni] = [coordinatorId: coordinatorId, playerIds: playerIds]
-    return lastProcessed
+    if(duplicate) { return }
+    Map payload = [groupId: player.currentValue('groupId', true)?.toString(),
+      coordinatorId: coordinatorId, playerIds: playerIds, observedAt: now(), playerDni: playerDni]
+    processTopologyPayload(player, payload)
   }
-  if(duplicate) { return }
-  Map payload = [groupId: player.currentValue('groupId', true)?.toString(),
-    coordinatorId: coordinatorId, playerIds: playerIds, observedAt: now(), playerDni: playerDni]
-  processTopologyPayload(player, payload)
 }
 
 ChildDeviceWrapper resolveTopologyEventPlayer(Event event) {
@@ -3125,31 +3233,35 @@ ChildDeviceWrapper resolveTopologyEventPlayer(Event event) {
 
 /** Apply one rebuilt topology payload to policy refresh and in-flight group/announcement operations. */
 void processTopologyPayload(ChildDeviceWrapper player, Map payload) {
-  synchronized(appLock('work')) {
-    String playerDni = player?.getDeviceNetworkId()?.toString()
-    if(player == null || !(payload instanceof Map)) { return }
-    updateGroupDevices(payload.coordinatorId?.toString(), normalizeGroupPlayerIds(payload.playerIds))
-    Map operation = getActiveGroupOperation()
-    String playerId = player.getDataValue('id')?.toString()
-    if(operation != null && playerId && normalizeGroupPlayerIds(operation.requiredPlayerIds).contains(playerId)) {
-      Long observedAt = (payload.observedAt ?: now()) as Long
-      Map<String, Map> observations = operation.topologyObservations instanceof Map
-          ? (Map<String, Map>)operation.topologyObservations
-          : [:]
-      observations[playerId] = [
-        groupId: payload.groupId?.toString(),
-        coordinatorId: payload.coordinatorId?.toString(),
-        playerIds: normalizeGroupPlayerIds(payload.playerIds),
-        observedAt: observedAt
-      ]
-      operation.topologyObservations = observations
+  timedExecution('processTopologyPayload') {
+    Long workWaitStart = now()
+    synchronized(appLock('work')) {
+      noteLockWait('work', workWaitStart)
+      String playerDni = player?.getDeviceNetworkId()?.toString()
+      if(player == null || !(payload instanceof Map)) { return }
+      updateGroupDevices(payload.coordinatorId?.toString(), normalizeGroupPlayerIds(payload.playerIds))
+      Map operation = getActiveGroupOperation()
+      String playerId = player.getDataValue('id')?.toString()
+      if(operation != null && playerId && normalizeGroupPlayerIds(operation.requiredPlayerIds).contains(playerId)) {
+        Long observedAt = (payload.observedAt ?: now()) as Long
+        Map<String, Map> observations = operation.topologyObservations instanceof Map
+            ? (Map<String, Map>)operation.topologyObservations
+            : [:]
+        observations[playerId] = [
+          groupId: payload.groupId?.toString(),
+          coordinatorId: payload.coordinatorId?.toString(),
+          playerIds: normalizeGroupPlayerIds(payload.playerIds),
+          observedAt: observedAt
+        ]
+        operation.topologyObservations = observations
 
-      logDebug("Received topology report from ${playerId} for operation ${operation.operationId} at ${observedAt}")
-      saveActiveGroupOperation(operation)
-      runIn(1, 'advanceGroupTopologyOperation', [
-        overwrite: true,
-        data: [operationId: operation.operationId]
-      ])
+        logDebug("Received topology report from ${playerId} for operation ${operation.operationId} at ${observedAt}")
+        saveActiveGroupOperation(operation)
+        runIn(1, 'advanceGroupTopologyOperation', [
+          overwrite: true,
+          data: [operationId: operation.operationId]
+        ])
+      }
     }
   }
 }
@@ -3237,10 +3349,17 @@ Map<String, Object> electZgt(String dni) {
   Boolean elected = false
   String previousDni = null
   Object ready = null
+  Long zgtWaitStart = now()
   synchronized(appLock('zgt')) {
+    noteLockWait('zgt', zgtWaitStart)
     ready = mutateAppData(READY_FOR_ZGT_STATE_KEY) { Object current ->
       Map election = normalizeZgtElection(current, nowMs)
-      if(election != null && !zgtSubscriberAlive(election, nowMs)) {
+      if(election != null && !zgtElectionMadeThisSession()) {
+        // Persisted across a hub reboot (or code save) before any election of this session: nobody was told to hold it.
+        logInfo("Discarding ZGT election for ${election.dni} made before this hub start; electing ${dni}")
+        previousDni = election.dni?.toString()
+        election = null
+      } else if(election != null && !zgtSubscriberAlive(election, nowMs)) {
         logInfo("Evicting ZGT subscriber ${election.dni}: no longer live; electing ${dni}")
         previousDni = election.dni?.toString()
         election = null
@@ -3251,6 +3370,7 @@ Map<String, Object> electZgt(String dni) {
       }
       return election
     }
+    appMemory().put(ZGT_ELECTION_SESSION_MEMORY_KEY, Boolean.TRUE)
   }
   if(elected) {
     runInMillis(ZGT_ELECTION_PAYLOAD_TIMEOUT_MS + 1000L, 'checkZgtElectionPayload', [overwrite: true])
@@ -3258,8 +3378,41 @@ Map<String, Object> electZgt(String dni) {
   // Keep the winner stable across repeated initialize calls; only it may retry its subscription.
   Boolean won = ((Map)ready).dni == dni
   Map<String, Object> outcome = [result: won ? 'proceed' : 'wait', revision: zgtElectionRevision((Map)ready)]
+  countDiagnostic("zgtElection:${outcome.result}${elected ? ':elected' : ''}".toString())
   if(elected && previousDni && previousDni != dni) { outcome.previousDni = previousDni }
   return outcome
+}
+
+/** True once this app instance (since the last hub start or code save) has made or reset an election. */
+Boolean zgtElectionMadeThisSession() {
+  return appMemory().get(ZGT_ELECTION_SESSION_MEMORY_KEY) == Boolean.TRUE
+}
+
+/**
+ * Hub start: an election that persisted in atomicState across the reboot answers nobody. Its holder's subscription died
+ * with the reboot and its electedAt predates the payload window, so keeping it only makes checkZgtElectionPayload evict
+ * it minutes later while players were already told to proceed. Clear it so the first post-reboot request is a clean
+ * election with a new revision and payload window; electZgt arms the payload timer. An election made this session
+ * (a player that initialized before this handler ran) is kept.
+ */
+void resetZgtElectionAfterStart() {
+  Boolean cleared = false
+  Long zgtWaitStart = now()
+  synchronized(appLock('zgt')) {
+    noteLockWait('zgt', zgtWaitStart)
+    if(!zgtElectionMadeThisSession()) {
+      mutateAppData(READY_FOR_ZGT_STATE_KEY) { Object current ->
+        cleared = current != null
+        return null
+      }
+      appMemory().put(ZGT_ELECTION_SESSION_MEMORY_KEY, Boolean.TRUE)
+    }
+  }
+  if(cleared) {
+    logInfo('Cleared the ZGT election stored before the hub started; the next player to ask is elected')
+    // Any timer left from the earlier election is for a holder that no longer exists.
+    unschedule('checkZgtElectionPayload')
+  }
 }
 
 /** The election's revision: when it was made, which only grows. */
@@ -3297,7 +3450,9 @@ Boolean zgtSubscriberAlive(Map election, Long nowMs) {
 /** Clear the election when `dni` holds it. Returns true when it did, so the caller can start a re-election. */
 Boolean evictZgtSubscriber(String dni, String reason) {
   Boolean evicted = false
+  Long zgtWaitStart = now()
   synchronized(appLock('zgt')) {
+    noteLockWait('zgt', zgtWaitStart)
     mutateAppData(READY_FOR_ZGT_STATE_KEY) { Object current ->
       Map election = normalizeZgtElection(current, now())
       if(election != null && election.dni == dni) {
@@ -3315,7 +3470,9 @@ Boolean evictZgtSubscriber(String dni, String reason) {
 /** Timer set at election: evict the winner when it never delivered a payload. */
 void checkZgtElectionPayload() {
   String staleDni = null
+  Long zgtWaitStart = now()
   synchronized(appLock('zgt')) {
+    noteLockWait('zgt', zgtWaitStart)
     Map election = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], now())
     if(election != null && election.lastPayloadAt == null && !zgtSubscriberAlive(election, now())) {
       staleDni = election.dni?.toString()
@@ -3324,82 +3481,114 @@ void checkZgtElectionPayload() {
   if(staleDni) { evictZgtSubscriber(staleDni, 'no ZGT payload within the election window') }
 }
 
-/** Ask every other player to repeat its election request; the first eligible one becomes the subscriber. */
+/**
+ * Ask the other players to repeat their election request, one at a time. The first eligible player to ask wins, so
+ * asking everyone at once only makes N requests for one election; each ask is its own callback and is skipped once an
+ * election exists.
+ */
 void requestZgtReelection(Map data) {
   String excludeDni = data?.excludeDni?.toString()
-  getChildDevices().findAll { ChildDeviceWrapper child ->
-    child.getDataValue('id') && child.getDeviceNetworkId() != excludeDni && !child.getDeviceNetworkId()?.contains('SonosGroupDevice')
-  }.each { ChildDeviceWrapper child ->
+  List<String> candidates = getChildDevices().findAll { ChildDeviceWrapper child ->
+    String dni = child.getDeviceNetworkId()
+    child.getDataValue('id') && dni != excludeDni && !dni?.contains('SonosGroupDevice')
+  }.collect { ChildDeviceWrapper child -> child.getDeviceNetworkId()?.toString() }
+  if(candidates.isEmpty()) { return }
+  askNextZgtReelectionCandidate([candidates: candidates, index: 0])
+}
+
+/** Ask candidates[index] to re-run its election request unless an election already exists, then schedule the next. */
+void askNextZgtReelectionCandidate(Map data) {
+  List<String> candidates = data?.candidates instanceof List ? (List<String>)data.candidates : []
+  Integer index = (data?.index ?: 0) as Integer
+  if(index >= candidates.size()) { return }
+  Boolean electionExists = false
+  Long waitStart = now()
+  synchronized(appLock('zgt')) {
+    noteLockWait('zgt', waitStart)
+    electionExists = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], now()) != null
+  }
+  if(electionExists) { return }
+  ChildDeviceWrapper child = getChildDevice(candidates[index])
+  if(child != null) {
     try { child.reevaluateZgtElection() }
-    catch(Exception e) { logDebug("Could not ask ${child.getDeviceNetworkId()} to re-run the ZGT election: ${e.message}") }
+    catch(Exception e) { logDebug("Could not ask ${candidates[index]} to re-run the ZGT election: ${e.message}") }
+  }
+  if(index + 1 < candidates.size()) {
+    runInMillis(ZGT_REELECTION_STAGGER_MS, 'askNextZgtReelectionCandidate', [overwrite: false, data: [candidates: candidates, index: index + 1]])
   }
 }
 
 Boolean playerAppRequestHandler(Object event) {
-  Map request
-  if(event instanceof Map && !((Map)event).containsKey('value') && !((Map)event).containsKey('data')) {
-    request = (Map)event
-  } else {
-    try { request = (Map)parseJson(event?.value?.toString()) }
-    catch(Exception e) {
-      logWarn("Ignoring malformed player app request: ${e.message}")
+  return (Boolean)timedExecution('playerAppRequestHandler') {
+    Map request
+    if(event instanceof Map && !((Map)event).containsKey('value') && !((Map)event).containsKey('data')) {
+      request = (Map)event
+    } else {
+      try { request = (Map)parseJson(event?.value?.toString()) }
+      catch(Exception e) {
+        logWarn("Ignoring malformed player app request: ${e.message}")
+        return false
+      }
+    }
+    String playerDni = request?.sourceDni?.toString()
+    ChildDeviceWrapper player = playerDni ? getChildDevice(playerDni) : null
+    if(player == null || !player.getDataValue('id') || request.channel != 'playerAppRequest') {
+      logDebug("Ignoring player app request action=${request?.action ?: 'unknown'}, requestId=${request?.requestId ?: 'unknown'}, sourceDni=${playerDni ?: 'unknown'}, owned=${player != null}, hasPlayerId=${player?.getDataValue('id') != null}, channel=${request?.channel ?: 'unknown'}")
       return false
     }
+    Map args = request.args instanceof Map ? (Map)request.args : [:]
+    Long eventAgeMs = args.createdAt != null
+        ? Math.max(0L, now() - (args.createdAt as Long)) : -1L
+    logDebug("Received player app request action=${request.action ?: 'unknown'}, eventRequestId=${request.requestId ?: 'unknown'}, ttsRequestId=${args.requestId ?: 'none'}, correlation=${args.correlationId ?: 'none'}, sourceDni=${playerDni}, ageMs=${eventAgeMs}")
+    switch(request.action?.toString()) {
+      case 'refreshPolicy':
+        runInMillis(1, 'refreshPlayerPolicyCallback', [overwrite: false, data: [playerDni: playerDni]])
+        return true
+      case 'requestZgtElection':
+        // Answer from a scheduled execution so no child call runs inside this request. The election is already
+        // written, so the old holder's payloads are rejected; the winner is informed first, then the old holder.
+        Map<String, Object> outcome = electZgt(playerDni)
+        runInMillis(1, 'deliverZgtElection', [
+          overwrite: false,
+          data: [playerDni: playerDni, result: outcome.result, revision: outcome.revision]
+        ])
+        // The displaced holder is released from its own callback so no callback calls more than one driver.
+        if(outcome.previousDni && outcome.previousDni != playerDni) {
+          runInMillis(1, 'deliverZgtRelease', [overwrite: false, data: [playerDni: outcome.previousDni, revision: outcome.revision]])
+        }
+        return true
+      case 'reportPlayerOffline':
+        evictZgtSubscriber(playerDni, 'player reported offline')
+        return true
+      case 'needCurrentlyPlayingStates':
+        runInMillis(1, 'republishCurrentlyPlayingStates', [
+          overwrite: true,
+          data: [playerDni: playerDni]
+        ])
+        return true
+      case 'enqueueAudioClip':
+        enqueuePlayerAudioClip(player, args)
+        return true
+      case 'stopAudioClip':
+        // The cancel goes to the driver, so it runs from a new execution rather than inside this request.
+        runInMillis(1, 'stopPlayerAudioClipCallback', [overwrite: false,
+          data: [playerDni: playerDni, highPriority: args.highPriority == true]])
+        return true
+      case 'groupRendering':
+        Set<String> renderingNames = namesPassingSequence(SEQUENCE_ACCEPTED_MEMORY_KEY, "${playerDni}:grc".toString(),
+            ['groupVolume', 'groupMute'].findAll { String name -> args[name] != null }, request.epoch, request.sequence, false)
+        if(!renderingNames.isEmpty()) {
+          runInMillis(1, 'publishGroupRenderingCallback', [overwrite: false,
+            data: [sourceId: player.getDataValue('id')?.toString(), playerDni: playerDni, args: args.subMap(renderingNames),
+              epoch: request.epoch, sequence: request.sequence]])
+        }
+        return true
+      default:
+        logWarn("Ignoring unsupported player app request action '${request.action}'")
+        return false
+    }
+    return true
   }
-  String playerDni = request?.sourceDni?.toString()
-  ChildDeviceWrapper player = playerDni ? getChildDevice(playerDni) : null
-  if(player == null || !player.getDataValue('id') || request.channel != 'playerAppRequest') {
-    logDebug("Ignoring player app request action=${request?.action ?: 'unknown'}, requestId=${request?.requestId ?: 'unknown'}, sourceDni=${playerDni ?: 'unknown'}, owned=${player != null}, hasPlayerId=${player?.getDataValue('id') != null}, channel=${request?.channel ?: 'unknown'}")
-    return false
-  }
-  Map args = request.args instanceof Map ? (Map)request.args : [:]
-  Long eventAgeMs = args.createdAt != null
-      ? Math.max(0L, now() - (args.createdAt as Long)) : -1L
-  logDebug("Received player app request action=${request.action ?: 'unknown'}, eventRequestId=${request.requestId ?: 'unknown'}, ttsRequestId=${args.requestId ?: 'none'}, correlation=${args.correlationId ?: 'none'}, sourceDni=${playerDni}, ageMs=${eventAgeMs}")
-  switch(request.action?.toString()) {
-    case 'refreshPolicy':
-      runInMillis(1, 'refreshPlayerPolicyCallback', [overwrite: false, data: [playerDni: playerDni]])
-      return true
-    case 'requestZgtElection':
-      // Answer from a scheduled execution so no child call runs inside this request. The election is already
-      // written, so the old holder's payloads are rejected; the winner is informed first, then the old holder.
-      Map<String, Object> outcome = electZgt(playerDni)
-      runInMillis(1, 'deliverZgtElection', [
-        overwrite: false,
-        data: [playerDni: playerDni, result: outcome.result, revision: outcome.revision, releaseDni: outcome.previousDni]
-      ])
-      return true
-    case 'reportPlayerOffline':
-      evictZgtSubscriber(playerDni, 'player reported offline')
-      return true
-    case 'needCurrentlyPlayingStates':
-      runInMillis(1, 'republishCurrentlyPlayingStates', [
-        overwrite: true,
-        data: [playerDni: playerDni]
-      ])
-      return true
-    case 'enqueueAudioClip':
-      enqueuePlayerAudioClip(player, args)
-      return true
-    case 'stopAudioClip':
-      // The cancel goes to the driver, so it runs from a new execution rather than inside this request.
-      runInMillis(1, 'stopPlayerAudioClipCallback', [overwrite: false,
-        data: [playerDni: playerDni, highPriority: args.highPriority == true]])
-      return true
-    case 'groupRendering':
-      Set<String> renderingNames = namesPassingSequence(SEQUENCE_ACCEPTED_MEMORY_KEY, "${playerDni}:grc".toString(),
-          ['groupVolume', 'groupMute'].findAll { String name -> args[name] != null }, request.epoch, request.sequence, false)
-      if(!renderingNames.isEmpty()) {
-        runInMillis(1, 'publishGroupRenderingCallback', [overwrite: false,
-          data: [sourceId: player.getDataValue('id')?.toString(), playerDni: playerDni, args: args.subMap(renderingNames),
-            epoch: request.epoch, sequence: request.sequence]])
-      }
-      return true
-    default:
-      logWarn("Ignoring unsupported player app request action '${request.action}'")
-      return false
-  }
-  return true
 }
 
 /** Refresh one player's announcement policy snapshot from a new execution. */
@@ -3419,20 +3608,52 @@ void publishGroupRenderingCallback(Map data) {
 }
 
 /**
- * Deliver a ZGT election answer to its player after the requesting call has returned. A handoff is one callback:
- * the winner hears first, then the displaced holder is released, so the two can never run in the other order.
- * Both carry the election revision, which the driver uses to ignore an answer older than one it has acted on.
+ * Deliver a ZGT election answer to its player after the requesting call has returned, from a callback of its own
+ * that calls only that player. The answer was decided when the player asked and callbacks can run tens of seconds
+ * later, so the election is re-read under the lock elections change under: a `proceed` that is no longer true becomes
+ * `wait` carrying the current revision, and an answer for a player that holds a newer election is dropped (a late
+ * `wait` would make the winner release its subscription). A `wait` goes to the driver only when this app told that
+ * player to proceed earlier; any other player holds nothing the answer could release.
  */
 void deliverZgtElection(Map data) {
-  String playerDni = data?.playerDni?.toString()
-  Long revision = (data?.revision ?: 0L) as Long
-  ChildDeviceWrapper player = playerDni ? getChildDevice(playerDni) : null
-  if(player != null) {
-    try { player.zgtElectionResult(data.result?.toString(), revision) }
+  timedExecution('deliverZgtElection') {
+    String playerDni = data?.playerDni?.toString()
+    Long requestedRevision = (data?.revision ?: 0L) as Long
+    ChildDeviceWrapper player = playerDni ? getChildDevice(playerDni) : null
+    Map current = null
+    Long waitStart = now()
+    synchronized(appLock('zgt')) {
+      noteLockWait('zgt', waitStart)
+      current = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], now())
+    }
+    String currentDni = current?.dni?.toString()
+    Long currentRevision = current != null ? zgtElectionRevision(current) : requestedRevision
+    Boolean holdsNow = currentDni != null && currentDni == playerDni
+    Boolean unchanged = holdsNow && currentRevision == requestedRevision
+    String result = data?.result?.toString()
+    if(player == null) { return }
+    if(holdsNow && !unchanged) {
+      // The player holds a newer election than this answer; that election queued its own answer.
+      logDebug("Dropping a stale ZGT election answer for ${playerDni}: revision ${requestedRevision}, current ${currentRevision}")
+      return
+    }
+    if(result == 'proceed' && !unchanged) {
+      logInfo("ZGT election answer for ${playerDni} is stale (revision ${requestedRevision}); it will wait for ${currentDni ?: 'the next election'}")
+      result = 'wait'
+    }
+    if(result == 'proceed') {
+      withMemoryMap(ZGT_GRANTED_MEMORY_KEY) { Map<String, Map> granted -> granted[playerDni] = [revision: currentRevision] }
+    } else {
+      Boolean wasGranted = (Boolean)withMemoryMap(ZGT_GRANTED_MEMORY_KEY) { Map<String, Map> granted -> granted.remove(playerDni) != null }
+      if(!wasGranted) {
+        logDebug("Not calling ${playerDni} for a ZGT wait: it was never told to proceed")
+        return
+      }
+    }
+    countDiagnostic("zgtElectionDelivered:${result}".toString())
+    try { player.zgtElectionResult(result, currentRevision) }
     catch(Exception e) { logWarn("Could not deliver ZGT election result to ${playerDni}: ${e.message}") }
   }
-  String releaseDni = data?.releaseDni?.toString()
-  if(releaseDni && releaseDni != playerDni) { deliverZgtRelease([playerDni: releaseDni, revision: revision]) }
 }
 
 /** Republish the complete latest leader AVT after a low-frequency settings save. */
@@ -6251,92 +6472,128 @@ String getExpiredGroupOperationDeadlinePhase(Map operation) {
 
 
 void advanceGroupTopologyOperation(Map data = [:]) {
-  synchronized(appLock('work')) {
-    Map operation = getActiveGroupOperation()
-    String callbackOperationId = data?.operationId as String
-    if(operation == null || (callbackOperationId && callbackOperationId != operation.operationId)) {
-      return
-    }
-    String expiredDeadlinePhase = getExpiredGroupOperationDeadlinePhase(operation)
-    if(expiredDeadlinePhase) {
-      String detail = "Timed out during ${expiredDeadlinePhase}. ${summarizeGroupOperationProgress(operation)}. "
-      detail += "Last topology: ${summarizeGroupOperationTopology([observations: operation.lastTopologyObservations])}"
-      failGroupOperation(operation, 'GROUP_OPERATION_TIMEOUT', detail)
-      return
-    }
-    registerGroupOperationOnPlayers(operation, operation.requiredPlayerIds)
-
-    Map topology = readGroupOperationTopology(operation)
-    if(operation.evictUnlistedOnly == true) {
-      Map coordinatorTopology = readEvictionCoordinatorTopology(operation)
-      if(coordinatorTopology != null) {
-        // The configured coordinator's groupPlayerIds data value is updated by
-        // its live group event stream and is authoritative for removal-only
-        // eviction. A follower event is not required before acting.
-        topology = coordinatorTopology
-      }
-    }
-    operation.observedGroupId = topology.groupId
-    operation.observedCoordinatorId = topology.coordinatorId
-    operation.observedPlayerIds = normalizeGroupPlayerIds(topology.playerIds)
-    operation.lastTopologyObservations = topology.observations ?: []
-    if(operation.groupingMode == GROUPING_MODE_CURRENT && topology.coordinatorId) {
-      operation.resolvedCoordinatorId = topology.coordinatorId as String
-    }
-
-    Boolean topologySatisfied = isGroupTopologySatisfied(operation, topology)
-    if(!topologySatisfied) {
-      if(topology.fresh == true) {
-        operation.stableObservations = 0
-        operation.topologyFingerprint = null
-        operation.topologyLastObservedAt = 0L
-        if(operation.groupingMode == GROUPING_MODE_EXPLICIT) {
-          // A fresh coordinator report disproves the requested exact topology,
-          // so a corrective createGroup command is now safe to consider.
-          operation.topologyMutationSent = false
-        }
-      }
-      if(operation.groupingMode == GROUPING_MODE_CURRENT && topology.fresh == true) {
-        failGroupOperation(operation, 'CURRENT_TOPOLOGY_NOT_SATISFIED', 'The current group does not contain all configured players; no topology mutation was requested.')
+  countDiagnostic('advanceGroupTopologyOperation')
+  timedExecution('advanceGroupTopologyOperation') {
+    Long workWaitStart = now()
+    synchronized(appLock('work')) {
+      noteLockWait('work', workWaitStart)
+      Map operation = getActiveGroupOperation()
+      String callbackOperationId = data?.operationId as String
+      if(operation == null || (callbackOperationId && callbackOperationId != operation.operationId)) {
         return
       }
-      if(operation.groupingMode == GROUPING_MODE_EXPLICIT && topology.fresh != true &&
-          (operation.topologyMutationSent == true || ((operation.stableObservations ?: 0) as Integer) > 0)) {
-        Long commandAt = operation.lastCommandAt as Long ?: 0L
-        Boolean waitingForTopologyResponse = commandAt > 0L &&
-            now() < commandAt + GROUP_OPERATION_TOPOLOGY_COMMAND_WAIT_SECONDS * 1000L
-        if(!waitingForTopologyResponse) {
-          if(((operation.topologyAttempt ?: 0) as Integer) >= GROUP_OPERATION_MAX_TOPOLOGY_ATTEMPTS) {
-            failGroupOperation(operation, 'TOPOLOGY_NOT_CONFIRMED',
-                "The group mutation was sent, but no fresh report from configured coordinator ${operation.desiredCoordinatorId} confirmed the topology: ${summarizeGroupOperationTopology(topology)}")
-            return
-          }
-          if(operation.topologyMutationSent == true && operation.lastCommand == 'createExactGroup' &&
-              explicitFollowersConfirmGroupWasNotApplied(operation, topology)) {
-            // The followers have independently reported that they remain
-            // standalone. Retry the explicit topology mutation instead of
-            // polling indefinitely when the coordinator's report is missing.
-            // The retry remains bounded by GROUP_OPERATION_MAX_TOPOLOGY_ATTEMPTS.
+      String expiredDeadlinePhase = getExpiredGroupOperationDeadlinePhase(operation)
+      if(expiredDeadlinePhase) {
+        String detail = "Timed out during ${expiredDeadlinePhase}. ${summarizeGroupOperationProgress(operation)}. "
+        detail += "Last topology: ${summarizeGroupOperationTopology([observations: operation.lastTopologyObservations])}"
+        failGroupOperation(operation, 'GROUP_OPERATION_TIMEOUT', detail)
+        return
+      }
+      registerGroupOperationOnPlayers(operation, operation.requiredPlayerIds)
+
+      Map topology = readGroupOperationTopology(operation)
+      if(operation.evictUnlistedOnly == true) {
+        Map coordinatorTopology = readEvictionCoordinatorTopology(operation)
+        if(coordinatorTopology != null) {
+          // The configured coordinator's groupPlayerIds data value is updated by
+          // its live group event stream and is authoritative for removal-only
+          // eviction. A follower event is not required before acting.
+          topology = coordinatorTopology
+        }
+      }
+      operation.observedGroupId = topology.groupId
+      operation.observedCoordinatorId = topology.coordinatorId
+      operation.observedPlayerIds = normalizeGroupPlayerIds(topology.playerIds)
+      operation.lastTopologyObservations = topology.observations ?: []
+      if(operation.groupingMode == GROUPING_MODE_CURRENT && topology.coordinatorId) {
+        operation.resolvedCoordinatorId = topology.coordinatorId as String
+      }
+
+      Boolean topologySatisfied = isGroupTopologySatisfied(operation, topology)
+      if(!topologySatisfied) {
+        if(topology.fresh == true) {
+          operation.stableObservations = 0
+          operation.topologyFingerprint = null
+          operation.topologyLastObservedAt = 0L
+          if(operation.groupingMode == GROUPING_MODE_EXPLICIT) {
+            // A fresh coordinator report disproves the requested exact topology,
+            // so a corrective createGroup command is now safe to consider.
             operation.topologyMutationSent = false
-            saveActiveGroupOperation(operation)
-            try {
-              sendGroupTopologyCommand(operation, topology)
-            } catch(Exception e) {
-              failGroupOperation(operation, 'GROUP_COMMAND_FAILED', e.message as String)
+          }
+        }
+        if(operation.groupingMode == GROUPING_MODE_CURRENT && topology.fresh == true) {
+          failGroupOperation(operation, 'CURRENT_TOPOLOGY_NOT_SATISFIED', 'The current group does not contain all configured players; no topology mutation was requested.')
+          return
+        }
+        if(operation.groupingMode == GROUPING_MODE_EXPLICIT && topology.fresh != true &&
+            (operation.topologyMutationSent == true || ((operation.stableObservations ?: 0) as Integer) > 0)) {
+          Long commandAt = operation.lastCommandAt as Long ?: 0L
+          Boolean waitingForTopologyResponse = commandAt > 0L &&
+              now() < commandAt + GROUP_OPERATION_TOPOLOGY_COMMAND_WAIT_SECONDS * 1000L
+          if(!waitingForTopologyResponse) {
+            if(((operation.topologyAttempt ?: 0) as Integer) >= GROUP_OPERATION_MAX_TOPOLOGY_ATTEMPTS) {
+              failGroupOperation(operation, 'TOPOLOGY_NOT_CONFIRMED',
+                  "The group mutation was sent, but no fresh report from configured coordinator ${operation.desiredCoordinatorId} confirmed the topology: ${summarizeGroupOperationTopology(topology)}")
               return
             }
-            publishGroupOperationStatus(operation, 'ENSURING_TOPOLOGY')
-            runIn(GROUP_OPERATION_POLL_SECONDS, 'advanceGroupTopologyOperation', [
-              overwrite: true,
-              data: [operationId: operation.operationId]
-            ])
+            if(operation.topologyMutationSent == true && operation.lastCommand == 'createExactGroup' &&
+                explicitFollowersConfirmGroupWasNotApplied(operation, topology)) {
+              // The followers have independently reported that they remain
+              // standalone. Retry the explicit topology mutation instead of
+              // polling indefinitely when the coordinator's report is missing.
+              // The retry remains bounded by GROUP_OPERATION_MAX_TOPOLOGY_ATTEMPTS.
+              operation.topologyMutationSent = false
+              saveActiveGroupOperation(operation)
+              try {
+                sendGroupTopologyCommand(operation, topology)
+              } catch(Exception e) {
+                failGroupOperation(operation, 'GROUP_COMMAND_FAILED', e.message as String)
+                return
+              }
+              publishGroupOperationStatus(operation, 'ENSURING_TOPOLOGY')
+              runIn(GROUP_OPERATION_POLL_SECONDS, 'advanceGroupTopologyOperation', [
+                overwrite: true,
+                data: [operationId: operation.operationId]
+              ])
+              return
+            }
+            operation.lastCommand = 'refreshGroupTopology'
+            operation.lastCommandAt = now()
+            operation.topologyAttempt = ((operation.topologyAttempt ?: 0) as Integer) + 1
+            saveActiveGroupOperation(operation)
+            refreshGroupOperationTopology([operationId: operation.operationId], false)
+          }
+          saveActiveGroupOperation(operation)
+          publishGroupOperationStatus(operation, 'ENSURING_TOPOLOGY')
+          runIn(GROUP_OPERATION_POLL_SECONDS, 'advanceGroupTopologyOperation', [
+            overwrite: true,
+            data: [operationId: operation.operationId]
+          ])
+          return
+        }
+        operation.phase = 'ENSURE_GROUP'
+        operation.status = 'ENSURING_TOPOLOGY'
+        Long commandAt = operation.lastCommandAt as Long ?: 0L
+        Boolean topologyMutationRecentlySent = commandAt > 0L &&
+          operation.lastCommand in ['removeExtraPlayers', 'createExactGroup', 'addMissingPlayers',
+            'transferCoordinator', 'createAdditiveGroupAfterTransfer', 'splitConflictingTargetGroup'] &&
+          now() < commandAt + GROUP_OPERATION_TOPOLOGY_COMMAND_WAIT_SECONDS * 1000L
+        Boolean waitingForFreshTopology = topology.fresh != true && commandAt > 0L &&
+          now() < commandAt + GROUP_OPERATION_COMMAND_WAIT_SECONDS * 1000L
+        if(!waitingForFreshTopology && !topologyMutationRecentlySent) {
+          if(((operation.topologyAttempt ?: 0) as Integer) >= GROUP_OPERATION_MAX_TOPOLOGY_ATTEMPTS) {
+            failGroupOperation(operation, 'TOPOLOGY_NOT_STABLE', "The requested group topology could not be confirmed: ${summarizeGroupOperationTopology(topology)}")
             return
           }
-          operation.lastCommand = 'refreshGroupTopology'
-          operation.lastCommandAt = now()
-          operation.topologyAttempt = ((operation.topologyAttempt ?: 0) as Integer) + 1
-          saveActiveGroupOperation(operation)
-          refreshGroupOperationTopology([operationId: operation.operationId], false)
+          try {
+            sendGroupTopologyCommand(operation, topology)
+          } catch(Exception e) {
+            failGroupOperation(operation, 'GROUP_COMMAND_FAILED', e.message as String)
+            return
+          }
+          if(getActiveGroupOperation()?.operationId?.toString() != operation.operationId?.toString()) {
+            return
+          }
         }
         saveActiveGroupOperation(operation)
         publishGroupOperationStatus(operation, 'ENSURING_TOPOLOGY')
@@ -6346,44 +6603,13 @@ void advanceGroupTopologyOperation(Map data = [:]) {
         ])
         return
       }
-      operation.phase = 'ENSURE_GROUP'
-      operation.status = 'ENSURING_TOPOLOGY'
-      Long commandAt = operation.lastCommandAt as Long ?: 0L
-      Boolean topologyMutationRecentlySent = commandAt > 0L &&
-        operation.lastCommand in ['removeExtraPlayers', 'createExactGroup', 'addMissingPlayers',
-          'transferCoordinator', 'createAdditiveGroupAfterTransfer', 'splitConflictingTargetGroup'] &&
-        now() < commandAt + GROUP_OPERATION_TOPOLOGY_COMMAND_WAIT_SECONDS * 1000L
-      Boolean waitingForFreshTopology = topology.fresh != true && commandAt > 0L &&
-        now() < commandAt + GROUP_OPERATION_COMMAND_WAIT_SECONDS * 1000L
-      if(!waitingForFreshTopology && !topologyMutationRecentlySent) {
-        if(((operation.topologyAttempt ?: 0) as Integer) >= GROUP_OPERATION_MAX_TOPOLOGY_ATTEMPTS) {
-          failGroupOperation(operation, 'TOPOLOGY_NOT_STABLE', "The requested group topology could not be confirmed: ${summarizeGroupOperationTopology(topology)}")
-          return
-        }
-        try {
-          sendGroupTopologyCommand(operation, topology)
-        } catch(Exception e) {
-          failGroupOperation(operation, 'GROUP_COMMAND_FAILED', e.message as String)
-          return
-        }
-        if(getActiveGroupOperation()?.operationId?.toString() != operation.operationId?.toString()) {
-          return
-        }
-      }
-      saveActiveGroupOperation(operation)
-      publishGroupOperationStatus(operation, 'ENSURING_TOPOLOGY')
-      runIn(GROUP_OPERATION_POLL_SECONDS, 'advanceGroupTopologyOperation', [
-        overwrite: true,
-        data: [operationId: operation.operationId]
-      ])
-      return
-    }
 
-    if(operation.groupingMode == GROUPING_MODE_EXPLICIT) {
-      operation.topologyMutationSent = false
+      if(operation.groupingMode == GROUPING_MODE_EXPLICIT) {
+        operation.topologyMutationSent = false
+      }
+      updateGroupTopologyStability(operation, topology)
+      completeGroupOperation(operation)
     }
-    updateGroupTopologyStability(operation, topology)
-    completeGroupOperation(operation)
   }
 }
 
@@ -6393,46 +6619,51 @@ void advanceGroupTopologyOperation(Map data = [:]) {
  * its projection late can never replace the newer topology. Publication reads the stored snapshot.
  */
 void setZgtPayload(Map<String, Object> payload) {
-  if(!(payload?.followersByCoordinator instanceof Map) || !(payload?.groupNamesById instanceof Map)) { return }
-  Map<String, List<String>> followersByCoordinator = [:]
-  ((Map)payload.followersByCoordinator).each { Object rawCoordinator, Object rawFollowers ->
-    String coordinator = rawCoordinator?.toString()
-    if(coordinator) {
-      List<String> followers = rawFollowers instanceof Collection
-          ? ((Collection)rawFollowers).collect { Object id -> id?.toString() }.findAll { String id -> id && id != coordinator }.unique().sort(false)
-          : []
-      followersByCoordinator[coordinator] = followers
+  countDiagnostic("setZgtPayload:${payload?.sourceDni ?: 'unknown'}:requested=${payload?.requested == true}".toString())
+  timedExecution('setZgtPayload') {
+    if(!(payload?.followersByCoordinator instanceof Map) || !(payload?.groupNamesById instanceof Map)) { return }
+    Map<String, List<String>> followersByCoordinator = [:]
+    ((Map)payload.followersByCoordinator).each { Object rawCoordinator, Object rawFollowers ->
+      String coordinator = rawCoordinator?.toString()
+      if(coordinator) {
+        List<String> followers = rawFollowers instanceof Collection
+            ? ((Collection)rawFollowers).collect { Object id -> id?.toString() }.findAll { String id -> id && id != coordinator }.unique().sort(false)
+            : []
+        followersByCoordinator[coordinator] = followers
+      }
     }
-  }
-  Map<String, String> groupNamesById = [:]
-  ((Map)payload.groupNamesById).each { Object rawId, Object rawName ->
-    String groupId = rawId?.toString()
-    if(groupId) { groupNamesById[groupId] = rawName?.toString() ?: groupId }
-  }
-  Map<String, Object> snapshot = [followersByCoordinator: followersByCoordinator, groupNamesById: groupNamesById]
-  Boolean publish = false
-  synchronized(appLock('zgt')) {
-    // The owner check and the topology write share the lock the election changes under, so a report that passed
-    // the check cannot land after a handoff. A payload a player fetched on request (GetZoneGroupState) is not a
-    // subscription delivery, so any player may send it.
-    if(payload.requested != true && !acceptZgtSource(payload.sourceDni?.toString())) { return }
-    if(!acceptSequence("${payload.sourceDni}:zgt".toString(), payload.epoch, payload.sequence)) { return }
-    Object previousSnapshot = atomicState[ZGT_PAYLOAD_STATE_KEY]
-    recordZgtPayloadDelivery(payload.sourceDni?.toString())
-    // Sonos repeats unchanged topology and reorders members between reports. Followers are sorted above, so an
-    // equal snapshot means the topology did not change: skip the store and the volume recalculation. The roster
-    // projection commits per key when an execution ends, so two reports can commit in the wrong order; the skip
-    // therefore also requires the stored projection to match, and a repeated current report repairs a stale one.
-    // Player names are resolved live, so a rename or recreated child still needs publication;
-    // changedChildAttributes makes the no-change case emit nothing.
-    publish = true
-    Map<String, List<Map>> projection = buildZgtEventProjection(snapshot)
-    if(!(previousSnapshot instanceof Map && previousSnapshot == snapshot && getStoredZgtEventsMap() == projection)) {
-      atomicState[ZGT_PAYLOAD_STATE_KEY] = snapshot
-      storeUpnpTopology([sourceDni: 'elected-subscriber', eventsByGroupId: projection])
+    Map<String, String> groupNamesById = [:]
+    ((Map)payload.groupNamesById).each { Object rawId, Object rawName ->
+      String groupId = rawId?.toString()
+      if(groupId) { groupNamesById[groupId] = rawName?.toString() ?: groupId }
     }
+    Map<String, Object> snapshot = [followersByCoordinator: followersByCoordinator, groupNamesById: groupNamesById]
+    Boolean publish = false
+    Long zgtWaitStart = now()
+    synchronized(appLock('zgt')) {
+      noteLockWait('zgt', zgtWaitStart)
+      // The owner check and the topology write share the lock the election changes under, so a report that passed
+      // the check cannot land after a handoff. A payload a player fetched on request (GetZoneGroupState) is not a
+      // subscription delivery, so any player may send it.
+      if(payload.requested != true && !acceptZgtSource(payload.sourceDni?.toString())) { return }
+      if(!acceptSequence("${payload.sourceDni}:zgt".toString(), payload.epoch, payload.sequence)) { return }
+      Object previousSnapshot = atomicState[ZGT_PAYLOAD_STATE_KEY]
+      recordZgtPayloadDelivery(payload.sourceDni?.toString())
+      // Sonos repeats unchanged topology and reorders members between reports. Followers are sorted above, so an
+      // equal snapshot means the topology did not change: skip the store and the volume recalculation. The roster
+      // projection commits per key when an execution ends, so two reports can commit in the wrong order; the skip
+      // therefore also requires the stored projection to match, and a repeated current report repairs a stale one.
+      // Player names are resolved live, so a rename or recreated child still needs publication;
+      // changedChildAttributes makes the no-change case emit nothing.
+      publish = true
+      Map<String, List<Map>> projection = buildZgtEventProjection(snapshot)
+      if(!(previousSnapshot instanceof Map && previousSnapshot == snapshot && getStoredZgtEventsMap() == projection)) {
+        atomicState[ZGT_PAYLOAD_STATE_KEY] = snapshot
+        storeUpnpTopology([sourceDni: 'elected-subscriber', eventsByGroupId: projection])
+      }
+    }
+    if(publish) { runInMillis(1, 'publishZgtPlayerAttributes', [overwrite: true]) }
   }
-  if(publish) { runInMillis(1, 'publishZgtPlayerAttributes', [overwrite: true]) }
 }
 
 /**
@@ -6466,6 +6697,7 @@ void requestZgtRelease(String playerDni, Long revision) {
     return true
   }
   if(!due) { return }
+  countDiagnostic('zgtReleaseRequested')
   logInfo("Telling ${playerDni} to release its ZGT subscription; it is not the elected subscriber")
   runInMillis(1, 'deliverZgtRelease', [overwrite: false, data: [playerDni: playerDni, revision: revision]])
 }
@@ -6474,7 +6706,21 @@ void deliverZgtRelease(Map data) {
   String playerDni = data?.playerDni?.toString()
   ChildDeviceWrapper player = playerDni ? getChildDevice(playerDni) : null
   if(player == null) { return }
-  try { player.releaseZgtOwnership((data?.revision ?: 0L) as Long) }
+  // Re-read the election: the player may have been elected since this release was queued, and the release must
+  // carry the current revision so a stale one is ignored by the driver.
+  Map current = null
+  Long waitStart = now()
+  synchronized(appLock('zgt')) {
+    noteLockWait('zgt', waitStart)
+    current = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], now())
+  }
+  if(current != null && current.dni?.toString() == playerDni) {
+    logDebug("Not releasing ${playerDni}: it holds the ZGT election now")
+    return
+  }
+  Long revision = current != null ? zgtElectionRevision(current) : ((data?.revision ?: 0L) as Long)
+  withMemoryMap(ZGT_GRANTED_MEMORY_KEY) { Map<String, Map> granted -> granted.remove(playerDni) }
+  try { player.releaseZgtOwnership(revision) }
   catch(Exception e) { logWarn("Could not tell ${playerDni} to release its ZGT subscription: ${e.message}") }
 }
 
@@ -6527,43 +6773,45 @@ String getPlayerNameForRincon(String rincon) {
 
 /** Publish all topology attributes to every player child, including singleton/reset states. */
 void publishZgtPlayerAttributes() {
-  Map payload = atomicState[ZGT_PAYLOAD_STATE_KEY] instanceof Map ? (Map)atomicState[ZGT_PAYLOAD_STATE_KEY] : [:]
-  Map<String, List<String>> followers = payload.followersByCoordinator instanceof Map
-      ? (Map<String, List<String>>)payload.followersByCoordinator : [:]
-  Map<String, String> groupNames = payload.groupNamesById instanceof Map
-      ? (Map<String, String>)payload.groupNamesById : [:]
-  Map<String, String> coordinatorByPlayer = [:]
-  Map<String, String> groupIdByCoordinator = [:]
-  followers.each { String coordinator, List<String> ids ->
-    String groupId = groupNames.keySet().find { String candidate -> candidate.startsWith("${coordinator}:") }
-    if(!groupId) { return }
-    groupIdByCoordinator[coordinator] = groupId
-    coordinatorByPlayer[coordinator] = coordinator
-    (ids ?: []).each { String rincon -> coordinatorByPlayer[rincon] = coordinator }
+  timedExecution('publishZgtPlayerAttributes') {
+    Map payload = atomicState[ZGT_PAYLOAD_STATE_KEY] instanceof Map ? (Map)atomicState[ZGT_PAYLOAD_STATE_KEY] : [:]
+    Map<String, List<String>> followers = payload.followersByCoordinator instanceof Map
+        ? (Map<String, List<String>>)payload.followersByCoordinator : [:]
+    Map<String, String> groupNames = payload.groupNamesById instanceof Map
+        ? (Map<String, String>)payload.groupNamesById : [:]
+    Map<String, String> coordinatorByPlayer = [:]
+    Map<String, String> groupIdByCoordinator = [:]
+    followers.each { String coordinator, List<String> ids ->
+      String groupId = groupNames.keySet().find { String candidate -> candidate.startsWith("${coordinator}:") }
+      if(!groupId) { return }
+      groupIdByCoordinator[coordinator] = groupId
+      coordinatorByPlayer[coordinator] = coordinator
+      (ids ?: []).each { String rincon -> coordinatorByPlayer[rincon] = coordinator }
+    }
+    followers = sortedZgtFollowers(followers)
+    getCurrentPlayerDevices().each { ChildDeviceWrapper player ->
+      String rincon = player?.getDataValue('id')?.toString() ?: player?.getDeviceNetworkId()?.toString()
+      if(!rincon) { return }
+      String coordinator = coordinatorByPlayer[rincon] ?: rincon
+      String groupId = groupIdByCoordinator[coordinator] ?: ''
+      List<String> members = groupId ? [coordinator] + (followers[coordinator] ?: []) : [rincon]
+      members = members.findAll { String id -> id }.unique()
+      String coordinatorName = getPlayerNameForRincon(coordinator)
+      List<String> memberNames = members.collect { String id -> getPlayerNameForRincon(id) }
+      Map<String, Object> attributes = [
+        groupCoordinatorId: coordinator,
+        groupCoordinatorName: coordinatorName,
+        groupId: groupId,
+        groupMemberCount: members.size(),
+        groupMemberNames: memberNames.toString(),
+        groupPlayerIds: members.join(','),
+        isGroupCoordinator: rincon == coordinator ? 'on' : 'off',
+        isGrouped: members.size() > 1 ? 'on' : 'off'
+      ]
+      sendChildAttributeEvents(player, changedChildAttributes(player, attributes))
+    }
+    publishZgtGroupAttributes(followers)
   }
-  followers = sortedZgtFollowers(followers)
-  getCurrentPlayerDevices().each { ChildDeviceWrapper player ->
-    String rincon = player?.getDataValue('id')?.toString() ?: player?.getDeviceNetworkId()?.toString()
-    if(!rincon) { return }
-    String coordinator = coordinatorByPlayer[rincon] ?: rincon
-    String groupId = groupIdByCoordinator[coordinator] ?: ''
-    List<String> members = groupId ? [coordinator] + (followers[coordinator] ?: []) : [rincon]
-    members = members.findAll { String id -> id }.unique()
-    String coordinatorName = getPlayerNameForRincon(coordinator)
-    List<String> memberNames = members.collect { String id -> getPlayerNameForRincon(id) }
-    Map<String, Object> attributes = [
-      groupCoordinatorId: coordinator,
-      groupCoordinatorName: coordinatorName,
-      groupId: groupId,
-      groupMemberCount: members.size(),
-      groupMemberNames: memberNames.toString(),
-      groupPlayerIds: members.join(','),
-      isGroupCoordinator: rincon == coordinator ? 'on' : 'off',
-      isGrouped: members.size() > 1 ? 'on' : 'off'
-    ]
-    sendChildAttributeEvents(player, changedChildAttributes(player, attributes))
-  }
-  publishZgtGroupAttributes(followers)
 }
 
 /** Each coordinator's followers in one stable order, computed once per publication (stored snapshots may predate sorting). */
@@ -6875,10 +7123,19 @@ void requestCoordinatorEvents(String coordinatorRincon, String followerDni) {
     return
   }
   if(getStoredAvtEvents(coordinatorDni).isEmpty()) {
-    logDebug("No cached AVT for coordinator ${coordinatorRincon}; ${followerDni} will receive it with the coordinator's next AVT")
+    logDebug("No cached AVT for coordinator ${coordinatorRincon}; asking it to resend its last full AVT for ${followerDni}")
+    // The player sends only changed attributes, so a cleared cache is refilled by asking for the last full set.
+    runInMillis(1, 'requestAvtSnapshotCallback', [overwrite: false, data: [dni: coordinatorDni]])
     return
   }
   runInMillis(1, 'applyAvtCallback', [overwrite: false, data: [dni: coordinatorDni, targetDnis: [followerDni]]])
+}
+
+void requestAvtSnapshotCallback(Map data) {
+  ChildDeviceWrapper coordinator = data?.dni ? getChildDevice(data.dni.toString()) : null
+  if(coordinator == null) { return }
+  try { coordinator.resendAvtSnapshot() }
+  catch(Exception e) { logWarn("Could not ask ${data.dni} to resend its AVT: ${e.message}") }
 }
 
 void applyAvtCallback(Map data) {
@@ -6942,6 +7199,23 @@ void sendAvtEventsToDni(String dni, List<Map> events, Boolean groupDevice) {
 }
 
 /** Sole child-event emission point for AVT delivery: the app's own sendEvent addressed by child DNI. */
+/** Player children keyed by Sonos RINCON id, from a single pass over the children. */
+Map<String, ChildDeviceWrapper> buildPlayersByRincon() {
+  Map<String, ChildDeviceWrapper> byRincon = [:]
+  getCurrentPlayerDevices().each { ChildDeviceWrapper player ->
+    String rincon = player.getDataValue('id')?.toString()
+    if(rincon) { byRincon[rincon] = player }
+  }
+  return byRincon
+}
+
+/** Send an attribute only when the child does not already hold that value. */
+void sendChildEventIfChanged(ChildDeviceWrapper child, String name, Object value) {
+  if(child == null || !name || value == null) { return }
+  if(child.currentValue(name)?.toString() == value.toString()) { return }
+  sendChildEventByDni(child.getDeviceNetworkId()?.toString(), name, value)
+}
+
 void sendChildEventByDni(String dni, String name, Object value) {
   if(!dni || !name || value == null) { return }
   try { sendEvent(dni, [name: name, value: value]) }
@@ -7201,14 +7475,32 @@ Map<String, Object> calculateGroupDeviceVolumeState(ChildDeviceWrapper groupDevi
   return attributes
 }
 
-/** Recalculate derived volume state from a new execution; the calculation reads the latest readings. */
+/**
+ * Recalculate derived volume state from a new execution. Requests merge into one pending request (players, groups
+ * and the all flag are unioned in app memory) and one job runs it, so a burst of reports costs one recalculation. The
+ * callback carries no data and delivers whatever memory holds, which is why a replaceable job is valid here.
+ */
 void queueVolumeRecalculation(Collection<String> playerIds, Collection<String> groupDnis, Boolean all) {
-  runInMillis(1, 'recalculateVolumeStateCallback', [overwrite: false,
-    data: [players: (playerIds ?: []).toList(), groups: (groupDnis ?: []).toList(), all: all == true]])
+  Boolean schedule = (Boolean)withMemoryMap(PENDING_VOLUME_RECALC_MEMORY_KEY) { Map<String, Map> pending ->
+    Long nowMs = now()
+    Map existing = pending['request']
+    // A pending request whose job should have run long ago lost its job; schedule again instead of waiting for it.
+    Boolean wasPending = existing != null && nowMs - ((existing.queuedAt ?: 0L) as Long) < VOLUME_RECALC_JOB_STALE_MS
+    Map request = existing ?: [players: new LinkedHashSet<String>(), groups: new LinkedHashSet<String>(), all: false]
+    if(!wasPending) { request.queuedAt = nowMs }
+    ((Set<String>)request.players).addAll((playerIds ?: []) as Collection<String>)
+    ((Set<String>)request.groups).addAll((groupDnis ?: []) as Collection<String>)
+    if(all == true) { request.all = true }
+    pending['request'] = request
+    return !wasPending
+  }
+  if(schedule) { runInMillis(VOLUME_RECALC_COALESCE_MS, 'recalculateVolumeStateCallback', [overwrite: true]) }
 }
 
-void recalculateVolumeStateCallback(Map data) {
-  recalculateVolumeState((data?.players ?: []) as List<String>, (data?.groups ?: []) as List<String>, data?.all == true)
+void recalculateVolumeStateCallback(Map data = null) {
+  Map claimed = (Map)withMemoryMap(PENDING_VOLUME_RECALC_MEMORY_KEY) { Map<String, Map> pending -> pending.remove('request') }
+  if(claimed == null) { return }
+  recalculateVolumeState(new ArrayList<String>((Set<String>)claimed.players), new ArrayList<String>((Set<String>)claimed.groups), claimed.all == true)
 }
 
 /**
@@ -7216,34 +7508,38 @@ void recalculateVolumeStateCallback(Map data) {
  * recalculate group-device state. Only players and group devices touched by the change are published.
  */
 void recalculateVolumeState(Collection<String> changedPlayerIds, Collection<String> changedGroupDnis, Boolean all) {
-  applyPendingGroupRendering()
-  Map context = buildVolumeCalculationContext()
-  Map<String, String> coordinators = (Map<String, String>)context.coordinators
-  Map<String, List<String>> rosters = (Map<String, List<String>>)context.rosters
-  Map<String, Map> groupRendering = (Map<String, Map>)context.groupRendering
-  Set<String> affected = new LinkedHashSet<String>()
-  (changedPlayerIds ?: []).each { String id -> affected.addAll(liveGroupMembers(id, coordinators, rosters)) }
-  if(all) {
-    // Membership changed: every member, including a new follower, receives its coordinator's latest group state.
-    rosters.each { String coordinatorId, List<String> members ->
-      Map cached = groupRendering[coordinatorId] instanceof Map ? (Map)groupRendering[coordinatorId] : [:]
-      members.each { String id ->
-        String playerDni = getPlayerDniByRincon(id)
-        if(cached.groupVolume != null) { sendChildEventByDni(playerDni, 'groupVolume', cached.groupVolume) }
-        if(cached.groupMute != null) { sendChildEventByDni(playerDni, 'groupMute', cached.groupMute) }
+  timedExecution('recalculateVolumeState') {
+    applyPendingGroupRendering()
+    Map context = buildVolumeCalculationContext()
+    Map<String, String> coordinators = (Map<String, String>)context.coordinators
+    Map<String, List<String>> rosters = (Map<String, List<String>>)context.rosters
+    Map<String, Map> groupRendering = (Map<String, Map>)context.groupRendering
+    Set<String> affected = new LinkedHashSet<String>()
+    (changedPlayerIds ?: []).each { String id -> affected.addAll(liveGroupMembers(id, coordinators, rosters)) }
+    if(all) {
+      // Membership changed: every member, including a new follower, receives its coordinator's latest group state.
+      // One pass over the children builds the lookup; resolving each member by scanning every child is quadratic.
+      Map<String, ChildDeviceWrapper> playersByRincon = buildPlayersByRincon()
+      rosters.each { String coordinatorId, List<String> members ->
+        Map cached = groupRendering[coordinatorId] instanceof Map ? (Map)groupRendering[coordinatorId] : [:]
+        members.each { String id ->
+          ChildDeviceWrapper member = playersByRincon[id]
+          if(cached.groupVolume != null) { sendChildEventIfChanged(member, 'groupVolume', cached.groupVolume) }
+          if(cached.groupMute != null) { sendChildEventIfChanged(member, 'groupMute', cached.groupMute) }
+        }
       }
     }
-  }
-  getCurrentGroupDevices().each { ChildDeviceWrapper groupDevice ->
-    String groupDni = groupDevice.getDeviceNetworkId()
-    List<String> configured = getAllPlayersForGroupDevice(groupDevice).unique()
-    Map preferences = ((Map)context.preferences)[groupDni] as Map
-    List<String> selected = configured.isEmpty() ? [] : selectGroupDevicePlayerIds(configured, preferences, coordinators, rosters)
-    Boolean touched = all || (changedGroupDnis ?: []).contains(groupDni) || configured.any { String id -> affected.contains(id) } ||
-        selected.any { String id -> affected.contains(id) }
-    if(!touched) { return }
-    Map<String, Object> attributes = calculateGroupDeviceVolumeState(groupDevice, context)
-    if(!attributes.isEmpty()) { queueGroupDeviceState(groupDni, attributes) }
+    getCurrentGroupDevices().each { ChildDeviceWrapper groupDevice ->
+      String groupDni = groupDevice.getDeviceNetworkId()
+      List<String> configured = getAllPlayersForGroupDevice(groupDevice).unique()
+      Map preferences = ((Map)context.preferences)[groupDni] as Map
+      List<String> selected = configured.isEmpty() ? [] : selectGroupDevicePlayerIds(configured, preferences, coordinators, rosters)
+      Boolean touched = all || (changedGroupDnis ?: []).contains(groupDni) || configured.any { String id -> affected.contains(id) } ||
+          selected.any { String id -> affected.contains(id) }
+      if(!touched) { return }
+      Map<String, Object> attributes = calculateGroupDeviceVolumeState(groupDevice, context)
+      if(!attributes.isEmpty()) { queueGroupDeviceState(groupDni, attributes) }
+    }
   }
 }
 
@@ -7304,10 +7600,11 @@ void applyDirectGroupRendering(String sourceId, Map args) {
     cache.keySet().retainAll(rosters.keySet())
   }
   List<String> members = liveGroupMembers(sourceId, coordinators, rosters)
+  Map<String, ChildDeviceWrapper> playersByRincon = buildPlayersByRincon()
   members.each { String id ->
-    String playerDni = getPlayerDniByRincon(id)
-    if(volume != null) { sendChildEventByDni(playerDni, 'groupVolume', volume) }
-    if(mute != null) { sendChildEventByDni(playerDni, 'groupMute', mute) }
+    ChildDeviceWrapper member = playersByRincon[id]
+    if(volume != null) { sendChildEventIfChanged(member, 'groupVolume', volume) }
+    if(mute != null) { sendChildEventIfChanged(member, 'groupMute', mute) }
   }
   getCurrentGroupDevices().each { ChildDeviceWrapper groupDevice ->
     if(groupDevice.getDataValue('groupCoordinatorId')?.toString() != sourceId) { return }
@@ -8268,30 +8565,32 @@ String unEscapeMetaData(String text) {
 // Component Methods for Child Event Processing
 // =============================================================================
 void updateGroupDevices(String coordinatorId, List<String> playersInGroup) {
-  logDebug('updateGroupDevices')
-  if(!coordinatorId || !playersInGroup) {
-    return
+  timedExecution('updateGroupDevices') {
+    logDebug('updateGroupDevices')
+    if(!coordinatorId || !playersInGroup) {
+      return
+    }
+    // Single pass over all children: partition into group devices (for this coordinator)
+    // and a RINCON lookup map (for player name resolution). Avoids two separate getChildDevices() calls.
+    Map partitioned = getGroupDevicesAndRinconMap(coordinatorId)
+    List<ChildDeviceWrapper> groupsForCoord = (List<ChildDeviceWrapper>)partitioned['groupDevices']
+    Map<String, ChildDeviceWrapper> rinconMap = (Map<String, ChildDeviceWrapper>)partitioned['rinconMap']
+    List<String> groupDnis = groupsForCoord.collect { ChildDeviceWrapper gd -> gd.getDeviceNetworkId() }
+    logDebug("updateGroupDevices: coordinator=${coordinatorId}, players=${playersInGroup}, matchingGroups=${groupDnis}")
+    Map<String, String> playerNames = [:]
+    rinconMap.each { String id, ChildDeviceWrapper player ->
+      playerNames[id] = player.getDataValue('name')?.toString() ?: id
+    }
+    ChildDeviceWrapper callerDevice = rinconMap[coordinatorId]
+    Boolean isCallerActualCoordinator = isSonosCoordinator(callerDevice)
+    Map<String, Long> generations = state[GROUP_MEMBERSHIP_GENERATIONS_STATE_KEY] instanceof Map
+        ? (Map<String, Long>)state[GROUP_MEMBERSHIP_GENERATIONS_STATE_KEY] : [:]
+    Long generation = ((generations[coordinatorId] ?: 0L) as Long) + 1L
+    generations[coordinatorId] = generation
+    state[GROUP_MEMBERSHIP_GENERATIONS_STATE_KEY] = generations
+    applyGroupDeviceMembershipBatch(coordinatorId, new ArrayList<String>(playersInGroup), groupDnis,
+        playerNames, isCallerActualCoordinator, generation, 0)
   }
-  // Single pass over all children: partition into group devices (for this coordinator)
-  // and a RINCON lookup map (for player name resolution). Avoids two separate getChildDevices() calls.
-  Map partitioned = getGroupDevicesAndRinconMap(coordinatorId)
-  List<ChildDeviceWrapper> groupsForCoord = (List<ChildDeviceWrapper>)partitioned['groupDevices']
-  Map<String, ChildDeviceWrapper> rinconMap = (Map<String, ChildDeviceWrapper>)partitioned['rinconMap']
-  List<String> groupDnis = groupsForCoord.collect { ChildDeviceWrapper gd -> gd.getDeviceNetworkId() }
-  logDebug("updateGroupDevices: coordinator=${coordinatorId}, players=${playersInGroup}, matchingGroups=${groupDnis}")
-  Map<String, String> playerNames = [:]
-  rinconMap.each { String id, ChildDeviceWrapper player ->
-    playerNames[id] = player.getDataValue('name')?.toString() ?: id
-  }
-  ChildDeviceWrapper callerDevice = rinconMap[coordinatorId]
-  Boolean isCallerActualCoordinator = isSonosCoordinator(callerDevice)
-  Map<String, Long> generations = state[GROUP_MEMBERSHIP_GENERATIONS_STATE_KEY] instanceof Map
-      ? (Map<String, Long>)state[GROUP_MEMBERSHIP_GENERATIONS_STATE_KEY] : [:]
-  Long generation = ((generations[coordinatorId] ?: 0L) as Long) + 1L
-  generations[coordinatorId] = generation
-  state[GROUP_MEMBERSHIP_GENERATIONS_STATE_KEY] = generations
-  applyGroupDeviceMembershipBatch(coordinatorId, new ArrayList<String>(playersInGroup), groupDnis,
-      playerNames, isCallerActualCoordinator, generation, 0)
 }
 
 /** Apply membership to a bounded number of group devices per invocation. */
@@ -8365,30 +8664,38 @@ void queueGroupDeviceState(String groupDni, Map attributes) {
  * Each event is attempted once; event publication has no retry queue.
  */
 void drainGroupStateUpdates() {
-  Map<String, Map<String, Object>> pending = (Map<String, Map<String, Object>>)withMemoryMap(PENDING_GROUP_STATE_QUEUE_KEY) { Map<String, Map> live ->
-    Map<String, Map<String, Object>> claimed = new LinkedHashMap<String, Map<String, Object>>((Map<String, Map<String, Object>>)live)
-    live.clear()
-    return claimed
-  }
-  if(pending.isEmpty()) {
-    return
-  }
-  List<String> groupDnis = new ArrayList<String>(pending.keySet())
-  Set<String> selected = new LinkedHashSet<String>(groupDnis.take(GROUP_STATE_DRAIN_MAX_ITEMS))
-  groupDnis.each { String groupDni ->
-    if(selected.contains(groupDni)) { return }
-    queueGroupDeviceState(groupDni, pending[groupDni])
-  }
-  selected.each { String groupDni ->
-    Map<String, Object> attributes = pending[groupDni]
-    ChildDeviceWrapper groupDevice = getChildDevice(groupDni)
-    if(groupDevice == null) {
-      logWarn("drainGroupStateUpdates: no group device found for DNI ${groupDni}")
+  timedExecution('drainGroupStateUpdates') {
+    Map<String, Map<String, Object>> pending = (Map<String, Map<String, Object>>)withMemoryMap(PENDING_GROUP_STATE_QUEUE_KEY) { Map<String, Map> live ->
+      Map<String, Map<String, Object>> claimed = new LinkedHashMap<String, Map<String, Object>>((Map<String, Map<String, Object>>)live)
+      live.clear()
+      return claimed
+    }
+    if(pending.isEmpty()) {
       return
     }
-    logDebug("Delivering group state to ${groupDni}: attributes=${attributes.keySet()}")
-    deliverGroupAttributes(groupDevice, new LinkedHashMap<String, Object>(attributes))
-    logDebug("Attempted ${attributes.size()} group state event(s) for ${groupDni}")
+    List<String> groupDnis = new ArrayList<String>(pending.keySet())
+    Set<String> selected = new LinkedHashSet<String>(groupDnis.take(GROUP_STATE_DRAIN_MAX_ITEMS))
+    groupDnis.each { String groupDni ->
+      if(selected.contains(groupDni)) { return }
+      queueGroupDeviceState(groupDni, pending[groupDni])
+    }
+    selected.each { String groupDni ->
+      Map<String, Object> attributes = pending[groupDni]
+      ChildDeviceWrapper groupDevice = getChildDevice(groupDni)
+      if(groupDevice == null) {
+        logWarn("drainGroupStateUpdates: no group device found for DNI ${groupDni}")
+        return
+      }
+      // The queue holds the latest calculation; send a volume or mute value only when the device does not hold it already.
+      Map<String, Object> changed = new LinkedHashMap<String, Object>(attributes)
+      GROUP_VOLUME_ATTRIBUTES.each { String name ->
+        if(changed.containsKey(name) && groupDevice.currentValue(name)?.toString() == changed[name]?.toString()) { changed.remove(name) }
+      }
+      if(changed.isEmpty()) { return }
+      logDebug("Delivering group state to ${groupDni}: attributes=${changed.keySet()}")
+      deliverGroupAttributes(groupDevice, changed)
+      logDebug("Attempted ${attributes.size()} group state event(s) for ${groupDni}")
+    }
   }
 }
 

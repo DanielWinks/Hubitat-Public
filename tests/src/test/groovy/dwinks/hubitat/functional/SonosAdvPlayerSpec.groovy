@@ -468,7 +468,7 @@ class SonosAdvPlayerSpec extends Specification {
     driver.isCatalogLoaded('playlists')
     driver.getPlaylistsMap().isEmpty()
     snapshots == [[type: 'playlists', records: []]]
-    avt.size() == 2
+    avt.size() == 1 // the rematch matched the same "No playlist playing", so nothing new was sent
     driver.runtimeState.playlistsBrowseRequestId == null
 
     when: 'later transport updates arrive'
@@ -1816,6 +1816,13 @@ class SonosAdvPlayerSpec extends Specification {
     when:
     driver.initialize()
 
+    then: 'the request is a deferred job, spread per player'
+    driver.scheduled.any { List job -> job[1] == 'sendZgtElectionRequest' && job[0] <= 3001 }
+    actions.isEmpty()
+
+    when:
+    driver.sendZgtElectionRequest()
+
     then:
     actions.contains('requestZgtElection')
     driver.device.dataValues.hasBattery == 'false'
@@ -2597,6 +2604,292 @@ class SonosAdvPlayerSpec extends Specification {
     then:
     !driver.isCatalogRefreshOwner()
     released == ['zgt']
+  }
+
+  def "a repeated proceed does not browse the catalogs again for the player that already owns them"() {
+    given:
+    List<String> refreshes = []
+    driver.device.dataValues.hasBattery = 'false'
+    driver.metaClass.subscribeToZgtEvents = { -> }
+    driver.metaClass.subscribeToAlarmClockEvents = { -> }
+    driver.metaClass.subscribeToMrGrcEvents = { -> }
+    driver.metaClass.refreshUpnpMediaCatalogs = { -> refreshes << 'browse' }
+    driver.metaClass.getParent = { -> new Expando(playerAppRequest: { Map payload -> true }) }
+    driver.initialize()
+    driver.runtimeState[driver.ZGT_ELIGIBLE_RUNTIME_KEY] = true
+    refreshes.clear()
+
+    when: 'the first proceed makes it the owner and browses'
+    driver.zgtElectionResult('proceed', 5L)
+
+    then:
+    refreshes == ['browse']
+
+    when: 'a later proceed arrives while it owns the catalog with a live ZGT subscription'
+    driver.metaClass.subValid = { String sid -> sid == 'zgt' }
+    driver.zgtElectionResult('proceed', 6L)
+
+    then:
+    refreshes == ['browse']
+    driver.isCatalogRefreshOwner()
+  }
+
+  def "an owner whose ZGT subscription is not live browses again on proceed"() {
+    given:
+    List<String> refreshes = []
+    driver.device.dataValues.hasBattery = 'false'
+    driver.metaClass.subscribeToZgtEvents = { -> }
+    driver.metaClass.subscribeToAlarmClockEvents = { -> }
+    driver.metaClass.subscribeToMrGrcEvents = { -> }
+    driver.metaClass.refreshUpnpMediaCatalogs = { -> refreshes << 'browse' }
+    driver.metaClass.getParent = { -> new Expando(playerAppRequest: { Map payload -> true }) }
+    driver.initialize()
+    driver.runtimeState[driver.ZGT_ELIGIBLE_RUNTIME_KEY] = true
+    refreshes.clear()
+
+    when:
+    driver.zgtElectionResult('proceed', 5L)
+    driver.zgtElectionResult('proceed', 6L)
+
+    then:
+    refreshes == ['browse', 'browse']
+  }
+
+  def "driver slow-execution helper reports only executions over the threshold"() {
+    given:
+    List<String> warnings = []
+    driver.metaClass.logWarn = { String message -> warnings << message }
+
+    expect:
+    !driver.isSlowExecution(1000L)
+    driver.isSlowExecution(1001L)
+
+    when:
+    Boolean fast = driver.reportSlowExecution('fastCall', driver.now())
+    Boolean slow = driver.reportSlowExecution('parent.setZgtPayload', driver.now() - 2500L)
+
+    then:
+    !fast
+    slow
+    warnings.size() == 1
+    warnings[0].contains('parent.setZgtPayload')
+
+    when:
+    warnings.clear()
+    Object result = driver.timedParentCall('putAvtEvents') { 'ok' }
+
+    then:
+    result == 'ok'
+    warnings.isEmpty()
+  }
+
+  def "driver counters log once a minute at debug"() {
+    given:
+    List<String> debug = []
+    driver.metaClass.logDebug = { String message -> debug << message }
+    driver.resetDiagnosticCounters()
+    Long t0 = 7000000000000L + driver.now()
+
+    when:
+    driver.countDiagnostic('zgtSubscribe', t0)
+    driver.countDiagnostic('zgtSubscribe', t0 + 1000L)
+    driver.countDiagnostic('zgtElectionResult:proceed', t0 + 2000L)
+
+    then:
+    !debug.any { String line -> line.contains('Counts for the last minute') }
+
+    when:
+    driver.countDiagnostic('zgtSubscribe', t0 + 61000L)
+
+    then:
+    debug.any { String line -> line.contains('zgtSubscribe=2') && line.contains('zgtElectionResult:proceed=1') }
+  }
+
+  private List<Map> stubAvtParent() {
+    List<Map> sent = []
+    driver.metaClass.getParent = { -> new Expando(
+      putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence ->
+        sent << [events: new ArrayList(events), epoch: epoch, sequence: sequence] }) }
+    return sent
+  }
+
+  def "the first AVT snapshot sends the full set and an unchanged repeat sends nothing"() {
+    given:
+    List<Map> sent = stubAvtParent()
+    List<Map> full = [[name: 'status', value: 'playing'], [name: 'currentTrackName', value: 'Song'],
+      [name: 'currentArtistName', value: 'Artist']]
+
+    when:
+    driver.sendAvtToParent(full.collect { new LinkedHashMap(it) }, [:], false)
+
+    then:
+    sent.size() == 1
+    sent[0].events*.name == ['status', 'currentTrackName', 'currentArtistName']
+
+    when: 'the next NOTIFY repeats every value'
+    driver.sendAvtToParent(full.collect { new LinkedHashMap(it) }, [:], false)
+
+    then: 'the parent is not called'
+    sent.size() == 1
+  }
+
+  def "a changed attribute is the only one sent"() {
+    given:
+    List<Map> sent = stubAvtParent()
+    driver.sendAvtToParent([[name: 'status', value: 'playing'], [name: 'currentTrackName', value: 'Song']], [:], false)
+
+    when:
+    driver.sendAvtToParent([[name: 'status', value: 'playing'], [name: 'currentTrackName', value: 'Next Song']], [:], false)
+
+    then:
+    sent.size() == 2
+    sent[1].events == [[name: 'currentTrackName', value: 'Next Song']]
+
+    when: 'it changes back'
+    driver.sendAvtToParent([[name: 'currentTrackName', value: 'Song']], [:], false)
+
+    then:
+    sent[2].events == [[name: 'currentTrackName', value: 'Song']]
+  }
+
+  def "the first snapshot after initialize or after becoming a follower is the full set again"() {
+    given:
+    List<Map> sent = stubAvtParent()
+    driver.sendAvtToParent([[name: 'status', value: 'playing']], [:], false)
+
+    when: 'the player is initialized again'
+    driver.runtimeState.remove(driver.AVT_SENT_RUNTIME_KEY)
+    driver.sendAvtToParent([[name: 'status', value: 'playing']], [:], false)
+
+    then:
+    sent.size() == 2
+
+    when: 'a follower notification discards what was sent'
+    driver.handleAvtNotification(avtBody('<CurrentTrackURI val="x-rincon:RINCON_COORD"/><AVTransportURI val="x-rincon:RINCON_COORD"/>'))
+    driver.sendAvtToParent([[name: 'status', value: 'playing']], [:], false)
+
+    then:
+    sent.findAll { Map call -> call.events*.name == ['status'] }.size() == 3
+  }
+
+  def "a parse of the same NOTIFY twice calls the parent once, with stamps still ordered"() {
+    given:
+    List<Map> sent = stubAvtParent()
+    String body = avtBody('<TransportState val="PLAYING"/><CurrentTrack val="3"/>')
+
+    when:
+    driver.handleAvtNotification(body)
+    driver.handleAvtNotification(body)
+    driver.handleAvtNotification(avtBody('<TransportState val="PAUSED_PLAYBACK"/><CurrentTrack val="3"/>'))
+
+    then:
+    sent.size() == 2
+    sent[1].events*.name.contains('status')
+    !sent[1].events*.name.contains('currentTrackNumber')
+    (sent[1].sequence as Long) > (sent[0].sequence as Long)
+    sent[1].epoch == sent[0].epoch
+  }
+
+  def "an older notification finishing late cannot make a later change look unchanged"() {
+    given:
+    List<Map> sent = stubAvtParent()
+    driver.sendAvtToParent([[name: 'status', value: 'paused']], [:], false, [epoch: 1L, sequence: 10L])
+
+    when: 'a slower, older stamp reports playing after the newer paused was recorded'
+    driver.sendAvtToParent([[name: 'status', value: 'playing']], [:], false, [epoch: 1L, sequence: 9L])
+    driver.sendAvtToParent([[name: 'status', value: 'paused']], [:], false, [epoch: 1L, sequence: 11L])
+
+    then: 'the older one was sent (the app gates it by sequence) but the newer paused is still tracked as sent'
+    sent*.sequence == [10L, 9L]
+    driver.runtimeState[driver.AVT_SENT_RUNTIME_KEY].status.value == 'paused'
+  }
+
+  def "a failed parent call forgets what was claimed so the next notification resends it"() {
+    given:
+    Boolean fail = true
+    List<Map> sent = []
+    driver.metaClass.getParent = { -> new Expando(putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence ->
+      if(fail) { throw new IllegalStateException('boom') }
+      sent << events }) }
+
+    when:
+    driver.sendAvtToParent([[name: 'status', value: 'playing']], [:], false)
+    fail = false
+    driver.sendAvtToParent([[name: 'status', value: 'playing']], [:], false)
+
+    then:
+    sent.size() == 1
+  }
+
+  def "resendAvtSnapshot sends the last full set under a new stamp"() {
+    given:
+    List<Map> sent = stubAvtParent()
+    driver.sendAvtToParent([[name: 'status', value: 'playing'], [name: 'currentTrackName', value: 'Song']], [:], false)
+
+    when:
+    driver.resendAvtSnapshot()
+
+    then:
+    sent.size() == 2
+    sent[1].events*.name == ['status', 'currentTrackName']
+    (sent[1].sequence as Long) > (sent[0].sequence as Long)
+  }
+
+  def "a player that holds no ZGT subscription or work skips the scheduler calls when told to wait or release"() {
+    given:
+    List<String> unscheduled = []
+    driver.metaClass.unschedule = { String name -> unscheduled << name }
+    driver.metaClass.unschedule = { -> unscheduled << 'all' }
+    driver.runtimeState[driver.CATALOG_REFRESH_OWNER_RUNTIME_KEY] = false
+
+    when:
+    driver.zgtElectionResult('wait', 5L)
+    driver.releaseZgtOwnership(6L)
+
+    then:
+    unscheduled.isEmpty()
+    !driver.holdsZgtOwnedWork()
+
+    when: 'the same player holds a ZGT SID'
+    driver.setSid('zgt', 'uuid:zgt')
+    driver.metaClass.unsubscribeFromZgtEvents = { -> }
+
+    then:
+    driver.holdsZgtOwnedWork()
+
+    when:
+    driver.releaseZgtOwnership(7L)
+
+    then: 'the cleanup still runs for a holder'
+    unscheduled.containsAll(['retryUpnpZgt', 'subscribeToZgtEvents'])
+  }
+
+  def "queued ZGT work counts as held, so a release still cancels it"() {
+    given:
+    Map entry = driver.getUpnpRequestQueue()
+    entry.queue << [guid: 'q1', operation: 'subscribe', sidKey: 'zgt', phase: 'queued']
+    driver.runtimeState[driver.CATALOG_REFRESH_OWNER_RUNTIME_KEY] = false
+
+    expect:
+    driver.holdsZgtOwnedWork()
+
+    when:
+    driver.releaseZgtOwnership(9L)
+
+    then:
+    (entry.queue as List<Map>).isEmpty()
+  }
+
+  def "repeated election requests collapse into one deferred job"() {
+    given:
+    driver.runtimeState[driver.ZGT_ELIGIBLE_RUNTIME_KEY] = true
+
+    when:
+    3.times { driver.reevaluateZgtElection() }
+
+    then:
+    driver.scheduled.count { List job -> job[1] == 'sendZgtElectionRequest' } >= 1
+    driver.scheduled.findAll { List job -> job[1] == 'sendZgtElectionRequest' }.every { List job -> job[2].overwrite == true }
   }
 
   def "losing ownership cancels queued and retrying ZGT work but leaves other subscriptions alone"() {
@@ -3438,11 +3731,17 @@ class SonosAdvPlayerSpec extends Specification {
     driver.sendAvtToParent([], [:], true)
 
     then:
-    received.size() == 2
+    received.size() == 1
     received[0].find { Map event -> event.name == 'currentFavorite' }.value == 'Favorite #7 Favorite 7'
     received[0].find { Map event -> event.name == 'currentPlaylist' }.value == 'No playlist playing'
-    received[1].find { Map event -> event.name == 'currentFavorite' }.value == 'Favorite #7 Favorite 7'
-    !received[1].any { Map event -> event.name == 'status' }
+
+    when: 'a playlist then matches the same content, the rematch sends only that change'
+    driver.getPlaylistsMap()['3'] = [id: '3', objectId: 'SQ:3', name: 'Playlist 3', upnpUri: 'x-sonos-http:song%3a7.mp4?sid=204&flags=8232&sn=9']
+    driver.sendAvtToParent([], [:], true)
+
+    then:
+    received.size() == 2
+    received[1]*.name == ['currentPlaylist']
   }
 
   def "ZGT notification logs header values with SEQ 0"() {
@@ -3987,10 +4286,12 @@ class SonosAdvPlayerSpec extends Specification {
     when:
     driver.initialize()
 
-    then: 'initialize asks the parent directly and waits for its answer before subscribing'
+    then: 'initialize schedules one election request and waits for the answer before subscribing'
     zgtCalls.isEmpty()
+    driver.scheduled.count { List job -> job[1] == 'sendZgtElectionRequest' } == 1
 
     when:
+    driver.sendZgtElectionRequest()
     driver.zgtElectionResult('proceed', 1L)
 
     then:

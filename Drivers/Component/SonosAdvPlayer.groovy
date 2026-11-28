@@ -1527,7 +1527,7 @@ void sendPlayerPreferencesToParent() {
     enableAirPlayUnmuteVolumeFix: getEnableAirPlayUnmuteVolumeFix()
   ]
   try {
-    parent.playerPreferencesUpdated([deviceDni: dni, preferences: preferences])
+    timedParentCall('playerPreferencesUpdated') { parent.playerPreferencesUpdated([deviceDni: dni, preferences: preferences]) }
   } catch(Exception e) {
     logWarn("Could not send player preference snapshot to parent for ${dni}: ${e.message}")
   }
@@ -1563,6 +1563,7 @@ void performImmediateInitialization() {
   setWebSocketStatus('closed')
   clearPendingCommandsForInitialization()
   clearPlayerSubscriptionsForInitialization()
+  synchronized(runtimeState) { runtimeState.remove(AVT_SENT_RUNTIME_KEY) }
   migrateLegacyRuntimeState()
   cacheBatteryCapability()
   if(!hadBatteryValue) { zgtEligible = isZgtElectionEligible() }
@@ -1580,7 +1581,7 @@ void performImmediateInitialization() {
   // starts false; the parent's deferred answer arrives through zgtElectionResult.
   runtimeState[CATALOG_REFRESH_OWNER_RUNTIME_KEY] = false
   runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] = zgtEligible
-  if(zgtEligible) { sendParentAppRequest('requestZgtElection') }
+  if(zgtEligible) { scheduleZgtElectionRequest() }
   // AVTransport remains subscribed regardless of group role. The parent filters
   // follower AVT payloads using its own ZGT topology.
   subscribeToAVTransport()
@@ -2198,6 +2199,78 @@ Boolean shouldUseAnnouncementAudioClip(Boolean highPriority = false) {
 
 
 
+// =============================================================================
+// Slow-execution diagnostics
+// A parent.* call, UPnP socket callback or election callback that takes over SLOW_EXECUTION_THRESHOLD_MS logs a WARN
+// naming it. Counters aggregate every player of this driver and log once a minute at debug.
+// =============================================================================
+@Field static final Long SLOW_EXECUTION_THRESHOLD_MS = 1000L
+@Field static final Long DIAGNOSTIC_COUNTER_WINDOW_MS = 60000L
+@Field static final String DIAGNOSTIC_WINDOW_START_KEY = '@windowStart'
+@Field static final ConcurrentHashMap<String, Long> DIAGNOSTIC_COUNTERS = new ConcurrentHashMap<String, Long>()
+
+/** True when an execution took longer than the threshold. */
+@CompileStatic
+Boolean isSlowExecution(Long elapsedMs, Long thresholdMs = SLOW_EXECUTION_THRESHOLD_MS) {
+  return elapsedMs != null && elapsedMs > thresholdMs
+}
+
+/** Log a WARN when `name` ran longer than the threshold; returns true when it did. */
+Boolean reportSlowExecution(String name, Long startedAt, Long thresholdMs = SLOW_EXECUTION_THRESHOLD_MS) {
+  Long elapsed = now() - startedAt
+  if(!isSlowExecution(elapsed, thresholdMs)) { return false }
+  logWarn("Slow execution: ${name} took ${elapsed} ms (threshold ${thresholdMs} ms)")
+  return true
+}
+
+/** Run body and report it when it was slow. Whatever the body returns is returned. */
+Object timedExecution(String name, Closure body) {
+  Long startedAt = now()
+  try { return body.call() }
+  finally { reportSlowExecution(name, startedAt) }
+}
+
+/** Test and diagnostics hook: forget every counter and start a new window. */
+void resetDiagnosticCounters() {
+  synchronized(DIAGNOSTIC_COUNTERS) { DIAGNOSTIC_COUNTERS.clear() }
+}
+
+/** Finish the counter window when it is over and return its counts; null while it is still open. */
+Map<String, Long> rollDiagnosticCounters(Long nowMs) {
+  Map<String, Long> finished = null
+  synchronized(DIAGNOSTIC_COUNTERS) {
+    Long windowStart = DIAGNOSTIC_COUNTERS.get(DIAGNOSTIC_WINDOW_START_KEY)
+    if(windowStart == null) {
+      DIAGNOSTIC_COUNTERS.put(DIAGNOSTIC_WINDOW_START_KEY, nowMs)
+      return null
+    }
+    if(nowMs - windowStart < DIAGNOSTIC_COUNTER_WINDOW_MS) { return null }
+    finished = new TreeMap<String, Long>()
+    List<String> keys = new ArrayList<String>(DIAGNOSTIC_COUNTERS.keySet())
+    keys.each { String key ->
+      if(key != DIAGNOSTIC_WINDOW_START_KEY) { finished.put(key, DIAGNOSTIC_COUNTERS.remove(key)) }
+    }
+    DIAGNOSTIC_COUNTERS.put(DIAGNOSTIC_WINDOW_START_KEY, nowMs)
+  }
+  return finished
+}
+
+/** Count one occurrence of `name` in the current one-minute window; the previous window is logged at debug when it ends. */
+void countDiagnostic(String name, Long nowMs = now()) {
+  Map<String, Long> finished = rollDiagnosticCounters(nowMs)
+  if(finished != null && !finished.isEmpty()) {
+    logDebug("Counts for the last minute (all players): ${finished.collect { String key, Long count -> "${key}=${count}" }.join(', ')}")
+  }
+  synchronized(DIAGNOSTIC_COUNTERS) {
+    DIAGNOSTIC_COUNTERS.put(name, (DIAGNOSTIC_COUNTERS.get(name) ?: 0L) + 1L)
+  }
+}
+
+/** Time one call into the parent app. */
+Object timedParentCall(String method, Closure call) {
+  return timedExecution("parent.${method}".toString(), call)
+}
+
 /** Stamp a parent-bound payload with this driver load's epoch and the next per-DNI sequence. */
 Map stampParentPayload(Map payload) {
   String dni = device?.getDeviceNetworkId()
@@ -2227,7 +2300,7 @@ Boolean sendParentAppRequest(String action, Map args = [:], Map observedStamp = 
     stampParentPayload(payload)
   }
   logDebug("Sending parent app request action=${action}, eventRequestId=${payload.requestId}, ttsRequestId=${args?.requestId ?: 'none'}, sourceDni=${dni}")
-  try { return parent.playerAppRequest(payload) as Boolean }
+  try { return timedParentCall('playerAppRequest') { parent.playerAppRequest(payload) } as Boolean }
   catch(Exception e) {
     logWarn("parent.playerAppRequest failed for ${action}: ${e.message}")
     return false
@@ -2236,7 +2309,25 @@ Boolean sendParentAppRequest(String action, Map args = [:], Map observedStamp = 
 
 /** Parent asks eligible players to repeat their election request after the subscriber was evicted. */
 void reevaluateZgtElection() {
-  if(runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] == true) { sendParentAppRequest('requestZgtElection') }
+  if(runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] == true) { scheduleZgtElectionRequest() }
+}
+
+// Players start together after a hub boot; spreading their requests stops them from all asking at the same moment.
+@Field static final Integer ZGT_ELECTION_REQUEST_SPREAD_MS = 3000
+
+/**
+ * Send the election request from a short deferred job. The delay is stable per player and spread over
+ * ZGT_ELECTION_REQUEST_SPREAD_MS; overwrite collapses repeated requests (a second initialize, a re-election ask) into one.
+ */
+void scheduleZgtElectionRequest() {
+  Integer spread = Math.abs((getDNI() ?: '').hashCode() % ZGT_ELECTION_REQUEST_SPREAD_MS)
+  runInMillis(spread + 1, 'sendZgtElectionRequest', [overwrite: true])
+}
+
+void sendZgtElectionRequest() {
+  if(runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] != true) { return }
+  countDiagnostic('zgtElectionRequested')
+  sendParentAppRequest('requestZgtElection')
 }
 
 /**
@@ -2262,7 +2353,19 @@ Boolean acceptZgtRevision(Long revision) {
  * already in flight is released when its response arrives (see completeUpnpCurrent).
  */
 void releaseZgtOwnership(Long revision) {
+  Long startedAt = now()
+  try { releaseZgtOwnershipTimed(revision) }
+  finally { reportSlowExecution('releaseZgtOwnership', startedAt) }
+}
+
+void releaseZgtOwnershipTimed(Long revision) {
+  countDiagnostic('zgtRelease')
   if(!acceptZgtRevision(revision)) { return }
+  // A player that holds nothing has nothing to cancel: skip the scheduler calls (six unschedules) and queue scan.
+  if(!holdsZgtOwnedWork()) {
+    logDebug('Nothing to release; this player holds no ZGT or AlarmClock subscription or work')
+    return
+  }
   runtimeState[CATALOG_REFRESH_OWNER_RUNTIME_KEY] = false
   cancelZgtOwnedSubscriptionWork()
   if(getSid('zgt')) {
@@ -2270,6 +2373,23 @@ void releaseZgtOwnership(Long revision) {
     unsubscribeFromZgtEvents()
   }
   if(getSid('alarmClock')) { unsubscribeFromAlarmClockEvents() }
+}
+
+/**
+ * True when this player owns the catalog/ZGT role, holds a ZGT or AlarmClock SID, or has such a request queued or
+ * in flight. Retries and renewals of these subscriptions are only issued by an owner or a holder, so a player that
+ * answers false has no timer to cancel.
+ */
+Boolean holdsZgtOwnedWork() {
+  if(isCatalogRefreshOwner()) { return true }
+  if(ZGT_OWNED_SID_KEYS.any { String key -> getSid(key) != null }) { return true }
+  Map entry = upnpRequestQueues.get(getDNI())
+  if(entry == null) { return false }
+  synchronized(entry.lock) {
+    Map active = entry.active as Map
+    if(active != null && ZGT_OWNED_SID_KEYS.contains(active.sidKey as String)) { return true }
+    return ((List<Map>)entry.queue).any { Map queued -> ZGT_OWNED_SID_KEYS.contains(queued.sidKey as String) }
+  }
 }
 
 void cancelZgtOwnedSubscriptionWork() {
@@ -2286,6 +2406,13 @@ void cancelZgtOwnedSubscriptionWork() {
 
 /** Parent's answer to requestZgtElection, delivered from an app-side scheduled execution. */
 void zgtElectionResult(String result, Long revision) {
+  Long startedAt = now()
+  try { zgtElectionResultTimed(result, revision) }
+  finally { reportSlowExecution('zgtElectionResult', startedAt) }
+}
+
+void zgtElectionResultTimed(String result, Long revision) {
+  countDiagnostic("zgtElectionResult:${result ?: 'none'}".toString())
   logDebug("Parent ZGT readiness response for ${getDeviceDNI()}: ${result ?: 'none'} (revision ${revision})")
   if(!acceptZgtRevision(revision)) { return }
   if(result != 'proceed' || runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] != true) {
@@ -2293,10 +2420,16 @@ void zgtElectionResult(String result, Long revision) {
     releaseZgtOwnership(revision)
     return
   }
+  // A repeated proceed for a player that already owns the catalog and holds a live ZGT subscription changes nothing.
+  Boolean alreadyOwner = isCatalogRefreshOwner() && subValid('zgt')
   runtimeState[CATALOG_REFRESH_OWNER_RUNTIME_KEY] = true
   subscribeToZgtEvents()
   // The ZGT election winner also owns the single AlarmClock subscription; no second election.
   subscribeToAlarmClockEvents()
+  if(alreadyOwner) {
+    logDebug('Already the catalog owner with an accepted ZGT subscription; not browsing the catalogs again')
+    return
+  }
   // Startup's refresh ran before ownership was known, so browse now that this player owns it.
   refreshUpnpMediaCatalogs()
 }
@@ -3041,7 +3174,7 @@ void requestParentCoordinatorCommand(String command, List args = []) {
     args: args ?: []
   ])
   try {
-    Boolean accepted = parent.playerCommandRequest(payload) as Boolean
+    Boolean accepted = timedParentCall('playerCommandRequest') { parent.playerCommandRequest(payload) } as Boolean
     if(accepted) {
       logDebug("Parent accepted command ${command} (${payload.requestId})")
     } else {
@@ -3401,7 +3534,7 @@ void emitGroupTopologyOperationEvent(String eventName, Map data = [:]) {
     observedAt: now(),
     data: data ?: [:]
   ])
-  try { parent.playerGroupTopologyOperationUpdate(payload) }
+  try { timedParentCall('playerGroupTopologyOperationUpdate') { parent.playerGroupTopologyOperationUpdate(payload) } }
   catch(Exception e) { logWarn("Group topology update failed: ${e.message}") }
 }
 
@@ -4134,7 +4267,7 @@ void parse(String raw) {
   if(raw == null || raw == '') {return}
   if(raw.startsWith('UPNP_RESPONSE|')) {
     logDebug("UPnP response parse entered; payloadLength=${raw.length()}")
-    handleUpnpRawResponse(raw)
+    timedExecution('handleUpnpRawResponse') { handleUpnpRawResponse(raw) }
     return
   }
   if(!raw.startsWith('mac:')) {
@@ -4330,7 +4463,7 @@ void sendZgtToParent(Map<String, Object> payload, Map observedStamp = null) {
     stampParentPayload(stamped)
   }
   try {
-    parent.setZgtPayload(stamped)
+    timedParentCall('setZgtPayload') { parent.setZgtPayload(stamped) }
   } catch(Exception e) {
     logWarn("Could not send ZGT data to parent: ${e.message}")
   }
@@ -4347,10 +4480,45 @@ void sendUpnpEventsToParent(Map payload, Map observedStamp = null) {
     stampParentPayload(stamped)
   }
   try {
-    parent.putPlayerUpnpEvents(stamped)
+    timedParentCall('putPlayerUpnpEvents') { parent.putPlayerUpnpEvents(stamped) }
   } catch(Exception e) {
     logWarn("Could not send parsed UPnP ${payload.service ?: 'unknown'} data to parent: ${e.message}")
   }
+}
+
+/**
+ * The values last sent to the parent per AVT attribute: name -> [value, sequence]. The parent's cache merges deltas by
+ * name, so only a changed attribute needs sending. Entries carry the sequence they were sent under, so a slower older
+ * notification cannot overwrite a newer value and make a later change look unchanged. Cleared on initialize and when
+ * the player becomes a follower, so the first snapshot after either is the full set.
+ */
+@Field static final String AVT_SENT_RUNTIME_KEY = 'avtSentValues'
+
+Map<String, Map> avtSentValues() {
+  synchronized(runtimeState) {
+    Object existing = runtimeState[AVT_SENT_RUNTIME_KEY]
+    if(existing instanceof Map) { return (Map<String, Map>)existing }
+    Map<String, Map> created = new LinkedHashMap<String, Map>()
+    runtimeState[AVT_SENT_RUNTIME_KEY] = created
+    return created
+  }
+}
+
+/** Keep only events whose value differs from what was last sent, and record them under this stamp. */
+List<Map> claimChangedAvtEvents(List<Map> outgoing, Long sequence) {
+  List<Map> changed = []
+  synchronized(runtimeState) {
+    Map<String, Map> sent = avtSentValues()
+    outgoing.each { Map event ->
+      String name = event?.name?.toString()
+      if(!name || !event.containsKey('value')) { return }
+      Map last = sent[name]
+      if(last != null && last.value == event.value) { return }
+      changed << event
+      if(last == null || (last.sequence as Long) <= sequence) { sent[name] = [value: event.value, sequence: sequence] }
+    }
+  }
+  return changed
 }
 
 void sendAvtToParent(List<Map> events, Map matchKeys, Boolean rematch = false, Map observedStamp = null) {
@@ -4369,17 +4537,43 @@ void sendAvtToParent(List<Map> events, Map matchKeys, Boolean rematch = false, M
   }
   if(outgoing.isEmpty()) { return }
   Map stamp = observedStamp ?: stampParentPayload([:])
+  // Sonos repeats unchanged state in every NOTIFY; resending it only makes the app publish events that change nothing.
+  outgoing = claimChangedAvtEvents(outgoing, (stamp.sequence as Long) ?: 0L)
+  if(outgoing.isEmpty()) {
+    logDebug('AVT notification changed nothing; nothing sent to the parent')
+    return
+  }
+  postAvtToParent(outgoing, stamp)
+}
+
+void postAvtToParent(List<Map> outgoing, Map stamp) {
   try {
-    parent.putAvtEvents(device.getDeviceNetworkId(), outgoing, stamp.epoch, stamp.sequence)
+    timedParentCall('putAvtEvents') { parent.putAvtEvents(device.getDeviceNetworkId(), outgoing, stamp.epoch, stamp.sequence) }
   } catch(Exception e) {
+    // The parent may not have the claimed values, so the next notification sends the full set.
+    synchronized(runtimeState) { runtimeState.remove(AVT_SENT_RUNTIME_KEY) }
     logWarn("Could not send AVT events to parent: ${e.message}")
   }
+}
+
+/**
+ * The parent has no cached AVT for this coordinator (its memory was cleared) and unchanged values are no longer
+ * resent, so it asks for the last full set. Sent under a new stamp; the values equal what this player last parsed.
+ */
+void resendAvtSnapshot() {
+  if(parent == null) { return }
+  List<Map> snapshot = []
+  synchronized(runtimeState) {
+    avtSentValues().each { String name, Map last -> snapshot << [name: name, value: last.value] }
+  }
+  if(snapshot.isEmpty()) { return }
+  postAvtToParent(snapshot, stampParentPayload([:]))
 }
 
 void requestCoordinatorEventsFromParent(String coordinatorRincon) {
   if(parent == null || !coordinatorRincon) { return }
   try {
-    parent.requestCoordinatorEvents(coordinatorRincon, device.getDeviceNetworkId())
+    timedParentCall('requestCoordinatorEvents') { parent.requestCoordinatorEvents(coordinatorRincon, device.getDeviceNetworkId()) }
   } catch(Exception e) {
     logWarn("Could not request coordinator AVT events from parent: ${e.message}")
   }
@@ -4811,6 +5005,7 @@ void handleAvtNotification(String xmlBody, Map observedStamp = null) {
     // A follower's own transport describes its stream from the coordinator, not playable content.
     runtimeState.remove('avtMatchKeys')
     runtimeState.remove('lastTransportPlaybackSnapshot')
+    synchronized(runtimeState) { runtimeState.remove(AVT_SENT_RUNTIME_KEY) }
     requestCoordinatorEventsFromParent(avt.coordinatorRincon.toString())
     return
   }
@@ -4933,7 +5128,7 @@ void processRenderingControlPayload(String xmlBody, Map stamp) {
 void sendRcToParent(List<Map> events, Map stamp) {
   if(parent == null || !events) { return }
   try {
-    parent.putRcEvents(device.getDeviceNetworkId(), new ArrayList<Map>(events), stamp.epoch, stamp.sequence)
+    timedParentCall('putRcEvents') { parent.putRcEvents(device.getDeviceNetworkId(), new ArrayList<Map>(events), stamp.epoch, stamp.sequence) }
   } catch(Exception e) {
     logWarn("Could not send RC events to parent: ${e.message}")
   }
@@ -6179,6 +6374,7 @@ void unsubscribeFromMrGrcEventsCallback(HubResponse response) {
 @CompileStatic
 void subscribeToZgtEvents() {
   if(subValid('zgt')) { return }
+  countDiagnostic('zgtSubscribe')
   String sub = 'subscribeToZgtEvents'
   String subId = 'zgt'
   String subPath = '/zgt'
@@ -7062,7 +7258,7 @@ void publishGroupAnnouncementProgressToParent(Map payload) {
   String dni = device.getDeviceNetworkId()
   stamped.put('playerDni', dni)
   try {
-    parent.groupAnnouncementProgress(stamped.correlationId?.toString(), stamped.phase?.toString(), stamped, dni)
+    timedParentCall('groupAnnouncementProgress') { parent.groupAnnouncementProgress(stamped.correlationId?.toString(), stamped.phase?.toString(), stamped, dni) }
   } catch(Exception e) {
     logWarn("Could not send announcement progress to parent: ${e.message}")
   }
@@ -8273,7 +8469,7 @@ void sendCatalogSnapshotToParent(String catalogType, List<Map> records) {
     normalized.add([id: id, name: record?.name?.toString(), imageUrl: record?.imageUrl?.toString()])
   }
   try {
-    parent.putCatalogSnapshot(device.getDeviceNetworkId(), catalogType, normalized)
+    timedParentCall('putCatalogSnapshot') { parent.putCatalogSnapshot(device.getDeviceNetworkId(), catalogType, normalized) }
   } catch(Exception e) {
     logWarn("Could not send ${catalogType} catalog snapshot to parent: ${e.message}")
   }
@@ -9721,7 +9917,7 @@ void sendAudioClipStatusToParent(Map statusEvent) {
   if(parent == null) { return }
   Map stamp = stampParentPayload([:])
   try {
-    parent.putAudioClipStatus(device.getDeviceNetworkId(), statusEvent, stamp.epoch, stamp.sequence)
+    timedParentCall('putAudioClipStatus') { parent.putAudioClipStatus(device.getDeviceNetworkId(), statusEvent, stamp.epoch, stamp.sequence) }
   } catch(Exception e) {
     logWarn("Could not send audioClip status to parent: ${e.message}")
   }

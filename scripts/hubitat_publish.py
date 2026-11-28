@@ -47,27 +47,28 @@ from pathlib import Path
 HUB_HOST = "192.168.1.3"
 
 # SAC = the discovery child app, controller app, and all component drivers.
-# The controller is published last. Paths are relative to the repository root.
+# Paths are relative to the repository root. The player, controller app, and
+# group driver are published first, in that order.
 SAC_FILES = [
+    ("Drivers/Component/SonosAdvPlayer.groovy", "driver"),
+    ("Apps/SonosAdvancedApp.groovy", "app"),
+    ("Drivers/Component/SonosAdvGroup.groovy", "driver"),
     ("Drivers/Component/SonosAdvAlarmManager.groovy", "driver"),
     ("Drivers/Component/SonosAdvAlarmSwitch.groovy", "driver"),
     ("Drivers/Component/SonosAdvBatteryStats.groovy", "driver"),
     ("Drivers/Component/SonosAdvFavorites.groovy", "driver"),
-    ("Drivers/Component/SonosAdvGroup.groovy", "driver"),
-    ("Drivers/Component/SonosAdvPlayer.groovy", "driver"),
     ("Drivers/Component/SonosAdvPlaylist.groovy", "driver"),
     ("Drivers/Component/SonosAdvQueue.groovy", "driver"),
     ("Drivers/Component/SonosAdvSecondaries.groovy", "driver"),
     ("Drivers/Component/SonosAdvSleepTimer.groovy", "driver"),
     ("Drivers/Component/SonosAdvSnapshot.groovy", "driver"),
-    ("Apps/SonosAdvancedDiscoveryApp.groovy", "app"),
     ("Apps/SonosAdvancedFavoritesApp.groovy", "app"),
     ("Apps/SonosAdvancedPlaylistsApp.groovy", "app"),
-    ("Apps/SonosAdvancedApp.groovy", "app"),
+    ("Apps/SonosAdvancedDiscoveryApp.groovy", "app"),
 ]
 
 # Compile of the large app/driver files takes a while on the hub.
-SAVE_TIMEOUT_SECONDS = 180
+SAVE_TIMEOUT_SECONDS = 300
 LIST_TIMEOUT_SECONDS = 15
 
 # Append-only result log (JSON lines), next to this script, git-ignored.
@@ -533,6 +534,7 @@ def main():
     successes, failures = [], []
     run_statuses = dict(last_statuses)
     total = len(targets)
+
     for i, (relpath, code_type) in enumerate(targets, 1):
         filepath = root / relpath
         print(f"[{i}/{total}] Publishing {relpath} ...", flush=True)
