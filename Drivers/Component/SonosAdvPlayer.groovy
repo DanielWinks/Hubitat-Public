@@ -990,6 +990,20 @@ metadata {
 @Field static final String HELD_SIDS_RUNTIME_KEY = 'heldSids'
 // Set once this load has initialized the player; a NOTIFY nothing explains before that makes it initialize.
 @Field static final String INITIALIZED_RUNTIME_KEY = 'playerInitialized'
+@Field static final String INIT_SEEN_RUNTIME_PREFIX = 'initSeen:'
+@Field static final String LOCAL_PREP_RUNTIME_KEY = 'localInitializationPrepared'
+@Field static final String STARTUP_TOKEN_RUNTIME_KEY = 'startupToken'
+@Field static final String STARTUP_PHASES_RUNTIME_KEY = 'startupPhases'
+@Field static final String STARTUP_PREPARING_RUNTIME_KEY = 'startupPreparing'
+@Field static final String RETIRED_STARTUP_TOKENS_RUNTIME_KEY = 'retiredStartupTokens'
+@Field static final Long STARTUP_FALLBACK_SECONDS = 120L
+// Set when an unplaced NOTIFY has scheduled the reload check-in, so a boot burst queues one job per load.
+@Field static final String RELOAD_INIT_SCHEDULED_RUNTIME_KEY = 'reloadInitScheduled'
+// NOTIFY counts go to the app only inside this window after a startup request or phase, never in steady state.
+@Field static final String STARTUP_NOTIFY_REPORT_UNTIL_RUNTIME_KEY = 'startupNotifyReportUntil'
+@Field static final Long STARTUP_NOTIFY_REPORT_WINDOW_MS = 300000L
+// A phase from an earlier token still running after this long was abandoned and no longer blocks a new token.
+@Field static final Long STARTUP_PHASE_ABANDON_MS = 120000L
 @Field static final String PROFILE_INIT_TOKEN_RUNTIME_KEY = 'profileInitToken'
 @Field static final String PENDING_SUBSCRIBE_TOKENS_RUNTIME_KEY = 'pendingSubscribeTokens'
 @Field static final Long ORPHAN_UNSUBSCRIBE_SUPPRESS_MILLIS = 600000L
@@ -1112,7 +1126,7 @@ metadata {
 @Field static final String CATALOG_REFRESH_OWNER_RUNTIME_KEY = 'catalogRefreshOwner'
 // Highest ZGT election revision this player has acted on; an answer or release carrying a lower one is stale.
 @Field static final String ZGT_REVISION_RUNTIME_KEY = 'zgtElectionRevision'
-@Field static final List<String> ZGT_OWNED_SID_KEYS = ['zgt', 'alarmClock'].asImmutable()
+@Field static final List<String> ZGT_OWNED_SID_KEYS = ['zgt', 'alarmClock', 'contentDirectory'].asImmutable()
 @Field static final String HAS_BATTERY_DEVICE_KEY = 'hasBattery'
 @Field static ConcurrentHashMap<String, String> lastWsEventLog = new ConcurrentHashMap<String, String>()
 @Field static volatile List<String> cachedTTSVoiceNames = null
@@ -1383,9 +1397,8 @@ void unsubscribeHeldSidsOnUninstall() {
   }
 }
 void installed() {
-  // installed() runs inside the app's addChildDevice call, before the hub has committed this device. Starting the
-  // UPnP/WebSocket traffic now makes the app publish the first AVT/RC/ZGT events to a device that does not exist
-  // yet, and they are lost. The app calls initialize() once addChildDevice has returned its handle.
+  // installed() runs inside addChildDevice before the hub commits this device. Keep network setup in the app's
+  // post-creation sequencer, after the device can receive events.
   sendPlayerPreferencesToParent()
 }
 void updated() {
@@ -1394,7 +1407,14 @@ void updated() {
 }
 
 void initialize() {
-  performImmediateInitialization()
+  String dni = device?.getDeviceNetworkId()?.toString()
+  if(!dni) {
+    logWarn('Cannot initialize this player because its device network ID is missing')
+    return
+  }
+  Boolean firstSinceLoad = claimFirstLoadStartup(dni)
+  if(firstSinceLoad) { preparePlayerInitialization(false) }
+  requestPlayerStartup(firstSinceLoad ? 'firstSinceLoad' : 'manual', firstSinceLoad)
 }
 
 /**
@@ -1402,7 +1422,48 @@ void initialize() {
  * player; a change to its secondaries only reconciles its child devices.
  */
 void provisioningDataChanged(Boolean endpointChanged) {
-  if(endpointChanged == true) { performImmediateInitialization() } else { reconcileChildDevices() }
+  if(endpointChanged == true) {
+    preparePlayerInitialization(false)
+  } else {
+    reconcileChildDevices()
+  }
+}
+
+/** The driver keeps the boot decision in the app; a missing app falls back to local setup. */
+void requestPlayerStartup(String reason, Boolean firstSinceLoad) {
+  String dni = device?.getDeviceNetworkId()?.toString()
+  openStartupNotifyReportWindow()
+  try {
+    if(parent == null) { throw new IllegalStateException('parent app is unavailable') }
+    parent.playerInitRequested(dni, reason)
+    if(firstSinceLoad) {
+      runIn(STARTUP_FALLBACK_SECONDS, 'startupFallbackCheck', [overwrite: true, data: [dni: dni]])
+    }
+  } catch(Exception e) {
+    logWarn("Could not request startup through the parent app (${reason}): ${e.message}; setting up locally")
+    if(!firstSinceLoad) { preparePlayerInitialization(isCatalogRefreshOwner()) }
+    performNetworkInitialization()
+    reevaluateZgtElection()
+  }
+}
+
+/** A lost app session must not leave a player permanently uninitialized. */
+void startupFallbackCheck(Map data = [:]) {
+  String dni = data?.dni?.toString() ?: device?.getDeviceNetworkId()?.toString()
+  String status = 'unknown'
+  try {
+    if(parent != null) { status = parent.playerStartupStatus(dni)?.toString() ?: 'unknown' }
+  } catch(Exception e) {
+    logWarn("Could not read parent startup status for ${dni}: ${e.message}")
+  }
+  if(status in ['queued', 'active']) {
+    runIn(STARTUP_FALLBACK_SECONDS, 'startupFallbackCheck', [overwrite: true, data: [dni: dni]])
+    return
+  }
+  if(status == 'done') { return }
+  logWarn("Parent startup session is ${status} for ${dni}; falling back to direct player setup")
+  performNetworkInitialization()
+  reevaluateZgtElection()
 }
 
 // =============================================================================
@@ -1428,6 +1489,7 @@ void requestPlayerProfile(Integer attempt, String initToken = null) {
   String deviceIp = getDeviceIpForUrl()
   if(!deviceIp) {
     logDebug('Player profile request skipped; deviceIp is not set yet')
+    settleStartupWork('full', initToken, 'profile', true)
     return
   }
   Map params = [uri: "https://${deviceIp}:1443/api/v1/players/local/info",
@@ -1472,7 +1534,15 @@ void playerProfileCallback(AsyncResponse response, Map data) {
     String modelDisplayName = profileDevice.modelDisplayName?.toString()
     if(modelDisplayName) { setDeviceDataValue('modelDisplayName', modelDisplayName) }
     logDebug("Player profile read in ${elapsed ?: 'unknown'} ms: capabilities=${profileDevice.capabilities}")
-    if(!hadHtPlayback && hasHTPlaybackCapability()) { subscribeToHtControlEvents() }
+    if(!hadHtPlayback && hasHTPlaybackCapability()) {
+      if(isStartupPhaseRunning('full', initToken)) {
+        addStartupWork('full', initToken, 'subscribe:htControl')
+        subscribeToHtControlEvents(initToken, 'full')
+      } else {
+        subscribeToHtControlEvents()
+      }
+    }
+    settleStartupWork('full', initToken, 'profile', false)
   } catch(Exception e) {
     schedulePlayerProfileRetry(attempt, initToken, "could not parse the response: ${e.message}")
   }
@@ -1481,6 +1551,7 @@ void playerProfileCallback(AsyncResponse response, Map data) {
 void schedulePlayerProfileRetry(Integer attempt, String initToken, String reason) {
   if(attempt >= PLAYER_PROFILE_MAX_ATTEMPTS) {
     logWarn("Could not read the player profile after ${attempt} attempts (${reason}); capability-dependent features stay unavailable until the player is initialized again")
+    settleStartupWork('full', initToken, 'profile', true)
     return
   }
   logDebug("Player profile attempt ${attempt} failed (${reason}); retrying in ${PLAYER_PROFILE_RETRY_SECONDS}s")
@@ -1544,16 +1615,9 @@ void clearLegacyBridgeAttributesForInitialization() {
   logDebug("Cleared stale bridge attributes for ${dni} before fresh initialization snapshot")
 }
 
-/**
- * The one place a player is brought up: the app supplies the player's data when it creates the device, so
- * installed() runs this once with a usable deviceIp. A later call (Initialize, or the app after the speaker's
- * address changed) tears the connection down and brings it up again.
- */
-void performImmediateInitialization() {
-  // Eligibility comes from the previously cached battery value, as the election always has. A new device has
-  // none yet, so it is read again after the cache is filled below.
-  Boolean hadBatteryValue = device.getDataValue(HAS_BATTERY_DEVICE_KEY) != null
-  Boolean zgtEligible = isZgtElectionEligible()
+/** Local preparation is kept separate so the app can pace every player's network setup. */
+void preparePlayerInitialization(Boolean preserveZgtOwned) {
+  runtimeState.remove(INITIALIZED_RUNTIME_KEY)
   if(isWebsocketConnected() || runtimeState[WS_CONNECT_PENDING_STATE_KEY] == true) {
     try { wsClose() }
     catch(Exception e) { logDebug("Could not close WebSocket before player initialization: ${e.message}") }
@@ -1562,36 +1626,244 @@ void performImmediateInitialization() {
   runtimeState.remove(WS_CONNECT_PENDING_STATE_KEY)
   setWebSocketStatus('closed')
   clearPendingCommandsForInitialization()
-  clearPlayerSubscriptionsForInitialization()
+  clearPlayerSubscriptionsForInitialization(preserveZgtOwned)
   synchronized(runtimeState) { runtimeState.remove(AVT_SENT_RUNTIME_KEY) }
   migrateLegacyRuntimeState()
-  cacheBatteryCapability()
-  if(!hadBatteryValue) { zgtEligible = isZgtElectionEligible() }
   clearLegacyBridgeAttributesForInitialization()
   reconcileChildDevices()
+  runtimeState[LOCAL_PREP_RUNTIME_KEY] = true
+}
 
-  // Issue UPnP subscriptions first. These calls enqueue async requests locally;
-  // starting the WebSocket does not wait for their callbacks.
+/** Network setup used by the sequencer and the lost-session fallback. */
+void performNetworkInitialization() {
+  runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] = isZgtElectionEligible()
+  if(runtimeState[CATALOG_REFRESH_OWNER_RUNTIME_KEY] != true) {
+    runtimeState[CATALOG_REFRESH_OWNER_RUNTIME_KEY] = false
+  }
   subscribeToMrRcEvents()
-  // GroupRenderingControl notifications are useful only from coordinators, but every player
-  // stays subscribed so a follower can report immediately if it becomes coordinator.
   subscribeToMrGrcEvents()
   if(hasHTPlaybackCapability()) { subscribeToHtControlEvents() }
-  // The ZGT election winner is the household's single catalog-refresh player. Ownership
-  // starts false; the parent's deferred answer arrives through zgtElectionResult.
-  runtimeState[CATALOG_REFRESH_OWNER_RUNTIME_KEY] = false
-  runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] = zgtEligible
-  if(zgtEligible) { scheduleZgtElectionRequest() }
-  // AVTransport remains subscribed regardless of group role. The parent filters
-  // follower AVT payloads using its own ZGT topology.
   subscribeToAVTransport()
-  subscribeToContentDirectory()
   wsConnect()
-  refreshUpnpMediaCatalogs()
   scheduleWebsocketHealthCheck()
   requestPlayerProfile(1)
   runtimeState[INITIALIZED_RUNTIME_KEY] = true
   syncDiagnosticState()
+}
+
+/** Subscribe to the household-only services after the app has elected this player. */
+void startupSubscribeZgt(String token) {
+  if(!beginStartupPhase('zgt', token, ['subscribe:zgt', 'subscribe:alarmClock'])) { return }
+  runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] = isZgtElectionEligible()
+  runtimeState[CATALOG_REFRESH_OWNER_RUNTIME_KEY] = true
+  subscribeToZgtEvents(token, 'zgt')
+  subscribeToAlarmClockEvents(token, 'zgt')
+}
+
+/** Start the per-player network setup after the app has paced this player. */
+void startupFullInit(String token) {
+  if(!token || !beginStartupPhase('full', token, ['subscribe:renderingControl', 'subscribe:groupRenderingControl',
+      'subscribe:avTransport', 'websocket', 'profile'])) { return }
+  Boolean preserveZgtOwned = isCatalogRefreshOwner()
+  if(runtimeState[LOCAL_PREP_RUNTIME_KEY] != true || runtimeState[INITIALIZED_RUNTIME_KEY] == true) {
+    runtimeState[STARTUP_PREPARING_RUNTIME_KEY] = true
+    try { preparePlayerInitialization(preserveZgtOwned) }
+    finally { runtimeState.remove(STARTUP_PREPARING_RUNTIME_KEY) }
+  }
+  runtimeState[PROFILE_INIT_TOKEN_RUNTIME_KEY] = token
+  runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] = isZgtElectionEligible()
+  subscribeToMrRcEvents(token, 'full')
+  subscribeToMrGrcEvents(token, 'full')
+  if(hasHTPlaybackCapability()) {
+    addStartupWork('full', token, 'subscribe:htControl')
+    subscribeToHtControlEvents(token, 'full')
+  }
+  subscribeToAVTransport(token, 'full')
+  wsConnect()
+  scheduleWebsocketHealthCheck()
+  requestPlayerProfile(1, token)
+  runtimeState[INITIALIZED_RUNTIME_KEY] = true
+  syncDiagnosticState()
+}
+
+/** Only the elected owner reads the notification service and refreshes shared catalogs. */
+void startupRefreshCatalogs(String token) {
+  if(!beginStartupPhase('catalogs', token, ['subscribe:contentDirectory', 'browse:favorites', 'browse:playlists'])) { return }
+  if(!isCatalogRefreshOwner()) {
+    completeStartupPhase('catalogs', token, true)
+    return
+  }
+  subscribeToContentDirectory(token, 'catalogs')
+  refreshUpnpMediaCatalogs()
+}
+
+/** Read-only status used by the app's hard timeout and by the driver's recovery timer. */
+Boolean startupBusy() {
+  synchronized(runtimeState) {
+    String token = runtimeState[STARTUP_TOKEN_RUNTIME_KEY]?.toString()
+    Map<String, Map> phases = runtimeState[STARTUP_PHASES_RUNTIME_KEY] instanceof Map
+        ? (Map<String, Map>)runtimeState[STARTUP_PHASES_RUNTIME_KEY] : [:]
+    return phases.values().any { Map phase -> phase?.token?.toString() == token && phase?.status == 'running' }
+  }
+}
+
+/**
+ * Read-only check the app makes before reusing a persisted election: a driver reload clears the owner flag and
+ * the held SIDs, so only a player that still owns the role and holds a live ZGT lease counts.
+ */
+Boolean startupOwnsZgt() {
+  return isCatalogRefreshOwner() && subValid('zgt')
+}
+
+/** Allow NOTIFY counts to reach the app for a bounded window after this player takes part in startup. */
+void openStartupNotifyReportWindow() {
+  runtimeState[STARTUP_NOTIFY_REPORT_UNTIL_RUNTIME_KEY] = now() + STARTUP_NOTIFY_REPORT_WINDOW_MS
+}
+
+Boolean startupNotifyReportWindowOpen() {
+  Object until = runtimeState[STARTUP_NOTIFY_REPORT_UNTIL_RUNTIME_KEY]
+  return until instanceof Number && now() < ((Number)until).longValue()
+}
+
+/** Ownership release cancels the owner-only work, so a phase waiting on it can never finish: retire it. */
+void retireZgtOwnedStartupPhases() {
+  synchronized(runtimeState) {
+    if(!(runtimeState[STARTUP_PHASES_RUNTIME_KEY] instanceof Map)) { return }
+    Map<String, Map> phases = (Map<String, Map>)runtimeState[STARTUP_PHASES_RUNTIME_KEY]
+    ['zgt', 'catalogs'].each { String phaseName ->
+      Map phase = phases[phaseName]
+      if(phase?.status == 'running') {
+        phase.status = 'cancelled'
+        phase.finishedAt = now()
+      }
+    }
+  }
+}
+
+Boolean beginStartupPhase(String phaseName, String token, Collection<String> initialWork) {
+  if(!phaseName || !token) { return false }
+  openStartupNotifyReportWindow()
+  synchronized(runtimeState) {
+    String previousToken = runtimeState[STARTUP_TOKEN_RUNTIME_KEY]?.toString()
+    if(previousToken != token) {
+      Set<String> retiredTokens = runtimeState[RETIRED_STARTUP_TOKENS_RUNTIME_KEY] instanceof Set
+          ? (Set<String>)runtimeState[RETIRED_STARTUP_TOKENS_RUNTIME_KEY] : new HashSet<String>()
+      if(retiredTokens.contains(token)) { return false }
+      Map<String, Map> previousPhases = runtimeState[STARTUP_PHASES_RUNTIME_KEY] instanceof Map
+          ? (Map<String, Map>)runtimeState[STARTUP_PHASES_RUNTIME_KEY] : [:]
+      Long abandonBefore = now() - STARTUP_PHASE_ABANDON_MS
+      if(previousToken && previousPhases.values().any { Map phase ->
+        phase?.status == 'running' && ((phase.startedAt ?: 0L) as Long) > abandonBefore
+      }) { return false }
+      if(previousToken) { retiredTokens.add(previousToken) }
+      runtimeState[RETIRED_STARTUP_TOKENS_RUNTIME_KEY] = retiredTokens
+      runtimeState[STARTUP_TOKEN_RUNTIME_KEY] = token
+      runtimeState[STARTUP_PHASES_RUNTIME_KEY] = new LinkedHashMap<String, Map>()
+    }
+    Map<String, Map> phases = (Map<String, Map>)runtimeState[STARTUP_PHASES_RUNTIME_KEY]
+    Map existing = phases[phaseName]
+    if(existing?.token?.toString() == token && existing.status in ['running', 'done']) { return false }
+    phases[phaseName] = [token: token, status: 'running', pending: new LinkedHashSet<String>(initialWork ?: []),
+      degraded: false, startedAt: now()]
+    return true
+  }
+}
+
+void addStartupWork(String phaseName, String token, String workName) {
+  synchronized(runtimeState) {
+    if(runtimeState[STARTUP_TOKEN_RUNTIME_KEY]?.toString() != token) { return }
+    if(!(runtimeState[STARTUP_PHASES_RUNTIME_KEY] instanceof Map)) { return }
+    Map<String, Map> phases = (Map<String, Map>)runtimeState[STARTUP_PHASES_RUNTIME_KEY]
+    Map phase = phases[phaseName]
+    if(phase?.token?.toString() == token && phase.status == 'running') {
+      ((Set<String>)phase.pending).add(workName)
+    }
+  }
+}
+
+void settleStartupWork(String phaseName, String token, String workName, Boolean degraded) {
+  Boolean complete = false
+  Boolean phaseDegraded = false
+  synchronized(runtimeState) {
+    if(runtimeState[STARTUP_TOKEN_RUNTIME_KEY]?.toString() != token) { return }
+    if(!(runtimeState[STARTUP_PHASES_RUNTIME_KEY] instanceof Map)) { return }
+    Map<String, Map> phases = (Map<String, Map>)runtimeState[STARTUP_PHASES_RUNTIME_KEY]
+    Map phase = phases[phaseName]
+    if(phase?.token?.toString() != token || phase.status != 'running') { return }
+    ((Set<String>)phase.pending).remove(workName)
+    if(degraded == true) { phase.degraded = true }
+    if(((Set<String>)phase.pending).isEmpty()) {
+      phase.status = 'done'
+      phase.finishedAt = now()
+      phaseDegraded = phase.degraded == true
+      complete = true
+    }
+  }
+  if(complete) { sendStartupPhaseAck(phaseName, token, phaseDegraded) }
+}
+
+void completeStartupPhase(String phaseName, String token, Boolean degraded) {
+  Boolean complete = false
+  synchronized(runtimeState) {
+    if(runtimeState[STARTUP_TOKEN_RUNTIME_KEY]?.toString() != token) { return }
+    if(!(runtimeState[STARTUP_PHASES_RUNTIME_KEY] instanceof Map)) { return }
+    Map<String, Map> phases = (Map<String, Map>)runtimeState[STARTUP_PHASES_RUNTIME_KEY]
+    Map phase = phases[phaseName]
+    if(phase?.token?.toString() != token || phase.status != 'running') { return }
+    phase.status = 'done'
+    phase.degraded = degraded == true || phase.degraded == true
+    phase.finishedAt = now()
+    complete = true
+  }
+  if(complete) { sendStartupPhaseAck(phaseName, token, degraded == true) }
+}
+
+void sendStartupPhaseAck(String phaseName, String token, Boolean degraded) {
+  String dni = device?.getDeviceNetworkId()?.toString()
+  try {
+    if(parent == null) { throw new IllegalStateException('parent app is unavailable') }
+    parent.playerStartupPhaseComplete(dni, phaseName, token, degraded == true)
+  } catch(Exception e) {
+    logWarn("Could not acknowledge startup phase ${phaseName} for ${dni}: ${e.message}")
+  }
+}
+
+Boolean isStartupPhaseRunning(String phaseName, String token) {
+  synchronized(runtimeState) {
+    if(runtimeState[STARTUP_TOKEN_RUNTIME_KEY]?.toString() != token) { return false }
+    if(!(runtimeState[STARTUP_PHASES_RUNTIME_KEY] instanceof Map)) { return false }
+    Map<String, Map> phases = (Map<String, Map>)runtimeState[STARTUP_PHASES_RUNTIME_KEY]
+    return phases[phaseName]?.token?.toString() == token && phases[phaseName]?.status == 'running'
+  }
+}
+
+void completeStartupSubscription(Map request, Boolean success, Boolean terminal) {
+  String token = request?.startupToken?.toString()
+  String phaseName = request?.startupPhase?.toString()
+  String sidKey = request?.sidKey?.toString()
+  if(!token || !phaseName || !sidKey || !terminal) { return }
+  settleStartupWork(phaseName, token, "subscribe:${sidKey}".toString(), success != true)
+}
+
+/** Current startup browse context, if a mediated catalog phase is still waiting for results. */
+Map currentStartupBrowseContext() {
+  synchronized(runtimeState) {
+    String token = runtimeState[STARTUP_TOKEN_RUNTIME_KEY]?.toString()
+    Map<String, Map> phases = runtimeState[STARTUP_PHASES_RUNTIME_KEY] instanceof Map
+        ? (Map<String, Map>)runtimeState[STARTUP_PHASES_RUNTIME_KEY] : [:]
+    Map phase = phases.catalogs
+    if(token && phase?.token?.toString() == token && phase.status == 'running') {
+      return [startupToken: token, startupPhase: 'catalogs']
+    }
+    return [:]
+  }
+}
+
+/** Complete one asynchronous startup catalog browse on success or terminal failure. */
+void settleStartupCatalogBrowse(Map data, String catalogType, Boolean degraded) {
+  String token = data?.startupToken?.toString()
+  if(!token || data?.startupPhase?.toString() != 'catalogs') { return }
+  settleStartupWork('catalogs', token, "browse:${catalogType}".toString(), degraded == true)
 }
 
 
@@ -1600,10 +1872,13 @@ void performImmediateInitialization() {
 
 
 
-void clearPlayerSubscriptionsForInitialization() {
+void clearPlayerSubscriptionsForInitialization(Boolean preserveZgtOwned = false) {
   String dni = device.getDeviceNetworkId()
   if(!dni) { return }
-  List<String> held = UPNP_SUBSCRIPTION_KEYS.findAll { String key -> subValid(key) || getSid(key) != null }
+  List<String> keysToClear = UPNP_SUBSCRIPTION_KEYS.findAll { String key ->
+    !preserveZgtOwned || !ZGT_OWNED_SID_KEYS.contains(key)
+  }
+  List<String> held = keysToClear.findAll { String key -> subValid(key) || getSid(key) != null }
   invalidateUpnpRequestsForDevice()
   // Release every subscription this player holds. Each request captures its SID now, so the local deletes
   // below cannot starve it.
@@ -1611,7 +1886,7 @@ void clearPlayerSubscriptionsForInitialization() {
   // Forgetting the pending tokens makes any NOTIFY from the subscriptions being released recognizable as orphaned.
   getPendingSubscribeTokens().clear()
   // Synchronous local delete after generation bump — stale callbacks are guarded by generation
-  UPNP_SUBSCRIPTION_KEYS.each { String key -> deleteSid(key) }
+  keysToClear.each { String key -> deleteSid(key) }
 }
 
 void enqueueUnsubscribeForHeldSid(String sidKey) {
@@ -1682,10 +1957,13 @@ Boolean acceptNotifySubscription(String serviceType, Map headers) {
   if(runtimeState[INITIALIZED_RUNTIME_KEY] != true) {
     // Held SIDs live in memory, so after a driver reload this player knows none of its subscriptions: the NOTIFY
     // may well be a live one. Do not release it; set the player up again, which subscribes afresh.
-    logDebug("Ignoring a UPnP ${serviceType} NOTIFY the driver cannot place after a reload; initializing the player")
-    runIn(2, 'initializeAfterReload', [overwrite: false])
+    countDiagnostic("notifyRejectedBeforeSetup:${serviceType}".toString())
+    if(scheduleInitializeAfterReloadOnce()) {
+      logDebug("Ignoring a UPnP ${serviceType} NOTIFY the driver cannot place after a reload; initializing the player")
+    }
     return false
   }
+  countDiagnostic("notifyRejectedOrphan:${serviceType}".toString())
   logDebug("Ignoring UPnP ${serviceType} NOTIFY from an orphaned subscription; sid=${notifySid ?: 'none'}, pathToken=${pathToken ?: 'none'}")
   if(notifySid) { unsubscribeOrphanedSid(sidKey, notifySid) }
   return false
@@ -1694,7 +1972,37 @@ Boolean acceptNotifySubscription(String serviceType, Map headers) {
 /** The first thing after a driver reload that shows subscriptions are out there: set the player up again. */
 void initializeAfterReload() {
   if(runtimeState[INITIALIZED_RUNTIME_KEY] == true) { return }
-  performImmediateInitialization()
+  String dni = device?.getDeviceNetworkId()?.toString()
+  if(!dni) { return }
+  if(!claimFirstLoadStartup(dni)) { return }
+  if(runtimeState[LOCAL_PREP_RUNTIME_KEY] != true) { preparePlayerInitialization(false) }
+  requestPlayerStartup('firstSinceLoad', true)
+}
+
+/**
+ * Claim this load's single first-since-load request. initialize() and the reload path share the flag, so
+ * whichever runs first sends the check-in and the other does nothing.
+ */
+Boolean claimFirstLoadStartup(String dni) {
+  synchronized(runtimeState) {
+    String seenKey = "${INIT_SEEN_RUNTIME_PREFIX}${dni}".toString()
+    if(runtimeState[seenKey] == true) { return false }
+    runtimeState[seenKey] = true
+    return true
+  }
+}
+
+/** Queue at most one reload check-in per load, and none once initialize() has claimed the first request. */
+Boolean scheduleInitializeAfterReloadOnce() {
+  String dni = device?.getDeviceNetworkId()?.toString()
+  if(!dni) { return false }
+  synchronized(runtimeState) {
+    if(runtimeState["${INIT_SEEN_RUNTIME_PREFIX}${dni}".toString()] == true) { return false }
+    if(runtimeState[RELOAD_INIT_SCHEDULED_RUNTIME_KEY] == true) { return false }
+    runtimeState[RELOAD_INIT_SCHEDULED_RUNTIME_KEY] = true
+  }
+  runIn(2, 'initializeAfterReload', [overwrite: true])
+  return true
 }
 
 void unsubscribeOrphanedSid(String sidKey, String sid) {
@@ -2309,22 +2617,6 @@ Boolean sendParentAppRequest(String action, Map args = [:], Map observedStamp = 
 
 /** Parent asks eligible players to repeat their election request after the subscriber was evicted. */
 void reevaluateZgtElection() {
-  if(runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] == true) { scheduleZgtElectionRequest() }
-}
-
-// Players start together after a hub boot; spreading their requests stops them from all asking at the same moment.
-@Field static final Integer ZGT_ELECTION_REQUEST_SPREAD_MS = 3000
-
-/**
- * Send the election request from a short deferred job. The delay is stable per player and spread over
- * ZGT_ELECTION_REQUEST_SPREAD_MS; overwrite collapses repeated requests (a second initialize, a re-election ask) into one.
- */
-void scheduleZgtElectionRequest() {
-  Integer spread = Math.abs((getDNI() ?: '').hashCode() % ZGT_ELECTION_REQUEST_SPREAD_MS)
-  runInMillis(spread + 1, 'sendZgtElectionRequest', [overwrite: true])
-}
-
-void sendZgtElectionRequest() {
   if(runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] != true) { return }
   countDiagnostic('zgtElectionRequested')
   sendParentAppRequest('requestZgtElection')
@@ -2348,7 +2640,7 @@ Boolean acceptZgtRevision(Long revision) {
 }
 
 /**
- * Give up the household ZGT and AlarmClock subscriptions; only the elected subscriber may hold them. Work that
+ * Give up the household ZGT, AlarmClock and ContentDirectory subscriptions; only the elected subscriber may hold them. Work that
  * would restore them is cancelled too: queued subscribe/renew requests, retries and renewal timers. A SUBSCRIBE
  * already in flight is released when its response arrives (see completeUpnpCurrent).
  */
@@ -2361,6 +2653,7 @@ void releaseZgtOwnership(Long revision) {
 void releaseZgtOwnershipTimed(Long revision) {
   countDiagnostic('zgtRelease')
   if(!acceptZgtRevision(revision)) { return }
+  retireZgtOwnedStartupPhases()
   // A player that holds nothing has nothing to cancel: skip the scheduler calls (six unschedules) and queue scan.
   if(!holdsZgtOwnedWork()) {
     logDebug('Nothing to release; this player holds no ZGT or AlarmClock subscription or work')
@@ -2373,10 +2666,11 @@ void releaseZgtOwnershipTimed(Long revision) {
     unsubscribeFromZgtEvents()
   }
   if(getSid('alarmClock')) { unsubscribeFromAlarmClockEvents() }
+  if(getSid(CONTENT_DIRECTORY_SUBSCRIPTION_KEY)) { unsubscribeFromContentDirectory() }
 }
 
 /**
- * True when this player owns the catalog/ZGT role, holds a ZGT or AlarmClock SID, or has such a request queued or
+ * True when this player owns the catalog/ZGT role, holds an owned SID, or has such a request queued or
  * in flight. Retries and renewals of these subscriptions are only issued by an owner or a holder, so a player that
  * answers false has no timer to cancel.
  */
@@ -2394,7 +2688,8 @@ Boolean holdsZgtOwnedWork() {
 
 void cancelZgtOwnedSubscriptionWork() {
   ['retryUpnpZgt', 'retryUpnpAlarmClock', 'subscribeToZgtEvents', 'resubscribeToZgtEvents',
-   'subscribeToAlarmClockEvents', 'resubscribeToAlarmClockEvents'].each { String method -> unschedule(method) }
+   'subscribeToAlarmClockEvents', 'resubscribeToAlarmClockEvents', 'retryContentDirectorySubscription',
+   'subscribeToContentDirectory', 'resubscribeToContentDirectory'].each { String method -> unschedule(method) }
   Map entry = upnpRequestQueues.get(getDNI())
   if(entry == null) { return }
   synchronized(entry.lock) {
@@ -2426,6 +2721,7 @@ void zgtElectionResultTimed(String result, Long revision) {
   subscribeToZgtEvents()
   // The ZGT election winner also owns the single AlarmClock subscription; no second election.
   subscribeToAlarmClockEvents()
+  subscribeToContentDirectory()
   if(alreadyOwner) {
     logDebug('Already the catalog owner with an accepted ZGT subscription; not browsing the catalogs again')
     return
@@ -3949,64 +4245,6 @@ Boolean hasBatteryCapability() {
   return device?.getDataValue(HAS_BATTERY_DEVICE_KEY)?.toString()?.trim()?.toLowerCase(Locale.ROOT) == 'true'
 }
 
-void cacheBatteryCapability() {
-  device.removeDataValue(HAS_BATTERY_DEVICE_KEY)
-  Boolean hasBattery = queryDeviceHasBattery()
-  if(hasBattery == null) { return }
-  device.updateDataValue(HAS_BATTERY_DEVICE_KEY, hasBattery.toString())
-  logDebug("Battery capability cached as ${hasBattery}")
-}
-
-Boolean queryDeviceHasBattery() {
-  if(device == null) { return null }
-
-  String deviceIp = getDeviceDataValue('deviceIp')
-  if(deviceIp == null || deviceIp == '') {
-    logDebug('deviceHasBattery: deviceIp not set')
-    return null
-  }
-
-  Boolean hasBattery = null
-  try {
-    Map params = [
-      uri: "${getLocalUpnpUrl()}/status/batterystatus",
-      timeout: 3
-    ]
-    httpGet(params) {resp ->
-      if(resp.status == 200) {
-        hasBattery = hasBatteryStatusData(resp.data)
-      }
-    }
-  } catch(Exception e) {
-    logDebug("deviceHasBattery: Could not check battery status: ${e.message}")
-  }
-  return hasBattery
-}
-
-Boolean hasBatteryStatusData(Object responseData) {
-  if(responseData == null) { return false }
-  GPathResult root
-  if(responseData instanceof String) {
-    try { root = new XmlSlurper().parseText(responseData.toString()) }
-    catch(Exception e) { return false }
-  } else if(responseData instanceof GPathResult) {
-    root = (GPathResult)responseData
-  } else {
-    return false
-  }
-  GPathResult batteryStatus = (GPathResult)root.children().find { GPathResult node -> node.name() == 'LocalBatteryStatus' }
-  if(batteryStatus == null) { return false }
-  return batteryStatus.children().any { GPathResult node ->
-    if(node.name() != 'Data') { return false }
-    try {
-      Integer level = node.text()?.trim()?.toInteger()
-      return level != null && level >= 0 && level <= 100
-    } catch(Exception ignored) {
-      return false
-    }
-  }
-}
-
 void createRemoveFavoritesChildDevice(Boolean create) {
   String dni = getFavoritesChildDNI()
   ChildDeviceWrapper child = getFavoritesChild()
@@ -4342,10 +4580,20 @@ void handleNotifyService(String serviceType, String xmlBody, Map stamp) {
   String label = NOTIFY_SERVICE_LABELS[serviceType] ?: serviceType
   try {
     markNotifyInbound(serviceType)
+    reportStartupNotify(serviceType, stamp)
     if(!isPlausibleXmlPayload(xmlBody)) { logDebug("Ignoring blank or non-XML ${label} event payload"); return }
     logUpnpXmlAtTrace(serviceType, device.getDeviceNetworkId()?.toString() ?: 'unknown', xmlBody)
     dispatchNotifyService(serviceType, xmlBody, stamp)
   } catch(Exception e) { logException("UPnP ${label} NOTIFY processing failed", e) }
+}
+
+/** Send one diagnostic count to the parent, only inside this player's startup measurement window. */
+void reportStartupNotify(String serviceType, Map stamp) {
+  if(!startupNotifyReportWindowOpen()) { return }
+  String dni = device?.getDeviceNetworkId()?.toString()
+  if(!dni || !serviceType || parent == null) { return }
+  try { parent.playerNotifyObserved(dni, serviceType, stamp?.epoch, stamp?.sequence) }
+  catch(Exception e) { logDebug("Could not report ${serviceType} NOTIFY to the startup sequencer: ${e.message}") }
 }
 
 @CompileStatic
@@ -5664,8 +5912,14 @@ Integer incrementSubscriptionRetryAttempts(String eventsToRetry) {
 String retryAttemptKey(String eventsToRetry) { return "${getDNI()}-${eventsToRetry}" }
 void clearSubscriptionRetryAttempts(String eventsToRetry) { subscribeRetryAttempts.remove(retryAttemptKey(eventsToRetry)) }
 
-void upnpSubscribeGeneric(String sub, String subId, String subPath, String callback, String evtSub) {
-  enqueueUpnpRequest('subscribe', sub, null, subId, subPath, callback, evtSub)
+void upnpSubscribeGeneric(String sub, String subId, String subPath, String callback, String evtSub,
+    String startupToken = null, String startupPhase = null) {
+  Map extras = [:]
+  if(startupToken && startupPhase) {
+    extras.startupToken = startupToken
+    extras.startupPhase = startupPhase
+  }
+  enqueueUpnpRequest('subscribe', sub, null, subId, subPath, callback, evtSub, extras)
 }
 void upnpResubscribeGeneric(String resub, String subId, String subPath, String callback, String evtSub) {
   enqueueUpnpRequest('renew', null, resub, subId, subPath, callback, evtSub)
@@ -5690,7 +5944,9 @@ void enqueueUpnpRequest(String operation, String method, String resub, String si
     sid: null, phase: 'queued', attempts: 0, dispatchedAt: null, deadlineAt: null, lifecycleGeneration: entry.generation,
     capturedSid: operation == 'unsubscribe' ? (orphanSid ?: getSid(sidKey)) : null,
     orphan: orphanSid != null,
-    token: null]
+    token: null,
+    startupToken: extras?.startupToken?.toString(),
+    startupPhase: extras?.startupPhase?.toString()]
   Boolean added = false
   Integer pendingDepth = 0
   String activeGuid = null
@@ -5956,6 +6212,8 @@ void handleUpnpRawResponse(String raw) {
 void completeUpnpCurrent(Map entry, Map request, Map response, String error) {
   Object socket = null
   Boolean completed = false
+  Boolean startupSuccess = false
+  Boolean retryScheduled = false
   String staleOwnerSid = null
   synchronized(entry.lock) {
     if(entry.active?.guid != request.guid || request.phase == 'complete' || request.phase == 'expired') { return }
@@ -5994,6 +6252,7 @@ void completeUpnpCurrent(Map entry, Map request, Map response, String error) {
         if(request.resub) { scheduleResubscriptionToEvents(request.resub as String, timeout) }
         clearSubscriptionRetryAttempts(request.subscribeMethod as String)
         clearSubscriptionRetryAttempts(request.resub as String)
+        startupSuccess = request.operation == 'subscribe'
       } else {
         logDebug("Ignoring UPnP SID update guid=${request.guid} sidKey=${request.sidKey}; current SID ownership changed before response")
       }
@@ -6002,12 +6261,12 @@ void completeUpnpCurrent(Map entry, Map request, Map response, String error) {
         deleteSid(request.sidKey as String)
       }
       logDebug("UPnP renewal rejected with 412 guid=${request.guid} sidKey=${request.sidKey} hadSid=${request.sid != null}; scheduling fresh subscribe after ${UPNP_RETRY_BASE_DELAY_SECONDS}s")
-      scheduleUpnpRetry(request, UPNP_RETRY_BASE_DELAY_SECONDS)
+      retryScheduled = scheduleUpnpRetry(request, UPNP_RETRY_BASE_DELAY_SECONDS)
     } else if(status != null && status >= 400 && status < 500 && !(status in [408, 425, 429])) {
       logWarn("UPnP ${request.operation} rejected for ${request.sidKey} with HTTP ${status}; not retrying this permanent client error (allow=${headers['allow'] ?: 'unspecified'})")
     } else {
       logDebug("UPnP response requires retry guid=${request.guid} operation=${request.operation} status=${status ?: 'none'} error=${error ?: 'none'}")
-      scheduleUpnpRetry(request)
+      retryScheduled = scheduleUpnpRetry(request)
       if(request.sidKey == 'zgt' && request.attempts >= UPNP_REQUEST_MAX_ATTEMPTS) {
         logWarn("ZGT subscription ${request.operation} exhausted retries (status=${status ?: 'none'}, error=${error ?: 'none'})")
       }
@@ -6017,6 +6276,7 @@ void completeUpnpCurrent(Map entry, Map request, Map response, String error) {
   if(completed) {
     closeDetachedUpnpSocket(socket, request)
     if(staleOwnerSid) { unsubscribeOrphanedSid(request.sidKey as String, staleOwnerSid) }
+    completeStartupSubscription(request, startupSuccess, !retryScheduled)
     Boolean released = false
     synchronized(entry.lock) {
       if(entry.active?.guid == request.guid && request.phase == 'complete') {
@@ -6060,10 +6320,10 @@ void completeUpnpWithoutResponse(Map entry, Map request, String reason) {
 void completeUpnpFailure(Map entry, Map request, String reason) {
   completeUpnpCurrent(entry, request, null, reason)
 }
-void scheduleUpnpRetry(Map request, Integer delayOverride = null) {
+Boolean scheduleUpnpRetry(Map request, Integer delayOverride = null) {
   if((request.attempts as Integer) >= UPNP_REQUEST_MAX_ATTEMPTS) {
     logWarn("UPnP request retry limit reached guid=${request.guid} operation=${request.operation}")
-    return
+    return false
   }
   Map retryRequest = new LinkedHashMap(request)
   retryRequest.remove('guid')
@@ -6071,6 +6331,8 @@ void scheduleUpnpRetry(Map request, Integer delayOverride = null) {
   retryRequest.remove('dispatchedAt')
   retryRequest.remove('deadlineAt')
   scheduleUpnpRetryCallback(request, retryRequest, delayOverride)
+  return true
+  return true
 }
 void scheduleUpnpRetryCallback(Map request, Map retryRequest, Integer delayOverride = null) {
   Integer exponent = Math.max(0, Math.min(4, ((request.attempts as Integer) - 1)))
@@ -6142,6 +6404,7 @@ void upnpSubscriptionWatchdog(Map data) {
   if(entry == null) { return }
   Map request = null
   Object socket = null
+  Boolean retryScheduled = false
   synchronized(entry.lock) {
     request = entry.active as Map
     if(request == null || request.guid != guid || request.phase == 'complete' || request.phase == 'expired') {
@@ -6151,9 +6414,10 @@ void upnpSubscriptionWatchdog(Map data) {
     request.phase = 'expired'
     logDebug("UPnP watchdog expired guid=${guid} operation=${request.operation} sidKey=${request.sidKey} attempt=${request.attempts} generation=${request.lifecycleGeneration}")
     socket = detachOwnedUpnpSocketLocked(entry, request)
-    if((request.attempts as Integer) < UPNP_REQUEST_MAX_ATTEMPTS) { scheduleUpnpRetry(request) }
+    if((request.attempts as Integer) < UPNP_REQUEST_MAX_ATTEMPTS) { retryScheduled = scheduleUpnpRetry(request) }
   }
   closeDetachedUpnpSocket(socket, request)
+  if(!retryScheduled) { completeStartupSubscription(request, false, true) }
   synchronized(entry.lock) {
     if(entry.active?.guid == guid && request.phase == 'expired') { entry.active = null }
     else { return }
@@ -6245,13 +6509,13 @@ void upnpUnsubscribeCallbackGeneric(String subId, String domain, HubResponse res
 // '/MediaRenderer/AVTransport/Event' //avTransport
 // /////////////////////////////////////////////////////////////////////////////
 @CompileStatic
-void subscribeToAVTransport() {
+void subscribeToAVTransport(String startupToken = null, String startupPhase = null) {
   String sub = 'subscribeToAVTransport'
   String subId = 'avTransport'
   String subPath = '/avt'
   String evtSub = MRAVT_EVENTS
   String callback = MRAVT_EVENTS_CALLBACK
-  upnpSubscribeGeneric(sub, subId, subPath, callback, evtSub)
+  upnpSubscribeGeneric(sub, subId, subPath, callback, evtSub, startupToken, startupPhase)
 }
 
 @CompileStatic
@@ -6293,13 +6557,13 @@ void unsubscribeToMrAvTCallback(HubResponse response) {
 // '/MediaRenderer/RenderingControl/Event' //renderingControl
 // /////////////////////////////////////////////////////////////////////////////
 @CompileStatic
-void subscribeToMrRcEvents() {
+void subscribeToMrRcEvents(String startupToken = null, String startupPhase = null) {
   String sub = 'subscribeToMrRcEvents'
   String subId = 'renderingControl'
   String subPath = '/mrc'
   String evtSub = MRRC_EVENTS
   String callback = MRRC_EVENTS_CALLBACK
-  upnpSubscribeGeneric(sub, subId, subPath, callback, evtSub)
+  upnpSubscribeGeneric(sub, subId, subPath, callback, evtSub, startupToken, startupPhase)
 }
 
 @CompileStatic
@@ -6342,8 +6606,9 @@ void unsubscribeFromMrRcEventsCallback(HubResponse response) {
 // '/MediaRenderer/GroupRenderingControl/Event' //groupRenderingControl
 // /////////////////////////////////////////////////////////////////////////////
 @CompileStatic
-void subscribeToMrGrcEvents() {
-  upnpSubscribeGeneric('subscribeToMrGrcEvents', 'groupRenderingControl', '/mgrc', MRGRC_EVENTS_CALLBACK, MRGRC_EVENTS)
+void subscribeToMrGrcEvents(String startupToken = null, String startupPhase = null) {
+  upnpSubscribeGeneric('subscribeToMrGrcEvents', 'groupRenderingControl', '/mgrc', MRGRC_EVENTS_CALLBACK,
+      MRGRC_EVENTS, startupToken, startupPhase)
 }
 
 @CompileStatic
@@ -6372,15 +6637,18 @@ void unsubscribeFromMrGrcEventsCallback(HubResponse response) {
 // '/ZoneGroupTopology/Event' //zgt
 // /////////////////////////////////////////////////////////////////////////////
 @CompileStatic
-void subscribeToZgtEvents() {
-  if(subValid('zgt')) { return }
+void subscribeToZgtEvents(String startupToken = null, String startupPhase = null) {
+  if(subValid('zgt')) {
+    if(startupToken && startupPhase) { settleStartupWork(startupPhase, startupToken, 'subscribe:zgt', false) }
+    return
+  }
   countDiagnostic('zgtSubscribe')
   String sub = 'subscribeToZgtEvents'
   String subId = 'zgt'
   String subPath = '/zgt'
   String evtSub = ZGT_EVENTS
   String callback = ZGT_EVENTS_CALLBACK
-  upnpSubscribeGeneric(sub, subId, subPath, callback, evtSub)
+  upnpSubscribeGeneric(sub, subId, subPath, callback, evtSub, startupToken, startupPhase)
 }
 
 // Entry point used by the parent app when a GROUP_STATUS_MOVED 499 arrives.
@@ -6425,10 +6693,13 @@ void unsubscribeFromZgtEventsCallback(HubResponse response) {
 // '/AlarmClock/Event' //alarmClock
 // /////////////////////////////////////////////////////////////////////////////
 @CompileStatic
-void subscribeToAlarmClockEvents() {
-  if(subValid('alarmClock')) { return }
+void subscribeToAlarmClockEvents(String startupToken = null, String startupPhase = null) {
+  if(subValid('alarmClock')) {
+    if(startupToken && startupPhase) { settleStartupWork(startupPhase, startupToken, 'subscribe:alarmClock', false) }
+    return
+  }
   upnpSubscribeGeneric('subscribeToAlarmClockEvents', 'alarmClock', '/alarmclock',
-      ALARM_CLOCK_EVENTS_CALLBACK, ALARM_CLOCK_EVENTS)
+      ALARM_CLOCK_EVENTS_CALLBACK, ALARM_CLOCK_EVENTS, startupToken, startupPhase)
 }
 
 @CompileStatic
@@ -6458,9 +6729,9 @@ void unsubscribeFromAlarmClockEventsCallback(HubResponse response) {
 // '/HTControl/Event' //htControl
 // /////////////////////////////////////////////////////////////////////////////
 @CompileStatic
-void subscribeToHtControlEvents() {
+void subscribeToHtControlEvents(String startupToken = null, String startupPhase = null) {
   upnpSubscribeGeneric('subscribeToHtControlEvents', 'htControl', '/htcontrol',
-      HTCONTROL_EVENTS_CALLBACK, HTCONTROL_EVENTS)
+      HTCONTROL_EVENTS_CALLBACK, HTCONTROL_EVENTS, startupToken, startupPhase)
 }
 
 @CompileStatic
@@ -6489,13 +6760,21 @@ void unsubscribeFromHtControlEventsCallback(HubResponse response) {
 // '/MediaServer/ContentDirectory/Event' //contentDirectory
 // /////////////////////////////////////////////////////////////////////////////
 @CompileStatic
-void subscribeToContentDirectory() {
+void subscribeToContentDirectory(String startupToken = null, String startupPhase = null) {
+  if(!isCatalogRefreshOwner()) { return }
+  if(subValid(CONTENT_DIRECTORY_SUBSCRIPTION_KEY)) {
+    if(startupToken && startupPhase) {
+      settleStartupWork(startupPhase, startupToken, "subscribe:${CONTENT_DIRECTORY_SUBSCRIPTION_KEY}".toString(), false)
+    }
+    return
+  }
   upnpSubscribeGeneric('subscribeToContentDirectory', CONTENT_DIRECTORY_SUBSCRIPTION_KEY, '/contentdirectory',
-      CONTENT_DIRECTORY_CALLBACK, CONTENT_DIRECTORY_EVENTS)
+      CONTENT_DIRECTORY_CALLBACK, CONTENT_DIRECTORY_EVENTS, startupToken, startupPhase)
 }
 
 @CompileStatic
 void resubscribeToContentDirectory() {
+  if(!isCatalogRefreshOwner()) { return }
   upnpResubscribeGeneric('resubscribeToContentDirectory', CONTENT_DIRECTORY_SUBSCRIPTION_KEY, '/contentdirectory',
       CONTENT_DIRECTORY_CALLBACK, CONTENT_DIRECTORY_EVENTS)
 }
@@ -7226,6 +7505,14 @@ Boolean applyWebSocketStatus(String status, String requiredCurrent) {
   else if(status != 'connecting') {
     releaseFavPlaylistDelegate()
     clearWsSubscriptionStatus()
+  }
+  if(runtimeState[STARTUP_PREPARING_RUNTIME_KEY] != true) {
+    String startupToken = runtimeState[STARTUP_TOKEN_RUNTIME_KEY]?.toString()
+    if(status == 'open') {
+      settleStartupWork('full', startupToken, 'websocket', false)
+    } else if(status in ['closed', 'connect timed out', 'unknown']) {
+      settleStartupWork('full', startupToken, 'websocket', true)
+    }
   }
   return true
 }
@@ -8206,17 +8493,23 @@ void getFavorites() {
 
 /** Browse favorites; a shared browse is the household's one load, an unshared one refreshes this player's child. */
 void browseFavorites(Boolean shared) {
-  if(getDriverStateValue('favoritesBrowseRequestId')) { return }
+  Map startupContext = currentStartupBrowseContext()
+  if(getDriverStateValue('favoritesBrowseRequestId')) {
+    settleStartupCatalogBrowse(startupContext, 'favorites', true)
+    return
+  }
   String host = getLocalUpnpHostForGroupOperation()
   if(!host) {
     recordCatalogBrowseFailure('favorites', null)
     logWarn('Cannot retrieve Sonos favorites: local UPnP host is unavailable')
+    settleStartupCatalogBrowse(startupContext, 'favorites', true)
     return
   }
   String requestId = UUID.randomUUID().toString()
   Long generation = claimCatalogBrowse('favorites', requestId, shared)
   if(generation == null) {
     logDebug('Sonos favorites are already loading for this household')
+    settleStartupCatalogBrowse(startupContext, 'favorites', true)
     return
   }
   Map params = getSoapActionParams(host, ContentDirectory, 'Browse', [ObjectID: 'FV:2',
@@ -8226,11 +8519,13 @@ void browseFavorites(Boolean shared) {
   setDriverStateValue('favoritesBrowseItems', [])
   logDebug("Requesting Sonos favorites through ContentDirectory Browse; requestId=${requestId}")
   try {
-    postAsyncHttp('favoritesBrowseCallback', params, [requestId: requestId, host: host, startingIndex: 0,
-        generation: generation])
+    Map requestData = [requestId: requestId, host: host, startingIndex: 0, generation: generation]
+    requestData.putAll(startupContext)
+    postAsyncHttp('favoritesBrowseCallback', params, requestData)
   } catch(Exception e) {
     recordCatalogBrowseFailure('favorites', requestId)
     logWarn("Could not request Sonos favorites through UPnP: ${e.message}")
+    settleStartupCatalogBrowse(startupContext, 'favorites', true)
   }
 }
 
@@ -8239,6 +8534,7 @@ void favoritesBrowseCallback(AsyncResponse response, Map data = null) {
   if(response?.status != 200 || response.hasError()) {
     recordCatalogBrowseFailure('favorites', data.requestId?.toString())
     logWarn("Sonos favorites UPnP Browse failed (HTTP ${response?.status}): ${response?.getErrorMessage()}")
+    settleStartupCatalogBrowse(data, 'favorites', true)
     return
   }
   try {
@@ -8298,7 +8594,8 @@ void favoritesBrowseCallback(AsyncResponse response, Map data = null) {
           [ObjectID: 'FV:2', BrowseFlag: 'BrowseDirectChildren', Filter: '*',
            StartingIndex: nextIndex, RequestedCount: 100, SortCriteria: ''])
       asynchttpPost('favoritesBrowseCallback', nextParams,
-          [requestId: data.requestId, host: data.host, startingIndex: nextIndex, generation: data.generation])
+          [requestId: data.requestId, host: data.host, startingIndex: nextIndex, generation: data.generation,
+           startupToken: data.startupToken, startupPhase: data.startupPhase])
       return
     }
     // Store and mark the catalog loaded first, end the request, then publish. The rematch never starts a browse.
@@ -8308,15 +8605,18 @@ void favoritesBrowseCallback(AsyncResponse response, Map data = null) {
     removeDriverStateValue('favoritesBrowseItems')
     if(!stored) {
       logDebug('Discarded a Sonos favorites browse that started before the catalog changed')
+      settleStartupCatalogBrowse(data, 'favorites', true)
       return
     }
     logInfo("Loaded ${accumulated.size()} Sonos favorites through UPnP (total=${total}, updateId=${findSoapBodyField(envelope, 'UpdateID') ?: 'unknown'})")
     sendCatalogSnapshotToParent('favorites', accumulated)
     rematchLatestUpnpPlaybackSnapshot()
     completePendingRandomMediaLoads('favorite')
+    settleStartupCatalogBrowse(data, 'favorites', false)
   } catch(Exception e) {
     recordCatalogBrowseFailure('favorites', data?.requestId?.toString())
     logWarn("Could not parse Sonos favorites UPnP Browse response: ${e.message}")
+    settleStartupCatalogBrowse(data, 'favorites', true)
   }
 }
 
@@ -8355,17 +8655,23 @@ void getPlaylists() {
 /** Browse playlists; a shared browse is the household's one load, an unshared one refreshes this player's child. */
 @CompileStatic
 void browsePlaylists(Boolean shared) {
-  if(getDriverStateValue('playlistsBrowseRequestId')) { return }
+  Map startupContext = currentStartupBrowseContext()
+  if(getDriverStateValue('playlistsBrowseRequestId')) {
+    settleStartupCatalogBrowse(startupContext, 'playlists', true)
+    return
+  }
   String host = getLocalUpnpHostForGroupOperation()
   if(!host) {
     recordCatalogBrowseFailure('playlists', null)
     logWarn('Cannot retrieve Sonos Playlists: local UPnP host is unavailable')
+    settleStartupCatalogBrowse(startupContext, 'playlists', true)
     return
   }
   String requestId = UUID.randomUUID().toString()
   Long generation = claimCatalogBrowse('playlists', requestId, shared)
   if(generation == null) {
     logDebug('Sonos Playlists are already loading for this household')
+    settleStartupCatalogBrowse(startupContext, 'playlists', true)
     return
   }
   Map params = getSoapActionParams(host, ContentDirectory, 'Browse', [ObjectID: 'SQ:',
@@ -8374,11 +8680,13 @@ void browsePlaylists(Boolean shared) {
   setDriverStateValue('playlistsBrowseRequestId', requestId)
   setDriverStateValue('playlistsBrowseItems', [])
   try {
-    postAsyncHttp('playlistsBrowseCallback', params, [requestId: requestId, host: host, startingIndex: 0,
-        generation: generation])
+    Map requestData = [requestId: requestId, host: host, startingIndex: 0, generation: generation]
+    requestData.putAll(startupContext)
+    postAsyncHttp('playlistsBrowseCallback', params, requestData)
   } catch(Exception e) {
     recordCatalogBrowseFailure('playlists', requestId)
     logWarn("Could not request Sonos Playlists through UPnP: ${e.message}")
+    settleStartupCatalogBrowse(startupContext, 'playlists', true)
   }
 }
 
@@ -8387,6 +8695,7 @@ void playlistsBrowseCallback(AsyncResponse response, Map data = null) {
   if(response?.status != 200 || response.hasError()) {
     recordCatalogBrowseFailure('playlists', data.requestId?.toString())
     logWarn("Sonos Playlists UPnP Browse failed (HTTP ${response?.status}): ${response?.getErrorMessage()}")
+    settleStartupCatalogBrowse(data, 'playlists', true)
     return
   }
   try {
@@ -8425,7 +8734,8 @@ void playlistsBrowseCallback(AsyncResponse response, Map data = null) {
           [ObjectID: 'SQ:', BrowseFlag: 'BrowseDirectChildren', Filter: '*',
            StartingIndex: nextIndex, RequestedCount: 100, SortCriteria: ''])
       asynchttpPost('playlistsBrowseCallback', nextParams,
-          [requestId: data.requestId, host: data.host, startingIndex: nextIndex, generation: data.generation])
+          [requestId: data.requestId, host: data.host, startingIndex: nextIndex, generation: data.generation,
+           startupToken: data.startupToken, startupPhase: data.startupPhase])
       return
     }
     // Store and mark the catalog loaded first, end the request, then publish. The rematch never starts a browse.
@@ -8437,6 +8747,7 @@ void playlistsBrowseCallback(AsyncResponse response, Map data = null) {
       removeDriverStateValue('playlistsBrowseRequestId')
       removeDriverStateValue('playlistsBrowseItems')
       logDebug('Discarded a Sonos Playlists browse that started before the catalog changed')
+      settleStartupCatalogBrowse(data, 'playlists', true)
       return
     }
     String html = '<html><body><div class="playlists-container">'
@@ -8453,9 +8764,11 @@ void playlistsBrowseCallback(AsyncResponse response, Map data = null) {
     sendCatalogSnapshotToParent('playlists', accumulated)
     rematchLatestUpnpPlaybackSnapshot()
     completePendingRandomMediaLoads('playlist')
+    settleStartupCatalogBrowse(data, 'playlists', false)
   } catch(Exception e) {
     recordCatalogBrowseFailure('playlists', data?.requestId?.toString())
     logWarn("Could not parse Sonos Playlists UPnP Browse response: ${e.message}")
+    settleStartupCatalogBrowse(data, 'playlists', true)
   }
 }
 

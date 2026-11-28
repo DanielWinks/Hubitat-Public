@@ -263,6 +263,7 @@ class SonosAdvPlayerSpec extends Specification {
   def "ContentDirectory subscription is issued without favorites or playlist child devices"() {
     given:
     driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.runtimeState[driver.CATALOG_REFRESH_OWNER_RUNTIME_KEY] = true
 
     when:
     driver.subscribeToContentDirectory()
@@ -276,6 +277,7 @@ class SonosAdvPlayerSpec extends Specification {
   def "ContentDirectory renewal is issued without favorites or playlist child devices"() {
     given:
     driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.runtimeState[driver.CATALOG_REFRESH_OWNER_RUNTIME_KEY] = true
     driver.setSid('contentDirectory', 'uuid:cd-sid')
     driver.subscriptionExpiryEpochs.put("${driver.getDeviceDNI()}-contentDirectory".toString(), (System.currentTimeMillis() / 1000 as long) + 3600L)
 
@@ -388,6 +390,61 @@ class SonosAdvPlayerSpec extends Specification {
 
     then:
     driver.asyncCalls*.cb.containsAll(['favoritesBrowseCallback', 'playlistsBrowseCallback'])
+  }
+
+  def "catalog startup acknowledges only after the subscription and both asynchronous browses settle"() {
+    given:
+    driver.runtimeState.catalogRefreshOwner = true
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    List<Map> acknowledgements = []
+    driver.metaClass.getParent = { -> new Expando(
+      playerStartupPhaseComplete: { String dni, String phase, String token, Boolean degraded ->
+        acknowledgements << [dni: dni, phase: phase, token: token, degraded: degraded]
+      },
+      putCatalogSnapshot: { String dni, String type, List<Map> records -> }
+    ) }
+    driver.metaClass.subscribeToContentDirectory = { String token, String phase ->
+      driver.settleStartupWork(phase, token, 'subscribe:contentDirectory', false)
+    }
+
+    when:
+    driver.startupRefreshCatalogs('catalog-token')
+
+    then:
+    driver.startupBusy()
+    acknowledgements.isEmpty()
+    driver.asyncCalls*.cb.containsAll(['favoritesBrowseCallback', 'playlistsBrowseCallback'])
+
+    when:
+    Map favoriteRequest = driver.asyncCalls.find { Map request -> request.cb == 'favoritesBrowseCallback' }
+    driver.favoritesBrowseCallback(new AsyncResponse(status: 200,
+      data: browseResponse(emptyDidl(), 0, 0)), favoriteRequest.data)
+
+    then:
+    driver.startupBusy()
+    acknowledgements.isEmpty()
+
+    when:
+    Map playlistRequest = driver.asyncCalls.find { Map request -> request.cb == 'playlistsBrowseCallback' }
+    driver.playlistsBrowseCallback(new AsyncResponse(status: 200,
+      data: browseResponse(emptyDidl(), 0, 0)), playlistRequest.data)
+
+    then:
+    !driver.startupBusy()
+    acknowledgements == [[dni: 'SONOS-TEST-DNI', phase: 'catalogs', token: 'catalog-token', degraded: false]]
+
+    when: 'a terminal browse failure is included in the catalog acknowledgement'
+    driver.asyncCalls.clear()
+    driver.startupRefreshCatalogs('catalog-failed-token')
+    Map failedFavoriteRequest = driver.asyncCalls.find { Map request -> request.cb == 'favoritesBrowseCallback' }
+    driver.favoritesBrowseCallback(new AsyncResponse(status: 500, data: ''), failedFavoriteRequest.data)
+    Map successfulPlaylistRequest = driver.asyncCalls.find { Map request -> request.cb == 'playlistsBrowseCallback' }
+    driver.playlistsBrowseCallback(new AsyncResponse(status: 200,
+      data: browseResponse(emptyDidl(), 0, 0)), successfulPlaylistRequest.data)
+
+    then:
+    !driver.startupBusy()
+    acknowledgements.last() == [dni: 'SONOS-TEST-DNI', phase: 'catalogs', token: 'catalog-failed-token', degraded: true]
   }
 
   def "finished catalog browses queue normalized snapshots for the parent app"() {
@@ -1178,42 +1235,21 @@ class SonosAdvPlayerSpec extends Specification {
     !driver.device.dataValues.containsKey('rcSnapshotJson')
   }
 
-  def "battery status capability requires a numeric level in the response"() {
-    expect:
-    !driver.hasBatteryStatusData(new XmlSlurper().parseText('<ZPSupportInfo><LocalBatteryStatus/></ZPSupportInfo>'))
-    !driver.hasBatteryStatusData(new XmlSlurper().parseText('<ZPSupportInfo><LocalBatteryStatus><Data name="Level">unknown</Data></LocalBatteryStatus></ZPSupportInfo>'))
-    driver.hasBatteryStatusData(new XmlSlurper().parseText('<ZPSupportInfo><LocalBatteryStatus><Data name="Level">87</Data></LocalBatteryStatus></ZPSupportInfo>'))
-    !driver.hasBatteryStatusData(new XmlSlurper().parseText('<ZPSupportInfo></ZPSupportInfo>'))
-  }
-
-  def "initialization caches battery capability and preference visibility uses cached data"() {
+  def "local preparation keeps the app-provisioned battery value and makes no battery request"() {
     given:
     driver.device.dataValues.deviceIp = '192.168.1.50'
-    String batteryXml = '<ZPSupportInfo><LocalBatteryStatus><Data name="Health">GREEN</Data><Data name="Level">100</Data></LocalBatteryStatus></ZPSupportInfo>'
-    Map requested = [:]
-    driver.metaClass.httpGet = { Map params, Closure callback ->
-      requested.putAll(params)
-      callback.call([status: 200, data: new XmlSlurper().parseText(batteryXml)])
-    }
+    driver.device.dataValues.hasBattery = 'false'
+    List<Map> requests = []
+    driver.metaClass.httpGet = { Map params, Closure callback -> requests << params }
 
     when:
-    driver.cacheBatteryCapability()
+    driver.preparePlayerInitialization(false)
 
     then:
-    requested.uri.toString().endsWith('/status/batterystatus')
-    driver.device.dataValues.hasBattery == 'true'
-    driver.hasBatteryCapability()
-
-    when:
-    driver.metaClass.httpGet = { Map params, Closure callback ->
-      requested.putAll(params)
-      callback.call([status: 200, data: new XmlSlurper().parseText('<ZPSupportInfo></ZPSupportInfo>')])
-    }
-    driver.cacheBatteryCapability()
-
-    then:
+    requests.isEmpty()
     driver.device.dataValues.hasBattery == 'false'
     !driver.hasBatteryCapability()
+    driver.isZgtElectionEligible()
   }
 
   def "AVTransport and HTControl UPnP report home theater source and input connection"() {
@@ -1803,32 +1839,321 @@ class SonosAdvPlayerSpec extends Specification {
     !driver.device.dataValues.containsKey('leftoverFromAnOldRelease')
   }
 
-  def "a new player requests the ZGT election on its first and only initialization"() {
+  def "initialize forwards first-since-load and manual requests without doing network setup"() {
     given:
-    List<String> actions = []
-    driver.device.dataValues.deviceIp = '192.168.1.50'
-    driver.metaClass.queryDeviceHasBattery = { -> false }
-    driver.metaClass.getParent = { -> new Expando(playerAppRequest: { Map payload ->
-      actions << payload.action
-      true
-    }) }
+    List<String> reasons = []
+    driver.metaClass.getParent = { -> new Expando(playerInitRequested: { String dni, String reason -> reasons << reason }) }
+
+    when:
+    driver.initialize()
+    driver.initialize()
+
+    then:
+    reasons == ['firstSinceLoad', 'manual']
+    driver.runtimeState[driver.LOCAL_PREP_RUNTIME_KEY] == true
+    driver.runtimeState[driver.INITIALIZED_RUNTIME_KEY] == null
+    websocketConnections.isEmpty()
+    rawConnections.isEmpty()
+    driver.scheduled.any { List job -> job[1] == 'startupFallbackCheck' }
+
+    when: 'a driver class reload clears its static state'
+    driver.runtimeState.clear()
+    reasons.clear()
+    driver.initialize()
+
+    then:
+    reasons == ['firstSinceLoad']
+    websocketConnections.isEmpty()
+    rawConnections.isEmpty()
+  }
+
+  def "initializeAfterReload asks the app to sequence setup"() {
+    given:
+    List<String> reasons = []
+    driver.runtimeState.clear()
+    driver.metaClass.getParent = { -> new Expando(playerInitRequested: { String dni, String reason -> reasons << reason }) }
+
+    when:
+    driver.initializeAfterReload()
+
+    then:
+    reasons == ['firstSinceLoad']
+    driver.runtimeState[driver.LOCAL_PREP_RUNTIME_KEY] == true
+    websocketConnections.isEmpty()
+    rawConnections.isEmpty()
+  }
+
+  def "a missing parent falls back to direct network setup with a warning"() {
+    given:
+    driver.metaClass.getParent = { -> null }
 
     when:
     driver.initialize()
 
-    then: 'the request is a deferred job, spread per player'
-    driver.scheduled.any { List job -> job[1] == 'sendZgtElectionRequest' && job[0] <= 3001 }
-    actions.isEmpty()
-
-    when:
-    driver.sendZgtElectionRequest()
-
     then:
-    actions.contains('requestZgtElection')
-    driver.device.dataValues.hasBattery == 'false'
+    driver.logs.any { String line -> line.startsWith('WARN') && line.contains('setting up locally') }
+    websocketConnections.size() == 1
+    driver.runtimeState[driver.INITIALIZED_RUNTIME_KEY] == true
   }
 
-  def "a changed speaker address reconnects but changed secondaries only reconcile child devices"() {
+  def "initialize and the reload path share one first-load claim"() {
+    given:
+    List<String> reasons = []
+    driver.runtimeState.clear()
+    driver.metaClass.getParent = { -> new Expando(playerInitRequested: { String dni, String reason -> reasons << reason }) }
+
+    when:
+    driver.initialize()
+    driver.initializeAfterReload()
+
+    then:
+    reasons == ['firstSinceLoad']
+
+    when: 'after a reload the NOTIFY path claims first and a later initialize is manual'
+    driver.runtimeState.clear()
+    reasons.clear()
+    driver.initializeAfterReload()
+    driver.initialize()
+
+    then:
+    reasons == ['firstSinceLoad', 'manual']
+  }
+
+  def "a burst of unplaced NOTIFYs before setup schedules one reload check-in"() {
+    given:
+    driver.runtimeState.clear()
+    driver.scheduled.clear()
+
+    when:
+    (0..<20).each { Integer index ->
+      String requestLine = "NOTIFY /avt/old-${index} HTTP/1.1".toString()
+      driver.acceptNotifySubscription('AVTransport', [(requestLine): '', 'SID': "uuid:before-${index}".toString()])
+    }
+
+    then:
+    driver.scheduled.count { List job -> job[1] == 'initializeAfterReload' } == 1
+    driver.scheduled.find { List job -> job[1] == 'initializeAfterReload' }[2].overwrite == true
+
+    when: 'initialize already claimed this load'
+    driver.runtimeState.clear()
+    driver.scheduled.clear()
+    driver.metaClass.getParent = { -> new Expando(playerInitRequested: { String dni, String reason -> }) }
+    driver.initialize()
+    driver.scheduled.clear()
+    driver.acceptNotifySubscription('AVTransport', ['NOTIFY /avt/old HTTP/1.1': '', 'SID': 'uuid:before'])
+
+    then:
+    !driver.scheduled.any { List job -> job[1] == 'initializeAfterReload' }
+  }
+
+  def "NOTIFY counts reach the app only inside the startup measurement window"() {
+    given:
+    List<String> reported = []
+    driver.metaClass.getParent = { -> new Expando(playerNotifyObserved: { String dni, String service, Object epoch, Object seq -> reported << service }) }
+    driver.runtimeState.remove(driver.STARTUP_NOTIFY_REPORT_UNTIL_RUNTIME_KEY)
+
+    when: 'steady state'
+    driver.reportStartupNotify('AVTransport', [:])
+
+    then:
+    reported.isEmpty()
+
+    when:
+    driver.openStartupNotifyReportWindow()
+    driver.reportStartupNotify('AVTransport', [:])
+
+    then:
+    reported == ['AVTransport']
+
+    when: 'the window has passed'
+    driver.runtimeState[driver.STARTUP_NOTIFY_REPORT_UNTIL_RUNTIME_KEY] = driver.now() - 1L
+    driver.reportStartupNotify('AVTransport', [:])
+
+    then:
+    reported == ['AVTransport']
+  }
+
+  def "releasing ZGT ownership retires a running owner phase so a later token is accepted"() {
+    given:
+    driver.runtimeState.clear()
+    driver.metaClass.subscribeToZgtEvents = { String token, String phase -> }
+    driver.metaClass.subscribeToAlarmClockEvents = { String token, String phase -> }
+    driver.startupSubscribeZgt('timed-out-token')
+
+    expect:
+    driver.startupBusy()
+    !driver.beginStartupPhase('full', 'next-token', ['profile'])
+
+    when:
+    driver.releaseZgtOwnership(500L)
+
+    then:
+    !driver.startupBusy()
+    driver.runtimeState[driver.STARTUP_PHASES_RUNTIME_KEY].zgt.status == 'cancelled'
+    driver.beginStartupPhase('full', 'next-token', ['profile'])
+  }
+
+  def "a phase abandoned by an earlier token stops blocking after the abandon limit"() {
+    given:
+    driver.runtimeState.clear()
+    driver.beginStartupPhase('full', 'old-token', ['profile'])
+
+    expect:
+    !driver.beginStartupPhase('full', 'new-token', ['profile'])
+
+    when:
+    driver.runtimeState[driver.STARTUP_PHASES_RUNTIME_KEY].full.startedAt = driver.now() - driver.STARTUP_PHASE_ABANDON_MS - 1L
+
+    then:
+    driver.beginStartupPhase('full', 'new-token', ['profile'])
+  }
+
+  def "startupOwnsZgt requires the owner flag and a live ZGT lease"() {
+    given:
+    driver.runtimeState[driver.CATALOG_REFRESH_OWNER_RUNTIME_KEY] = true
+
+    expect: 'no SID after a driver reload'
+    !driver.startupOwnsZgt()
+
+    when:
+    driver.setSid('zgt', 'uuid:zgt-live')
+    driver.subscriptionExpiryEpochs.put('SONOS-TEST-DNI-zgt', Instant.now().getEpochSecond() + 1800L)
+
+    then:
+    driver.startupOwnsZgt()
+
+    when:
+    driver.runtimeState[driver.CATALOG_REFRESH_OWNER_RUNTIME_KEY] = false
+
+    then:
+    !driver.startupOwnsZgt()
+  }
+
+  def "startup fallback rearms for queued or active players ignores done and sets up unknown players"() {
+    given:
+    int setupCalls = 0
+    int electionCalls = 0
+    driver.metaClass.performNetworkInitialization = { -> setupCalls++ }
+    driver.metaClass.reevaluateZgtElection = { -> electionCalls++ }
+    driver.metaClass.getParent = { -> new Expando(playerStartupStatus: { String dni -> status }) }
+
+    when:
+    driver.startupFallbackCheck([dni: 'SONOS-TEST-DNI'])
+
+    then:
+    (driver.scheduled.any { List job -> job[1] == 'startupFallbackCheck' }) == shouldRearm
+    setupCalls == expectedSetups
+    electionCalls == expectedSetups
+    (driver.logs.any { String line -> line.startsWith('WARN') && line.contains('falling back') }) == shouldWarn
+
+    where:
+    status    | shouldRearm | expectedSetups | shouldWarn
+    'queued'  | true        | 0              | false
+    'active'  | true        | 0              | false
+    'done'    | false       | 0              | false
+    'unknown' | false       | 1              | true
+  }
+
+  def "full startup phase acknowledges only after every subscription websocket and profile settles"() {
+    given:
+    List<Map> acknowledgements = []
+    int setupCalls = 0
+    driver.runtimeState.clear()
+    driver.runtimeState[driver.LOCAL_PREP_RUNTIME_KEY] = true
+    driver.metaClass.getParent = { -> new Expando(playerStartupPhaseComplete: { String dni, String phase, String token, Boolean degraded ->
+      acknowledgements << [dni: dni, phase: phase, token: token, degraded: degraded]
+    }) }
+    driver.metaClass.subscribeToMrRcEvents = { String token, String phase -> setupCalls++ }
+    driver.metaClass.subscribeToMrGrcEvents = { String token, String phase -> setupCalls++ }
+    driver.metaClass.subscribeToAVTransport = { String token, String phase -> setupCalls++ }
+    driver.metaClass.hasHTPlaybackCapability = { -> false }
+    driver.metaClass.wsConnect = { -> setupCalls++ }
+    driver.metaClass.scheduleWebsocketHealthCheck = { -> }
+    driver.metaClass.requestPlayerProfile = { Integer attempt, String token -> setupCalls++ }
+    driver.metaClass.syncDiagnosticState = { -> }
+
+    when:
+    driver.startupFullInit('startup-1')
+    driver.startupFullInit('startup-1')
+
+    then:
+    driver.startupBusy()
+    acknowledgements.isEmpty()
+    setupCalls == 5
+
+    when:
+    ['subscribe:renderingControl', 'subscribe:groupRenderingControl', 'subscribe:avTransport', 'websocket']
+        .each { String work -> driver.settleStartupWork('full', 'startup-1', work, work == 'websocket') }
+
+    then:
+    driver.startupBusy()
+    acknowledgements.isEmpty()
+
+    when:
+    driver.settleStartupWork('full', 'startup-1', 'profile', false)
+    driver.startupFullInit('startup-1')
+
+    then:
+    !driver.startupBusy()
+    acknowledgements == [[dni: 'SONOS-TEST-DNI', phase: 'full', token: 'startup-1', degraded: true]]
+    setupCalls == 5
+  }
+
+  def "a completed phase rejects its old token after a later startup token becomes current"() {
+    given:
+    driver.runtimeState.clear()
+    driver.runtimeState[driver.LOCAL_PREP_RUNTIME_KEY] = true
+    List<Map> acknowledgements = []
+    driver.metaClass.getParent = { -> new Expando(playerStartupPhaseComplete: { String dni, String phase, String token, Boolean degraded ->
+      acknowledgements << [phase: phase, token: token]
+    }) }
+    driver.metaClass.subscribeToZgtEvents = { String token, String phase -> }
+    driver.metaClass.subscribeToAlarmClockEvents = { String token, String phase -> }
+
+    when:
+    driver.startupSubscribeZgt('startup-old')
+    driver.settleStartupWork('zgt', 'startup-old', 'subscribe:zgt', false)
+    driver.settleStartupWork('zgt', 'startup-old', 'subscribe:alarmClock', false)
+    driver.startupSubscribeZgt('startup-new')
+    driver.startupFullInit('startup-old')
+
+    then:
+    driver.runtimeState[driver.STARTUP_TOKEN_RUNTIME_KEY] == 'startup-new'
+    acknowledgements == [[phase: 'zgt', token: 'startup-old']]
+    driver.startupBusy()
+  }
+
+  def "ContentDirectory subscription and refresh are restricted to the current owner"() {
+    given:
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+
+    when:
+    driver.runtimeState[driver.CATALOG_REFRESH_OWNER_RUNTIME_KEY] = false
+    driver.subscribeToContentDirectory()
+
+    then:
+    driver.upnpRequestQueues.isEmpty()
+
+    when:
+    driver.runtimeState[driver.CATALOG_REFRESH_OWNER_RUNTIME_KEY] = true
+    driver.subscribeToContentDirectory()
+
+    then:
+    driver.upnpRequestQueues.get('SONOS-TEST-DNI').active.sidKey == 'contentDirectory'
+
+    when: 'ownership is released and then won by the next player'
+    driver.releaseZgtOwnership(20L)
+    driver.upnpRequestQueues.clear()
+    driver.runtimeState[driver.ZGT_ELIGIBLE_RUNTIME_KEY] = true
+    driver.zgtElectionResult('proceed', 21L)
+
+    then:
+    driver.isCatalogRefreshOwner()
+    Map queue = driver.upnpRequestQueues.get('SONOS-TEST-DNI')
+    ([queue.active.sidKey] + ((List<Map>)queue.queue).collect { Map request -> request.sidKey }).contains('contentDirectory')
+  }
+
+  def "endpoint changes prepare locally and leave network setup to the app sequencer"() {
     given:
     driver.device.dataValues.deviceIp = '192.168.1.50'
     List<String> reconciled = []
@@ -1845,7 +2170,9 @@ class SonosAdvPlayerSpec extends Specification {
     driver.provisioningDataChanged(true)
 
     then:
-    websocketConnections.size() == 1
+    driver.runtimeState[driver.LOCAL_PREP_RUNTIME_KEY] == true
+    websocketConnections.isEmpty()
+    rawConnections.isEmpty()
   }
 
   def "the current-state whitelist covers every attribute the driver declares or emits"() {
@@ -2880,16 +3207,18 @@ class SonosAdvPlayerSpec extends Specification {
     (entry.queue as List<Map>).isEmpty()
   }
 
-  def "repeated election requests collapse into one deferred job"() {
+  def "ZGT failover reevaluation asks the app directly without a driver-side election queue"() {
     given:
+    List<String> actions = []
     driver.runtimeState[driver.ZGT_ELIGIBLE_RUNTIME_KEY] = true
+    driver.metaClass.getParent = { -> new Expando(playerAppRequest: { Map payload -> actions << payload.action; true }) }
 
     when:
     3.times { driver.reevaluateZgtElection() }
 
     then:
-    driver.scheduled.count { List job -> job[1] == 'sendZgtElectionRequest' } >= 1
-    driver.scheduled.findAll { List job -> job[1] == 'sendZgtElectionRequest' }.every { List job -> job[2].overwrite == true }
+    actions == ['requestZgtElection', 'requestZgtElection', 'requestZgtElection']
+    !driver.scheduled.any { List job -> job[1] in ['sendZgtElectionRequest', 'scheduleZgtElectionRequest'] }
   }
 
   def "losing ownership cancels queued and retrying ZGT work but leaves other subscriptions alone"() {
@@ -4166,7 +4495,7 @@ class SonosAdvPlayerSpec extends Specification {
     parentPlayerUpdates[0].payload.followersByCoordinator.RINCON_TEST == []
   }
 
-  def "non-battery player asks the app election before subscribing to ZGT"() {
+  def "a failover election result still activates its owner subscriptions"() {
     given:
     List<String> zgtCalls = []
     List<String> grcCalls = []
@@ -4176,6 +4505,7 @@ class SonosAdvPlayerSpec extends Specification {
 
     when:
     driver.initialize()
+    driver.runtimeState[driver.ZGT_ELIGIBLE_RUNTIME_KEY] = true
     driver.zgtElectionResult('proceed', 1L)
 
     then:
@@ -4269,35 +4599,24 @@ class SonosAdvPlayerSpec extends Specification {
     !driver.sendParentAppRequest('enqueueAudioClip', [uri: 'a'])
   }
 
-  def "player subscribes to ZGT only when parent elects it"() {
+  def "the app-mediated ZGT phase starts owner subscriptions without first-come election"() {
     given:
     List<String> zgtCalls = []
-    List<String> readinessRequests = []
+    List<String> alarmCalls = []
     driver.device.dataValues.hasBattery = 'false'
-    driver.metaClass.subscribeToZgtEvents = { -> zgtCalls << 'subscribe' }
-    driver.metaClass.subscribeToMrGrcEvents = { -> }
-    Integer catalogRefreshes = 0
-    driver.metaClass.refreshUpnpMediaCatalogs = { -> if(driver.isCatalogRefreshOwner()) { catalogRefreshes++ } }
-    driver.metaClass.getParent = { -> new Expando(playerAppRequest: { Map payload ->
-      readinessRequests << "${payload.action}:${payload.sourceDni}".toString()
-      true
-    }) }
+    driver.runtimeState[driver.LOCAL_PREP_RUNTIME_KEY] = true
+    driver.metaClass.subscribeToZgtEvents = { String token, String phase -> zgtCalls << phase }
+    driver.metaClass.subscribeToAlarmClockEvents = { String token, String phase -> alarmCalls << phase }
 
     when:
-    driver.initialize()
-
-    then: 'initialize schedules one election request and waits for the answer before subscribing'
-    zgtCalls.isEmpty()
-    driver.scheduled.count { List job -> job[1] == 'sendZgtElectionRequest' } == 1
-
-    when:
-    driver.sendZgtElectionRequest()
-    driver.zgtElectionResult('proceed', 1L)
+    driver.startupSubscribeZgt('owner-token')
 
     then:
-    catalogRefreshes == 1
-    readinessRequests.count { it == 'requestZgtElection:SONOS-TEST-DNI' } == 1
-    zgtCalls == ['subscribe']
+    driver.isCatalogRefreshOwner()
+    zgtCalls == ['zgt']
+    alarmCalls == ['zgt']
+    driver.startupBusy()
+    !driver.scheduled.any { List job -> job[1] in ['sendZgtElectionRequest', 'scheduleZgtElectionRequest'] }
   }
 
   def "follower remains subscribed to GRC when another player wins the ZGT election"() {
@@ -4329,6 +4648,7 @@ class SonosAdvPlayerSpec extends Specification {
 
     when:
     driver.initialize()
+    driver.runtimeState[driver.ZGT_ELIGIBLE_RUNTIME_KEY] = true
     driver.zgtElectionResult(election, 1L)
 
     then:

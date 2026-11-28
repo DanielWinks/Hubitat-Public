@@ -366,8 +366,22 @@ preferences {
 @Field static final String ZGT_GRANTED_MEMORY_KEY = 'zgtGrantedPlayers'
 // Volume recalculation requests merge into one pending request per burst.
 @Field static final String PENDING_VOLUME_RECALC_MEMORY_KEY = 'pendingVolumeRecalculation'
+@Field static final String PLAYER_STARTUP_SESSION_MEMORY_KEY = 'playerStartupSession'
 @Field static final Long VOLUME_RECALC_COALESCE_MS = 500L
 @Field static final Long VOLUME_RECALC_JOB_STALE_MS = 10000L
+@Field static final Long STARTUP_LOW_LAG_THRESHOLD_MS = 250L
+@Field static final Long STARTUP_LAG_BACKSTOP_MS = 60000L
+@Field static final Long STARTUP_LAG_SAMPLE_INTERVAL_MS = 1000L
+@Field static final Long STARTUP_COLLECT_QUIET_MS = 3000L
+@Field static final Long STARTUP_SHORT_COLLECT_QUIET_MS = 2500L
+@Field static final Long STARTUP_COLLECT_CAP_MS = 15000L
+@Field static final Long STARTUP_ZGT_QUIET_MS = 5000L
+@Field static final Long STARTUP_ZGT_TIMEOUT_MS = 20000L
+@Field static final Integer STARTUP_ZGT_MAX_ATTEMPTS = 2
+@Field static final Long STARTUP_PLAYER_ACK_TIMEOUT_MS = 30000L
+@Field static final Long STARTUP_PLAYER_BUSY_POLL_MS = 5000L
+@Field static final Long STARTUP_PLAYER_HARD_LIMIT_MS = 90000L
+@Field static final Long STARTUP_CATALOG_TIMEOUT_MS = 30000L
 @Field static final List<String> GROUP_VOLUME_ATTRIBUTES = ['volume', 'groupVolume', 'mute', 'groupMute'].asImmutable()
 // Re-election asks go to one player at a time; the next is asked only while nobody holds the election.
 @Field static final Long ZGT_REELECTION_STAGGER_MS = 400L
@@ -538,7 +552,8 @@ preferences {
 @Field static final List<String> CHILD_ENTRY_POINTS = [
   'playerAppRequest', 'playerCommandRequest', 'groupAppRequest', 'groupAnnouncementProgress',
   'playerAttributeUpdate', 'putPlayerUpnpEvents', 'setZgtPayload', 'putAvtEvents', 'requestCoordinatorEvents',
-  'putRcEvents', 'putCatalogSnapshot', 'putAudioClipStatus', 'playerPreferencesUpdated', 'groupPreferencesUpdated', 'playerGroupTopologyOperationUpdate'
+  'putRcEvents', 'putCatalogSnapshot', 'putAudioClipStatus', 'playerPreferencesUpdated', 'groupPreferencesUpdated', 'playerGroupTopologyOperationUpdate',
+  'playerInitRequested', 'playerStartupPhaseComplete', 'playerStartupStatus', 'playerNotifyObserved'
 ]
 // Working data that lives only in app memory (see appMemoryMap/withMemoryMap); never read or written through state.
 @Field final List<String> APP_MEMORY_KEYS = [
@@ -546,7 +561,8 @@ preferences {
   PLAYER_READINGS_STATE_KEY, GROUP_RENDERING_STATE_KEY, PENDING_GROUP_RENDERING_STATE_KEY,
   DEVICE_COMMAND_CLEAR_TIMES_STATE_KEY, PENDING_GROUP_STATE_QUEUE_KEY, CATALOG_SNAPSHOTS_MEMORY_KEY, GROUP_COMMAND_INBOX_MEMORY_KEY,
   UNMUTE_RESTORE_LEVELS_MEMORY_KEY, HUB_SESSION_MEMORY_KEY, ZGT_RELEASE_REQUESTS_MEMORY_KEY,
-  ZGT_ELECTION_SESSION_MEMORY_KEY, ZGT_GRANTED_MEMORY_KEY, PENDING_VOLUME_RECALC_MEMORY_KEY
+  ZGT_ELECTION_SESSION_MEMORY_KEY, ZGT_GRANTED_MEMORY_KEY, PENDING_VOLUME_RECALC_MEMORY_KEY,
+  PLAYER_STARTUP_SESSION_MEMORY_KEY
 ]
 @Field final List<String> ATOMIC_MIGRATED_STATE_KEYS = [
   ZGT_PAYLOAD_STATE_KEY,
@@ -734,7 +750,11 @@ Boolean reportSlowExecution(String name, Long startedAt, Long thresholdMs = SLOW
 Object timedExecution(String name, Closure body) {
   Long startedAt = now()
   try { return body.call() }
-  finally { reportSlowExecution(name, startedAt) }
+  finally {
+    Long elapsed = Math.max(0L, now() - startedAt)
+    reportSlowExecution(name, startedAt)
+    recordStartupExecution(elapsed)
+  }
 }
 
 /** Call as the first statement inside a synchronized(appLock(...)) block, with the time taken before entering it. */
@@ -1684,6 +1704,7 @@ void refreshGroupDeviceCoordinators(List<ChildDeviceWrapper> children = null) {
 }
 
 void configure(Boolean startup = false) {
+  if(startup) { beginPlayerStartupSession('appInitialize', getHubUptimeSeconds() < 60L) }
   applyLogLevelChange()
   synchronizeDiscoveryChildLogLevel()
   logInfo("${app.name} updated")
@@ -1756,7 +1777,1215 @@ void synchronizeDiscoveryChildLogLevel() {
 void systemStartHandler(Object event = null) {
   // Players re-subscribe after boot and Sonos sends a full AVT on subscribe, so the cache refills itself.
   appMemory().remove(AVT_EVENTS_BY_DNI_STATE_KEY)
-  resetZgtElectionAfterStart()
+  beginPlayerStartupSession('systemStart', true)
+}
+
+// =============================================================================
+// Deferred player startup
+// =============================================================================
+
+Map newPlayerStartupSession(String reason, Boolean boot, Map previous = null) {
+  Long startedAt = now()
+  Map<String, Map> registered = [:]
+  if(previous?.registered instanceof Map) {
+    ((Map<String, Map>)previous.registered).each { String dni, Map player ->
+      registered[dni] = [reason: player.reason?.toString() ?: 'firstSinceLoad',
+        status: 'queued', requestedAt: (player.requestedAt ?: startedAt) as Long,
+        registeredAt: (player.registeredAt ?: startedAt) as Long, acks: [:]]
+    }
+  }
+  // A short session starts in Collect, so arm its quiet window and cap now: players that stay online never
+  // check in, and the session must still reach Open.
+  Long collectStartedAt = boot ? null : startedAt
+  return [token: UUID.randomUUID().toString(), reason: reason, kind: boot ? 'boot' : 'short',
+    forceElectionReset: boot == true, electionResetDone: false,
+    stage: boot ? 'settle' : 'collect', status: 'running', startedAt: startedAt,
+    stageStartedAt: startedAt, stageTimings: [:], expectedDnis: [], registered: registered,
+    collectStartedAt: collectStartedAt, collectQuietAt: collectStartedAt, collectQuietJobAt: null,
+    collectCapAt: collectStartedAt != null ? collectStartedAt + STARTUP_COLLECT_CAP_MS : null, collectCapJobAt: null,
+    lowLagCount: 0, lowLagReady: false, lagWaitStartedAt: startedAt, lagSamples: [],
+    lagBackstops: 0, backstops: 0, participants: [], ownerDni: null, currentDni: null, playerQueue: [], playerIndex: 0,
+    playerWaitStartedAt: null, playerHardLimitAt: null, playerTimings: [:], degradedPlayers: [],
+    skippedPlayers: [], catalogRequestSent: false, catalogStartedAt: null,
+    zgt: [candidateDni: null, revision: null, candidates: [], tried: [], failures: 0, payloadCount: 0,
+      lastPayloadAt: null, quiet: false, ack: null, skippedElection: false, available: false],
+    counters: [recalculateVolumeRuns: 0, notifyCounts: [:], appExecutionMs: 0]]
+}
+
+/** Open or promote a startup session outside a child entry point. */
+void beginPlayerStartupSession(String reason, Boolean boot = false) {
+  String token = null
+  synchronized(appLock('startup')) {
+    Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(current != null && current.status == 'running' && boot != true) { return }
+    if(current != null && current.status == 'running' && boot == true && current.kind == 'boot') {
+      current.forceElectionReset = true
+      token = current.token?.toString()
+    } else {
+      Map created = newPlayerStartupSession(reason, boot, current?.status == 'running' ? current : null)
+      appMemory().put(PLAYER_STARTUP_SESSION_MEMORY_KEY, created)
+      token = created.token?.toString()
+    }
+  }
+  if(!token) { return }
+  unschedule('recalculateVolumeStateCallback')
+  withMemoryMap(PENDING_VOLUME_RECALC_MEMORY_KEY) { Map<String, Map> pending ->
+    Map request = pending['request']
+    if(request != null) { request.queuedAt = now() - VOLUME_RECALC_JOB_STALE_MS }
+  }
+  runInMillis(1, 'startupSequencerCallback', [data: [token: token, action: 'start'], overwrite: false])
+}
+
+/** App-internal route for a new player or a changed endpoint. */
+void enqueuePlayerStartupRequest(String dni, String reason) {
+  if(!dni) { return }
+  String token = null
+  synchronized(appLock('startup')) {
+    Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(session == null || session.status != 'running' || session.stage in ['opening', 'open']) {
+      Map<String, Map> carried = session?.status == 'running' ? startupQueuedCarryOver(session) : [:]
+      session = newPlayerStartupSession(reason, false)
+      ((Map<String, Map>)session.registered).putAll(carried)
+      appMemory().put(PLAYER_STARTUP_SESSION_MEMORY_KEY, session)
+    }
+    Map<String, Map> registered = (Map<String, Map>)session.registered
+    if(!registered.containsKey(dni)) {
+      registered[dni] = [reason: reason, status: 'queued', requestedAt: now(), registeredAt: now(), acks: [:]]
+      startupAdmitLatePlayer(session, dni)
+    }
+    if(session.stage in ['settle', 'collect']) {
+      session.collectStartedAt = session.collectStartedAt ?: now()
+      session.collectCapAt = session.collectCapAt ?: ((session.collectStartedAt as Long) + STARTUP_COLLECT_CAP_MS)
+      session.collectQuietAt = now()
+    }
+    token = session.token?.toString()
+  }
+  if(token) { runInMillis(1, 'startupSequencerCallback', [data: [token: token, action: 'request'], overwrite: false]) }
+}
+
+/**
+ * Carry a player that registers after Collect closed into the running sequence. Before the queue is built it
+ * joins the participants; afterwards it is appended to the queue. A player that still misses the queue (for
+ * example one that arrives during Catalogs) stays queued and Open hands it to a follow-up session.
+ * Caller holds appLock('startup'); app data only.
+ */
+void startupAdmitLatePlayer(Map session, String dni) {
+  if(session == null || !dni || session.stage in ['settle', 'collect']) { return }
+  List<String> participants = session.participants instanceof List ? (List<String>)session.participants : []
+  if(!participants.contains(dni)) { participants.add(dni) }
+  session.participants = participants
+  if(session.playerQueueBuilt == true && !(session.stage in ['catalogs', 'opening', 'open'])) {
+    List<String> queue = session.playerQueue instanceof List ? (List<String>)session.playerQueue : []
+    if(!queue.contains(dni)) { queue.add(dni) }
+    session.playerQueue = queue
+  }
+}
+
+/** First child entry point: record the check-in, then let a callback advance the sequencer. */
+void playerInitRequested(String dni, String reason) {
+  if(!dni) { return }
+  String token = null
+  Boolean dropManual = false
+  synchronized(appLock('startup')) {
+    Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(session == null || session.status != 'running' || session.stage in ['opening', 'open']) {
+      Map<String, Map> carried = session?.status == 'running' ? startupQueuedCarryOver(session) : [:]
+      session = newPlayerStartupSession(reason, false)
+      ((Map<String, Map>)session.registered).putAll(carried)
+      appMemory().put(PLAYER_STARTUP_SESSION_MEMORY_KEY, session)
+    }
+    Map<String, Map> registered = (Map<String, Map>)session.registered
+    Map existing = registered[dni]
+    if(reason == 'manual' && existing != null) {
+      dropManual = true
+      token = session.token?.toString()
+    } else {
+      if(existing == null) {
+        registered[dni] = [reason: reason ?: 'unknown', status: 'queued', requestedAt: now(),
+          registeredAt: now(), acks: [:]]
+        startupAdmitLatePlayer(session, dni)
+      } else {
+        existing.lastRequestedAt = now()
+        if(reason) { existing.lastReason = reason }
+      }
+      if(session.stage in ['settle', 'collect']) {
+        session.collectStartedAt = session.collectStartedAt ?: now()
+        session.collectCapAt = session.collectCapAt ?: ((session.collectStartedAt as Long) + STARTUP_COLLECT_CAP_MS)
+        session.collectQuietAt = now()
+      }
+      token = session.token?.toString()
+    }
+  }
+  if(dropManual) {
+    logWarn("Dropping manual Initialize for ${dni}; the active startup session already covers this player")
+    return
+  }
+  if(token) {
+    runInMillis(1, 'startupSequencerCallback', [data: [token: token, action: 'request'], overwrite: false])
+  }
+}
+
+/** Second child entry point: record the ack and let a new execution decide what runs next. */
+void playerStartupPhaseComplete(String dni, String phase, String token, Boolean degraded) {
+  if(!dni || !phase || !token) { return }
+  Boolean accepted = false
+  synchronized(appLock('startup')) {
+    Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(session == null || session.status != 'running' || session.token?.toString() != token) { return }
+    Map<String, Map> registered = (Map<String, Map>)session.registered
+    Map player = registered[dni]
+    if(player == null) {
+      player = [reason: phase == 'zgt' ? 'zgtOwner' : 'startup', status: 'queued', requestedAt: now(),
+        registeredAt: now(), acks: [:]]
+      registered[dni] = player
+    }
+    Map<String, Map> acks = player.acks instanceof Map ? (Map<String, Map>)player.acks : [:]
+    acks[phase] = [at: now(), degraded: degraded == true]
+    player.acks = acks
+    player.lastPhase = phase
+    player.lastPhaseDegraded = degraded == true
+    accepted = true
+  }
+  if(accepted) {
+    runInMillis(1, 'startupSequencerCallback', [data: [token: token, action: 'ack'], overwrite: false])
+  }
+}
+
+/** Read-only startup status for the driver's 120-second fallback. */
+String playerStartupStatus(String dni) {
+  if(!dni) { return 'unknown' }
+  synchronized(appLock('startup')) {
+    Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(session == null) { return 'unknown' }
+    Map player = session.registered instanceof Map ? (Map)((Map)session.registered)[dni] : null
+    if(session.status != 'running' || session.stage in ['opening', 'open']) {
+      return player != null && player.status in ['done', 'degraded', 'skipped'] ? 'done' : 'unknown'
+    }
+    if(player == null) { return 'unknown' }
+    if(player.status in ['done', 'degraded', 'skipped']) { return 'done' }
+    if(session.currentDni?.toString() == dni || player.status == 'active') { return 'active' }
+    return 'queued'
+  }
+}
+
+/** Record one measured UPnP notification while a startup session is active. */
+void playerNotifyObserved(String dni, String service, Object epoch, Object sequence) {
+  if(!dni || !service) { return }
+  recordStartupNotify(service)
+}
+
+Map copyPlayerStartupSession(Map current) {
+  if(current == null) { return null }
+  Map copy = new LinkedHashMap(current)
+  ['stageTimings', 'playerTimings', 'zgt'].each { String key ->
+    if(current[key] instanceof Map) { copy[key] = new LinkedHashMap((Map)current[key]) }
+  }
+  if(current.registered instanceof Map) {
+    Map<String, Map> registered = [:]
+    ((Map<String, Map>)current.registered).each { String dni, Map player ->
+      Map playerCopy = new LinkedHashMap(player)
+      if(player.acks instanceof Map) { playerCopy.acks = new LinkedHashMap((Map)player.acks) }
+      registered[dni] = playerCopy
+    }
+    copy.registered = registered
+  }
+  if(current.counters instanceof Map) {
+    Map counters = new LinkedHashMap((Map)current.counters)
+    if(counters.notifyCounts instanceof Map) { counters.notifyCounts = new LinkedHashMap((Map)counters.notifyCounts) }
+    copy.counters = counters
+  }
+  ['expectedDnis', 'participants', 'playerQueue', 'degradedPlayers', 'skippedPlayers', 'lagSamples'].each { String key ->
+    if(current[key] instanceof Collection) { copy[key] = new ArrayList((Collection)current[key]) }
+  }
+  return copy
+}
+
+Map playerStartupSessionSnapshot() {
+  synchronized(appLock('startup')) {
+    Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    return copyPlayerStartupSession(current)
+  }
+}
+
+Boolean isPlayerStartupMode() {
+  Map observed = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+      ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+  if(observed == null || observed.status != 'running' || observed.stage == 'open') { return false }
+  synchronized(appLock('startup')) {
+    Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    return session != null && session.status == 'running' && session.stage != 'open'
+  }
+}
+
+void recordStartupNotify(String service) {
+  if(!service) { return }
+  Map observed = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+      ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+  if(observed == null || observed.status != 'running' || observed.stage == 'open') { return }
+  synchronized(appLock('startup')) {
+    Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(session == null || session.status != 'running' || session.stage == 'open') { return }
+    Map counters = (Map)session.counters
+    Map<String, Integer> counts = counters.notifyCounts instanceof Map ? (Map<String, Integer>)counters.notifyCounts : [:]
+    counts[service] = ((counts[service] ?: 0) as Integer) + 1
+    counters.notifyCounts = counts
+  }
+}
+
+void recordStartupExecution(Long elapsedMs) {
+  if(elapsedMs == null || elapsedMs <= 0L) { return }
+  Map observed = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+      ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+  if(observed == null || observed.status != 'running') { return }
+  synchronized(appLock('startup')) {
+    Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(session == null || session.status != 'running') { return }
+    Map counters = (Map)session.counters
+    counters.appExecutionMs = ((counters.appExecutionMs ?: 0L) as Long) + elapsedMs
+  }
+}
+
+void recordStartupRecalculation() {
+  synchronized(appLock('startup')) {
+    Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(session == null || session.status != 'running') { return }
+    Map counters = (Map)session.counters
+    counters.recalculateVolumeRuns = ((counters.recalculateVolumeRuns ?: 0) as Integer) + 1
+  }
+}
+
+Long getHubUptimeSeconds() {
+  try {
+    Object uptime = location?.hub?.getUptime()
+    return uptime instanceof Number ? ((Number)uptime).longValue() : 0L
+  } catch(Exception e) {
+    logWarn("Could not read hub uptime for deferred player startup: ${e.message}")
+    return 0L
+  }
+}
+
+void startupTransitionStage(String token, String nextStage) {
+  synchronized(appLock('startup')) {
+    Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(session == null || session.status != 'running' || session.token?.toString() != token || session.stage == nextStage) { return }
+    Long nowMs = now()
+    String previous = session.stage?.toString()
+    Map<String, Long> timings = session.stageTimings instanceof Map ? (Map<String, Long>)session.stageTimings : [:]
+    if(previous && session.stageStartedAt != null) {
+      timings[previous] = ((timings[previous] ?: 0L) as Long) + Math.max(0L, nowMs - (session.stageStartedAt as Long))
+    }
+    session.stageTimings = timings
+    session.stage = nextStage
+    session.stageStartedAt = nowMs
+    session.lowLagCount = 0
+    session.lowLagReady = false
+    session.lagWaitStartedAt = nowMs
+    if(nextStage == 'collect') {
+      session.collectStartedAt = session.collectStartedAt ?: nowMs
+      session.collectCapAt = session.collectCapAt ?: ((session.collectStartedAt as Long) + STARTUP_COLLECT_CAP_MS)
+      session.collectQuietAt = session.collectQuietAt ?: nowMs
+      session.collectQuietJobAt = null
+      session.collectCapJobAt = null
+    }
+  }
+}
+
+void startupScheduleLagProbe(String token) {
+  runInMillis(0, 'startupLagProbe', [data: [token: token, scheduledAt: now()], overwrite: true])
+}
+
+void startupSequencerCallback(Map data = [:]) {
+  String token = data?.token?.toString()
+  if(!token) { return }
+  Map session = playerStartupSessionSnapshot()
+  if(session == null || session.status != 'running' || session.token?.toString() != token) { return }
+
+  if(session.electionResetDone != true && (session.forceElectionReset == true || getHubUptimeSeconds() < 60L)) {
+    resetZgtElectionAfterStart()
+    synchronized(appLock('startup')) {
+      Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+          ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+      if(current?.token?.toString() == token) { current.electionResetDone = true }
+    }
+    session = playerStartupSessionSnapshot()
+    if(session == null || session.token?.toString() != token) { return }
+  }
+
+  if(session.stage == 'collect' && session.kind != 'boot' && getHubUptimeSeconds() < 60L) {
+    synchronized(appLock('startup')) {
+      Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+          ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+      if(current?.token?.toString() == token) {
+        current.kind = 'boot'
+        current.forceElectionReset = true
+      }
+    }
+    startupTransitionStage(token, 'settle')
+    startupScheduleLagProbe(token)
+    return
+  }
+
+  switch(session.stage?.toString()) {
+    case 'settle':
+      if(session.lowLagReady == true && (getHubUptimeSeconds() >= 60L || session.lagBackstops > 0)) {
+        startupTransitionStage(token, 'collect')
+        runInMillis(1, 'startupSequencerCallback', [data: [token: token, action: 'collect'], overwrite: false])
+      } else {
+        startupScheduleLagProbe(token)
+      }
+      return
+    case 'collect':
+      startupCollectPlayers(token, data?.action?.toString())
+      return
+    case 'elect':
+      startupRunElection(token)
+      return
+    case 'zgt':
+      startupHandleZgt(token)
+      return
+    case 'playerLag':
+      if(session.lowLagReady == true) { startupStartCurrentPlayer(token) }
+      else { startupScheduleLagProbe(token) }
+      return
+    case 'player':
+      startupHandlePlayerAck(token)
+      return
+    case 'catalogs':
+      startupHandleCatalogStage(token)
+      return
+    case 'opening':
+      startupOpenSession(token)
+      return
+    default:
+      return
+  }
+}
+
+void startupCollectPlayers(String token, String action) {
+  List<String> expected = getCurrentPlayerDevices().collect { ChildDeviceWrapper player ->
+    player.getDeviceNetworkId()?.toString()
+  }.findAll { String dni -> dni }.unique()
+  Boolean advance = false
+  Boolean capFired = false
+  Long quietDelay = null
+  Long capDelay = null
+  synchronized(appLock('startup')) {
+    Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(session == null || session.status != 'running' || session.token?.toString() != token || session.stage != 'collect') { return }
+    session.expectedDnis = expected
+    Map<String, Map> registered = (Map<String, Map>)session.registered
+    if(expected.isEmpty() || expected.every { String dni -> registered.containsKey(dni) }) {
+      session.participants = expected.findAll { String dni -> registered.containsKey(dni) }
+      advance = true
+    } else if(action == 'collectQuiet' && session.collectQuietAt != null) {
+      Long quietMs = session.kind == 'boot' ? STARTUP_COLLECT_QUIET_MS : STARTUP_SHORT_COLLECT_QUIET_MS
+      advance = now() >= ((session.collectQuietAt as Long) + quietMs)
+    }
+    if(!advance && action == 'collectCap' && session.collectCapAt != null && now() >= (session.collectCapAt as Long)) {
+      capFired = true
+      advance = true
+    }
+    if(!advance) {
+      Long quietMs = session.kind == 'boot' ? STARTUP_COLLECT_QUIET_MS : STARTUP_SHORT_COLLECT_QUIET_MS
+      if(session.collectQuietAt != null) {
+        quietDelay = Math.max(1L, ((session.collectQuietAt as Long) + quietMs) - now())
+      }
+      if(session.collectCapAt != null && session.collectCapJobAt == null) {
+        session.collectCapJobAt = session.collectCapAt
+        capDelay = Math.max(1L, (session.collectCapAt as Long) - now())
+      }
+    }
+    if(capFired) { session.backstops = ((session.backstops ?: 0) as Integer) + 1 }
+    if(advance) {
+      session.participants = expected.findAll { String dni -> registered.containsKey(dni) }
+    }
+  }
+  if(advance) {
+    startupTransitionStage(token, 'elect')
+    runInMillis(1, 'startupSequencerCallback', [data: [token: token, action: 'collectComplete'], overwrite: false])
+    return
+  }
+  if(quietDelay != null) {
+    runInMillis(quietDelay, 'startupSequencerCallback', [data: [token: token, action: 'collectQuiet'], overwrite: false])
+  }
+  if(capDelay != null) {
+    runInMillis(capDelay, 'startupSequencerCallback', [data: [token: token, action: 'collectCap'], overwrite: false])
+  }
+}
+
+void startupLagProbe(Map data = [:]) {
+  String token = data?.token?.toString()
+  if(!token || data?.scheduledAt == null) { return }
+  Long lagMs = Math.max(0L, now() - (data.scheduledAt as Long))
+  Long uptimeSeconds = getHubUptimeSeconds()
+  Boolean continueProbe = false
+  Boolean ready = false
+  synchronized(appLock('startup')) {
+    Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(session == null || session.status != 'running' || session.token?.toString() != token ||
+        !(session.stage in ['settle', 'playerLag'])) { return }
+    List<Long> samples = session.lagSamples instanceof List ? (List<Long>)session.lagSamples : []
+    samples.add(lagMs)
+    if(samples.size() > 256) { samples.remove(0) }
+    session.lagSamples = samples
+    session.lowLagCount = lagMs < STARTUP_LOW_LAG_THRESHOLD_MS ? ((session.lowLagCount ?: 0) as Integer) + 1 : 0
+    Long waitStartedAt = (session.lagWaitStartedAt ?: now()) as Long
+    Boolean backstop = now() - waitStartedAt >= STARTUP_LAG_BACKSTOP_MS
+    if(session.lowLagCount >= 2 && (session.stage != 'settle' || uptimeSeconds >= 60L)) {
+      ready = true
+    } else if(backstop) {
+      session.lagBackstops = ((session.lagBackstops ?: 0) as Integer) + 1
+      session.backstops = ((session.backstops ?: 0) as Integer) + 1
+      ready = true
+    } else {
+      continueProbe = true
+    }
+    session.lowLagReady = ready
+  }
+  if(continueProbe) {
+    // Stamp the due time, not the queue time, so the intended interval is not counted as lag.
+    runInMillis(STARTUP_LAG_SAMPLE_INTERVAL_MS, 'startupLagProbe',
+        [data: [token: token, scheduledAt: now() + STARTUP_LAG_SAMPLE_INTERVAL_MS], overwrite: true])
+  } else {
+    runInMillis(1, 'startupSequencerCallback', [data: [token: token, action: 'lagReady'], overwrite: false])
+  }
+}
+
+/** Select a checked-in, mains-powered owner, or retain the live owner for a short session. */
+void startupRunElection(String token) {
+  Map session = playerStartupSessionSnapshot()
+  if(session == null || session.token?.toString() != token) { return }
+
+  Map existingElection = null
+  Boolean ownerAlive = false
+  if(session.kind != 'boot') {
+    Long waitStart = now()
+    synchronized(appLock('zgt')) {
+      noteLockWait('zgt', waitStart)
+      existingElection = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], now())
+      ownerAlive = existingElection != null && zgtSubscriberAlive(existingElection, now())
+    }
+  }
+  if(ownerAlive) {
+    String ownerDni = existingElection.dni?.toString()
+    // The persisted election outlives a driver reload, which drops the owner flag and held SIDs. Reuse it only
+    // when the driver still holds the role and a live lease; otherwise elect again.
+    if(startupDriverOwnsZgt(ownerDni)) {
+      startupReuseLiveZgtOwner(token, ownerDni, zgtElectionRevision(existingElection), existingElection)
+      return
+    }
+    logDebug("Persisted ZGT owner ${ownerDni} no longer holds a live subscription; electing again")
+  }
+
+  List<String> participantDnis = session.participants instanceof List ? (List<String>)session.participants : []
+  Map<String, ChildDeviceWrapper> playersByDni = [:]
+  getCurrentPlayerDevices().each { ChildDeviceWrapper player ->
+    String dni = player?.getDeviceNetworkId()?.toString()
+    if(dni) { playersByDni[dni] = player }
+  }
+  startupFillMissingBatteryData(participantDnis, playersByDni)
+  Map registered = session.registered instanceof Map ? (Map)session.registered : [:]
+  List<String> candidates = participantDnis.findAll { String dni ->
+    ChildDeviceWrapper player = playersByDni[dni]
+    Map registeredPlayer = registered[dni] instanceof Map ? (Map)registered[dni] : [:]
+    player != null && player.getDataValue('hasBattery')?.toString()?.equalsIgnoreCase('false') &&
+        registeredPlayer.status != 'skipped'
+  }
+  synchronized(appLock('startup')) {
+    Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(current?.token?.toString() == token) { ((Map)current.zgt).candidates = candidates }
+  }
+  if(candidates.isEmpty()) {
+    logWarn('Deferred startup found no checked-in mains-powered player for ZGT ownership; continuing without ZGT')
+    startupContinueWithoutZgt(token, null, 'no eligible checked-in player')
+    return
+  }
+  startupTryNextZgtCandidate(token, null)
+}
+
+/** Ask the persisted owner, from a callback with no lock held, whether it still holds the ZGT role. */
+Boolean startupDriverOwnsZgt(String ownerDni) {
+  ChildDeviceWrapper owner = ownerDni ? getChildDevice(ownerDni) : null
+  if(owner == null) { return false }
+  try { return owner.startupOwnsZgt() == true }
+  catch(Exception e) {
+    logWarn("Could not confirm ZGT ownership on ${ownerDni}: ${e.message}")
+    return false
+  }
+}
+
+/** Players provisioned while their speaker was unreachable have no hasBattery value; read it before electing. */
+void startupFillMissingBatteryData(List<String> participantDnis, Map<String, ChildDeviceWrapper> playersByDni) {
+  participantDnis.each { String dni ->
+    ChildDeviceWrapper player = playersByDni[dni]
+    if(player == null || player.getDataValue(HAS_BATTERY_DEVICE_DATA_KEY)) { return }
+    Boolean hasBattery = probePlayerHasBattery(player.getDataValue('deviceIp'), player.getDataValue('upnpPort'))
+    if(hasBattery != null) { player.updateDataValue(HAS_BATTERY_DEVICE_DATA_KEY, hasBattery.toString()) }
+  }
+}
+
+/** Reuse a live owner and cached topology for a short session without restarting the ZGT subscription stage. */
+void startupReuseLiveZgtOwner(String token, String ownerDni, Long revision, Map election) {
+  if(!token || !ownerDni) { startupContinueWithoutZgt(token, ownerDni, 'live ZGT owner was unavailable'); return }
+  Map topology = atomicState[ZGT_PAYLOAD_STATE_KEY] instanceof Map ? (Map)atomicState[ZGT_PAYLOAD_STATE_KEY] : [:]
+  Integer payloadCount = topology.isEmpty() ? 0 : 1
+  synchronized(appLock('startup')) {
+    Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(session == null || session.status != 'running' || session.token?.toString() != token) { return }
+    Map zgt = (Map)session.zgt
+    zgt.candidateDni = ownerDni
+    zgt.revision = revision
+    zgt.candidates = [ownerDni]
+    zgt.tried = [ownerDni]
+    zgt.failures = 0
+    zgt.payloadCount = payloadCount
+    zgt.lastPayloadAt = election?.lastPayloadAt != null ? (election.lastPayloadAt as Long) : null
+    zgt.quiet = true
+    zgt.ack = [at: now(), degraded: false]
+    zgt.skippedElection = true
+    zgt.available = true
+    session.zgt = zgt
+    session.ownerDni = ownerDni
+  }
+  logDebug("Deferred startup is reusing live ZGT owner ${ownerDni} without another subscription stage")
+  startupBeginPlayerSequence(token, true)
+}
+
+/** Write one election revision under the ZGT lock, then deliver it after releasing the lock. */
+Map startupWriteZgtElection(String dni) {
+  if(!dni) { return [:] }
+  Map result = [:]
+  Long waitStart = now()
+  synchronized(appLock('zgt')) {
+    noteLockWait('zgt', waitStart)
+    Map previous = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], now())
+    Long previousRevision = previous != null ? zgtElectionRevision(previous) : 0L
+    Long revision = Math.max(now(), previousRevision + 1L)
+    Map election = [dni: dni, electedAt: revision, deviceIp: zgtPlayerIp(dni), lastPayloadAt: null]
+    mutateAppData(READY_FOR_ZGT_STATE_KEY) { Object current -> return election }
+    appMemory().put(ZGT_ELECTION_SESSION_MEMORY_KEY, Boolean.TRUE)
+    result = [election: election, previousDni: previous?.dni?.toString(), revision: revision]
+  }
+  return result
+}
+
+/** Start the next candidate's owner subscriptions and arm the 20-second no-payload cap. */
+void startupTryNextZgtCandidate(String token, String previousOwnerDni) {
+  Map session = playerStartupSessionSnapshot()
+  if(session == null || session.token?.toString() != token) { return }
+  Map zgt = session.zgt instanceof Map ? (Map)session.zgt : [:]
+  List<String> tried = zgt.tried instanceof List ? (List<String>)zgt.tried : []
+  List<String> candidates = zgt.candidates instanceof List ? (List<String>)zgt.candidates : []
+  String nextDni = candidates.find { String candidate -> !tried.contains(candidate) }
+  if(!nextDni) {
+    startupContinueWithoutZgt(token, previousOwnerDni ?: zgt.candidateDni?.toString(), 'no eligible candidate remains')
+    return
+  }
+  Map electionResult = startupWriteZgtElection(nextDni)
+  Long revision = (electionResult.revision ?: now()) as Long
+  startupSetZgtCandidate(token, nextDni, revision, false)
+  String displacedDni = electionResult.previousDni?.toString() ?: previousOwnerDni
+  if(displacedDni && displacedDni != nextDni) { startupReleaseZgtOwner(displacedDni, revision) }
+  startupCallZgtCandidate(token, nextDni, revision)
+}
+
+/** Record the selected owner and invoke its mediated phase outside every app lock. */
+void startupSetZgtCandidate(String token, String dni, Long revision, Boolean skippedElection) {
+  if(!token || !dni) {
+    startupContinueWithoutZgt(token, null, 'no owner was selected')
+    return
+  }
+  synchronized(appLock('startup')) {
+    Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(session == null || session.status != 'running' || session.token?.toString() != token) { return }
+    Map zgt = (Map)session.zgt
+    List<String> tried = zgt.tried instanceof List ? (List<String>)zgt.tried : []
+    if(!tried.contains(dni)) { tried.add(dni) }
+    zgt.tried = tried
+    zgt.candidateDni = dni
+    zgt.revision = revision
+    zgt.payloadCount = 0
+    zgt.lastPayloadAt = null
+    zgt.quiet = false
+    zgt.ack = null
+    zgt.skippedElection = skippedElection == true
+    zgt.available = false
+    session.zgt = zgt
+    session.ownerDni = dni
+    Map<String, Map> registered = (Map<String, Map>)session.registered
+    Map player = registered[dni]
+    if(player != null) { player.status = 'queued'; player.acks = (player.acks instanceof Map ? player.acks : [:]) }
+  }
+  startupTransitionStage(token, 'zgt')
+}
+
+void startupCallZgtCandidate(String token, String dni, Long revision) {
+  ChildDeviceWrapper player = dni ? getChildDevice(dni) : null
+  if(player == null) {
+    startupFailZgtCandidate(token, revision, 'candidate device is unavailable')
+    return
+  }
+  try {
+    player.startupSubscribeZgt(token)
+    runInMillis(STARTUP_ZGT_TIMEOUT_MS, 'startupZgtTimeout',
+        [data: [token: token, revision: revision], overwrite: true])
+  } catch(Exception e) {
+    logWarn("Could not start ZGT subscriptions on ${dni}: ${e.message}")
+    startupFailZgtCandidate(token, revision, 'startupSubscribeZgt failed')
+  }
+}
+
+void startupReleaseZgtOwner(String dni, Long revision) {
+  ChildDeviceWrapper player = dni ? getChildDevice(dni) : null
+  if(player == null) { return }
+  try { player.releaseZgtOwnership(revision) }
+  catch(Exception e) { logWarn("Could not release the previous ZGT owner ${dni}: ${e.message}") }
+  withMemoryMap(ZGT_GRANTED_MEMORY_KEY) { Map<String, Map> granted -> granted.remove(dni) }
+}
+
+/** A valid ZGT report restarts this replaceable quiet timer after it is stored in app memory. */
+void startupZgtPayloadCallback(Map data = [:]) {
+  String token = data?.token?.toString()
+  Long revision = data?.revision != null ? (data.revision as Long) : null
+  Map session = playerStartupSessionSnapshot()
+  if(!token || session == null || session.status != 'running' || session.stage != 'zgt' ||
+      session.token?.toString() != token || ((Map)session.zgt).revision != revision ||
+      ((Map)session.zgt).payloadCount == 0) { return }
+  runInMillis(STARTUP_ZGT_QUIET_MS, 'startupZgtQuietTimeout',
+      [data: [token: token, revision: revision], overwrite: true])
+}
+
+void startupZgtQuietTimeout(Map data = [:]) {
+  String token = data?.token?.toString()
+  Long revision = data?.revision != null ? (data.revision as Long) : null
+  Map session = playerStartupSessionSnapshot()
+  if(!token || session == null || session.status != 'running' || session.stage != 'zgt' ||
+      session.token?.toString() != token || ((Map)session.zgt).revision != revision) { return }
+  Map zgt = (Map)session.zgt
+  if((zgt.payloadCount ?: 0) <= 0 || zgt.lastPayloadAt == null) { return }
+  Long remaining = STARTUP_ZGT_QUIET_MS - (now() - (zgt.lastPayloadAt as Long))
+  if(remaining > 0L) {
+    runInMillis(remaining, 'startupZgtQuietTimeout',
+        [data: [token: token, revision: revision], overwrite: true])
+    return
+  }
+  synchronized(appLock('startup')) {
+    Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(current?.token?.toString() != token || current.stage != 'zgt' || ((Map)current.zgt).revision != revision ||
+        ((Map)current.zgt).quiet == true) { return }
+    ((Map)current.zgt).quiet = true
+    ((Map)current.zgt).available = true
+  }
+  unschedule('startupZgtTimeout')
+  startupBeginPlayerSequence(token, true)
+}
+
+void startupZgtTimeout(Map data = [:]) {
+  String token = data?.token?.toString()
+  Long revision = data?.revision != null ? (data.revision as Long) : null
+  Map session = playerStartupSessionSnapshot()
+  if(!token || session == null || session.status != 'running' || session.stage != 'zgt' ||
+      session.token?.toString() != token || ((Map)session.zgt).revision != revision) { return }
+  Map zgt = (Map)session.zgt
+  if((zgt.payloadCount ?: 0) > 0) {
+    startupZgtQuietTimeout([token: token, revision: revision])
+    return
+  }
+  startupFailZgtCandidate(token, revision, 'no ZGT payload within 20 seconds')
+}
+
+void startupHandleZgt(String token) {
+  Map session = playerStartupSessionSnapshot()
+  if(session == null || session.token?.toString() != token || session.stage != 'zgt') { return }
+  Map zgt = (Map)session.zgt
+  Map registered = session.registered instanceof Map ? (Map)session.registered : [:]
+  Map player = registered[zgt.candidateDni?.toString()] instanceof Map
+      ? (Map)registered[zgt.candidateDni.toString()] : [:]
+  Map ack = player.acks instanceof Map ? (Map)player.acks.zgt : null
+  if(ack == null) { return }
+  if(ack.degraded == true && (zgt.payloadCount ?: 0) == 0) {
+    startupFailZgtCandidate(token, (zgt.revision ?: 0L) as Long, 'ZGT subscription phase failed')
+  } else if((zgt.payloadCount ?: 0) > 0) {
+    startupZgtPayloadCallback([token: token, revision: zgt.revision])
+  }
+}
+
+void startupFailZgtCandidate(String token, Long revision, String reason) {
+  if(!token) { return }
+  String failedDni = null
+  Integer failures = 0
+  Boolean claimed = false
+  synchronized(appLock('startup')) {
+    Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(current?.token?.toString() != token || current.status != 'running' || current.stage != 'zgt') { return }
+    Map currentZgt = (Map)current.zgt
+    Long currentRevision = (currentZgt.revision ?: 0L) as Long
+    // The timeout and a degraded ack can both fail one candidate. Claim the failure once per revision; the loser
+    // returns before it can cancel the next candidate's timers or skip it.
+    if(revision != null && currentRevision != revision) { return }
+    if(currentZgt.failedRevision != null && (currentZgt.failedRevision as Long) == currentRevision) { return }
+    currentZgt.failedRevision = currentRevision
+    failedDni = currentZgt.candidateDni?.toString()
+    failures = ((currentZgt.failures ?: 0) as Integer) + 1
+    currentZgt.failures = failures
+    claimed = true
+  }
+  if(!claimed) { return }
+  unschedule('startupZgtTimeout')
+  unschedule('startupZgtQuietTimeout')
+  logWarn("ZGT startup candidate ${failedDni ?: 'unknown'} failed (${reason}); failures=${failures}")
+  if(failures >= STARTUP_ZGT_MAX_ATTEMPTS) {
+    startupContinueWithoutZgt(token, failedDni, 'two startup candidates failed')
+    return
+  }
+  Map currentSnapshot = playerStartupSessionSnapshot()
+  List<String> tried = currentSnapshot?.zgt?.tried instanceof List ? (List<String>)currentSnapshot.zgt.tried : []
+  List<String> candidates = currentSnapshot?.zgt?.candidates instanceof List ? (List<String>)currentSnapshot.zgt.candidates : []
+  String next = candidates.find { String candidate -> !tried.contains(candidate) }
+  if(!next) {
+    startupContinueWithoutZgt(token, failedDni, 'no eligible candidate remains')
+    return
+  }
+  Map electionResult = startupWriteZgtElection(next)
+  Long nextRevision = (electionResult.revision ?: now()) as Long
+  startupSetZgtCandidate(token, next, nextRevision, false)
+  startupReleaseZgtOwner(failedDni, nextRevision)
+  startupCallZgtCandidate(token, next, nextRevision)
+}
+
+void startupContinueWithoutZgt(String token, String failedDni, String reason) {
+  if(!token) { return }
+  Long releaseRevision = now()
+  Boolean clearElection = false
+  Long waitStart = now()
+  synchronized(appLock('zgt')) {
+    noteLockWait('zgt', waitStart)
+    Map currentElection = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], now())
+    if(currentElection != null && (!failedDni || currentElection.dni?.toString() == failedDni)) {
+      releaseRevision = Math.max(now(), zgtElectionRevision(currentElection) + 1L)
+      mutateAppData(READY_FOR_ZGT_STATE_KEY) { Object current -> return null }
+      clearElection = true
+    }
+    appMemory().put(ZGT_ELECTION_SESSION_MEMORY_KEY, Boolean.TRUE)
+  }
+  if(clearElection && failedDni) { startupReleaseZgtOwner(failedDni, releaseRevision) }
+  logWarn("Continuing deferred player startup without ZGT: ${reason}")
+  synchronized(appLock('startup')) {
+    Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(session?.token?.toString() == token) {
+      ((Map)session.zgt).available = false
+      ((Map)session.zgt).quiet = false
+      session.ownerDni = null
+    }
+  }
+  unschedule('startupZgtTimeout')
+  unschedule('startupZgtQuietTimeout')
+  startupBeginPlayerSequence(token, false)
+}
+
+/** Build a coordinator-first sequence from the accepted ZGT snapshot. */
+void startupBeginPlayerSequence(String token, Boolean zgtAvailable) {
+  Map session = playerStartupSessionSnapshot()
+  if(session == null || session.status != 'running' || session.token?.toString() != token) { return }
+  List<String> participants = session.participants instanceof List ? (List<String>)session.participants : []
+  String ownerDni = session.ownerDni?.toString()
+  Map registered = session.registered instanceof Map ? (Map)session.registered : [:]
+  Map<String, String> dniByRincon = [:]
+  getCurrentPlayerDevices().each { ChildDeviceWrapper player ->
+    String dni = player?.getDeviceNetworkId()?.toString()
+    String rincon = player?.getDataValue('id')?.toString()
+    if(dni && rincon) { dniByRincon[rincon] = dni }
+  }
+  List<String> ordered = []
+  List<String> skipped = []
+  Map topology = atomicState[ZGT_PAYLOAD_STATE_KEY] instanceof Map ? (Map)atomicState[ZGT_PAYLOAD_STATE_KEY] : [:]
+  Map<String, List<String>> followers = topology.followersByCoordinator instanceof Map
+      ? (Map<String, List<String>>)topology.followersByCoordinator : [:]
+  Boolean hasTopology = zgtAvailable == true && (session.zgt?.payloadCount ?: 0) > 0 && !followers.isEmpty()
+  if(ownerDni && participants.contains(ownerDni)) { ordered.add(ownerDni) }
+  if(hasTopology) {
+    List<String> coordinators = new ArrayList<String>(followers.keySet())
+    coordinators.sort(false)
+    coordinators.each { String rincon ->
+      String dni = dniByRincon[rincon]
+      if(dni && participants.contains(dni) && !ordered.contains(dni)) { ordered.add(dni) }
+    }
+    List<String> followerDnis = []
+    coordinators.each { String coordinator ->
+      (followers[coordinator] ?: []).each { String rincon ->
+        String dni = dniByRincon[rincon]
+        if(dni && participants.contains(dni) && !ordered.contains(dni) && !followerDnis.contains(dni)) {
+          followerDnis.add(dni)
+        }
+      }
+    }
+    ordered.addAll(followerDnis)
+    skipped.addAll(participants.findAll { String dni -> !ordered.contains(dni) })
+  } else {
+    List<String> remaining = participants.findAll { String dni -> !ordered.contains(dni) }
+    remaining.sort { String left, String right ->
+      Map leftPlayer = registered[left] instanceof Map ? (Map)registered[left] : [:]
+      Map rightPlayer = registered[right] instanceof Map ? (Map)registered[right] : [:]
+      ((leftPlayer.registeredAt ?: 0L) as Long) <=> ((rightPlayer.registeredAt ?: 0L) as Long)
+    }
+    ordered.addAll(remaining)
+  }
+  if(!skipped.isEmpty()) {
+    logWarn("Skipping checked-in players absent from the ZGT report until their next check-in: ${skipped.join(', ')}")
+  }
+  Boolean claimed = false
+  synchronized(appLock('startup')) {
+    Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    // Two ZGT outcomes can race to start the sequence; only the first builds the queue.
+    if(current?.token?.toString() == token && current.playerQueueBuilt != true) {
+      List<String> latest = current.participants instanceof List ? (List<String>)current.participants : []
+      latest.each { String dni -> if(!ordered.contains(dni) && !skipped.contains(dni)) { ordered.add(dni) } }
+      current.playerQueue = ordered
+      current.playerQueueBuilt = true
+      current.playerIndex = 0
+      current.currentDni = null
+      current.skippedPlayers = skipped
+      skipped.each { String dni ->
+        Map player = ((Map<String, Map>)current.registered)[dni]
+        if(player != null) { player.status = 'skipped' }
+      }
+      claimed = true
+    }
+  }
+  if(!claimed) { return }
+  if(ordered.isEmpty()) {
+    startupStartCatalogs(token)
+    return
+  }
+  startupTransitionStage(token, 'playerLag')
+  startupScheduleLagProbe(token)
+}
+
+void startupStartCurrentPlayer(String token) {
+  Map session = playerStartupSessionSnapshot()
+  if(session == null || session.status != 'running' || session.token?.toString() != token ||
+      session.stage != 'playerLag') { return }
+  List<String> queue = session.playerQueue instanceof List ? (List<String>)session.playerQueue : []
+  Integer index = (session.playerIndex ?: 0) as Integer
+  if(index >= queue.size()) {
+    startupStartCatalogs(token)
+    return
+  }
+  String dni = queue[index]
+  ChildDeviceWrapper player = dni ? getChildDevice(dni) : null
+  if(player == null) {
+    logWarn("Skipping startup for ${dni ?: 'unknown'} because the player device is unavailable")
+    startupFinishCurrentPlayer(token, dni, true, 'device unavailable')
+    return
+  }
+  Long startedAt = now()
+  synchronized(appLock('startup')) {
+    Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(current?.token?.toString() != token || current.stage != 'playerLag' || current.currentDni != null) { return }
+    current.currentDni = dni
+    current.playerWaitStartedAt = startedAt
+    current.playerHardLimitAt = startedAt + STARTUP_PLAYER_HARD_LIMIT_MS
+    Map registeredPlayer = ((Map<String, Map>)current.registered)[dni]
+    if(registeredPlayer != null) { registeredPlayer.status = 'active' }
+  }
+  startupTransitionStage(token, 'player')
+  try {
+    player.startupFullInit(token)
+    runInMillis(STARTUP_PLAYER_ACK_TIMEOUT_MS, 'startupPlayerAckTimeout',
+        [data: [token: token, dni: dni], overwrite: false])
+  } catch(Exception e) {
+    logWarn("Could not start player ${dni}: ${e.message}")
+    runInMillis(1, 'startupPlayerAckTimeout', [data: [token: token, dni: dni], overwrite: false])
+  }
+}
+
+void startupHandlePlayerAck(String token) {
+  Map session = playerStartupSessionSnapshot()
+  if(session == null || session.status != 'running' || session.token?.toString() != token || session.stage != 'player') { return }
+  String dni = session.currentDni?.toString()
+  Map player = dni && session.registered instanceof Map ? (Map)((Map)session.registered)[dni] : null
+  Map ack = player?.acks instanceof Map ? (Map)player.acks.full : null
+  if(ack != null) { startupFinishCurrentPlayer(token, dni, ack.degraded == true, 'full phase acknowledgement') }
+}
+
+void startupPlayerAckTimeout(Map data = [:]) {
+  String token = data?.token?.toString()
+  String dni = data?.dni?.toString()
+  Map session = playerStartupSessionSnapshot()
+  if(!token || !dni || session == null || session.status != 'running' || session.stage != 'player' ||
+      session.token?.toString() != token || session.currentDni?.toString() != dni) { return }
+  Map registeredPlayer = session.registered instanceof Map ? (Map)((Map)session.registered)[dni] : null
+  Map ack = registeredPlayer?.acks instanceof Map ? (Map)registeredPlayer.acks.full : null
+  if(ack != null) {
+    startupFinishCurrentPlayer(token, dni, ack.degraded == true, 'full phase acknowledgement')
+    return
+  }
+  Long startedAt = (session.playerWaitStartedAt ?: now()) as Long
+  Long hardLimitAt = (session.playerHardLimitAt ?: (startedAt + STARTUP_PLAYER_HARD_LIMIT_MS)) as Long
+  ChildDeviceWrapper player = getChildDevice(dni)
+  Boolean busy = false
+  if(player != null) {
+    try { busy = player.startupBusy() == true }
+    catch(Exception e) { logWarn("Could not check startup work on ${dni}: ${e.message}") }
+  }
+  Long elapsed = now() - startedAt
+  if(busy && now() < hardLimitAt) {
+    runInMillis(Math.min(STARTUP_PLAYER_BUSY_POLL_MS, hardLimitAt - now()), 'startupPlayerAckTimeout',
+        [data: [token: token, dni: dni], overwrite: true])
+    return
+  }
+  String reason = busy ? 'player remained busy for 90 seconds' : 'no phase acknowledgement and player is idle'
+  logWarn("Player ${dni} startup is degraded after ${elapsed} ms: ${reason}")
+  startupFinishCurrentPlayer(token, dni, true, reason)
+}
+
+void startupFinishCurrentPlayer(String token, String dni, Boolean degraded, String reason) {
+  Map session = playerStartupSessionSnapshot()
+  if(session == null || session.status != 'running' || !(session.stage in ['player', 'playerLag']) ||
+      session.token?.toString() != token || (session.currentDni && session.currentDni.toString() != dni)) { return }
+  Long finishedAt = now()
+  Long startedAt = (session.playerWaitStartedAt ?: finishedAt) as Long
+  Long elapsed = Math.max(0L, finishedAt - startedAt)
+  synchronized(appLock('startup')) {
+    Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(current?.token?.toString() != token || current.status != 'running' ||
+        !(current.stage in ['player', 'playerLag'])) { return }
+    // The ack and its timeout can both finish this player. Only the caller that still finds it at the head of
+    // the queue advances the index; the other returns without touching timers.
+    List<String> currentQueue = current.playerQueue instanceof List ? (List<String>)current.playerQueue : []
+    Integer currentIndex = (current.playerIndex ?: 0) as Integer
+    if(currentIndex >= currentQueue.size() || currentQueue[currentIndex] != dni) { return }
+    if(current.currentDni && current.currentDni.toString() != dni) { return }
+    Map<String, Map> timings = current.playerTimings instanceof Map ? (Map<String, Map>)current.playerTimings : [:]
+    timings[dni] = [durationMs: elapsed, status: degraded == true ? 'degraded' : 'done', reason: reason]
+    current.playerTimings = timings
+    Map registeredPlayer = ((Map<String, Map>)current.registered)[dni]
+    if(registeredPlayer != null) { registeredPlayer.status = degraded == true ? 'degraded' : 'done' }
+    if(degraded == true) {
+      List<String> degradedPlayers = current.degradedPlayers instanceof List ? (List<String>)current.degradedPlayers : []
+      if(!degradedPlayers.contains(dni)) { degradedPlayers.add(dni) }
+      current.degradedPlayers = degradedPlayers
+    }
+    current.playerIndex = ((current.playerIndex ?: 0) as Integer) + 1
+    current.currentDni = null
+    current.playerWaitStartedAt = null
+    current.playerHardLimitAt = null
+  }
+  unschedule('startupPlayerAckTimeout')
+  Map next = playerStartupSessionSnapshot()
+  List<String> queue = next?.playerQueue instanceof List ? (List<String>)next.playerQueue : []
+  Integer index = (next?.playerIndex ?: 0) as Integer
+  if(index >= queue.size()) {
+    startupStartCatalogs(token)
+  } else {
+    startupTransitionStage(token, 'playerLag')
+    startupScheduleLagProbe(token)
+  }
+}
+
+void startupStartCatalogs(String token) {
+  Map session = playerStartupSessionSnapshot()
+  if(session == null || session.status != 'running' || session.token?.toString() != token) { return }
+  startupTransitionStage(token, 'catalogs')
+  String ownerDni = session.ownerDni?.toString()
+  ChildDeviceWrapper owner = ownerDni ? getChildDevice(ownerDni) : null
+  if(owner == null || ((Map)session.zgt).available != true) {
+    if(ownerDni && owner == null) { logWarn("Catalog startup skipped; ZGT owner ${ownerDni} is unavailable") }
+    startupOpenAfterCatalogs(token, false)
+    return
+  }
+  synchronized(appLock('startup')) {
+    Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(current?.token?.toString() == token && current.stage == 'catalogs') {
+      current.catalogStartedAt = now()
+      current.catalogRequestSent = true
+    }
+  }
+  try {
+    owner.startupRefreshCatalogs(token)
+    runInMillis(STARTUP_CATALOG_TIMEOUT_MS, 'startupCatalogTimeout',
+        [data: [token: token], overwrite: true])
+  } catch(Exception e) {
+    logWarn("Could not start catalog refresh on ${ownerDni}: ${e.message}")
+    startupOpenAfterCatalogs(token, true)
+  }
+}
+
+void startupHandleCatalogStage(String token) {
+  Map session = playerStartupSessionSnapshot()
+  if(session == null || session.status != 'running' || session.token?.toString() != token || session.stage != 'catalogs') { return }
+  String ownerDni = session.ownerDni?.toString()
+  Map player = ownerDni && session.registered instanceof Map ? (Map)((Map)session.registered)[ownerDni] : null
+  Map ack = player?.acks instanceof Map ? (Map)player.acks.catalogs : null
+  if(ack != null) { startupOpenAfterCatalogs(token, ack.degraded == true) }
+}
+
+void startupCatalogTimeout(Map data = [:]) {
+  String token = data?.token?.toString()
+  Map session = playerStartupSessionSnapshot()
+  if(!token || session == null || session.status != 'running' || session.stage != 'catalogs' ||
+      session.token?.toString() != token) { return }
+  logWarn("Catalog startup timed out after ${STARTUP_CATALOG_TIMEOUT_MS} ms for ${session.ownerDni ?: 'unknown owner'}")
+  startupOpenAfterCatalogs(token, true)
+}
+
+void startupOpenAfterCatalogs(String token, Boolean degraded) {
+  if(degraded == true) { logWarn('Opening startup after degraded catalog refresh') }
+  unschedule('startupCatalogTimeout')
+  startupTransitionStage(token, 'opening')
+  runInMillis(1, 'startupSequencerCallback', [data: [token: token, action: 'open'], overwrite: false])
+}
+
+/** Flush the accumulated work once, then release deferred policies and group-device events. */
+void startupOpenSession(String token) {
+  Map session = playerStartupSessionSnapshot()
+  if(session == null || session.status != 'running' || session.stage != 'opening' || session.token?.toString() != token) { return }
+  unschedule('startupLagProbe')
+  unschedule('startupZgtTimeout')
+  unschedule('startupZgtQuietTimeout')
+  unschedule('startupPlayerAckTimeout')
+  unschedule('startupCatalogTimeout')
+  unschedule('recalculateVolumeStateCallback')
+  withMemoryMap(PENDING_VOLUME_RECALC_MEMORY_KEY) { Map<String, Map> pending -> pending.remove('request') }
+
+  recalculateVolumeState([], [], true)
+
+  if(((Map)session.zgt).payloadCount > 0) {
+    Map payload = atomicState[ZGT_PAYLOAD_STATE_KEY] instanceof Map ? (Map)atomicState[ZGT_PAYLOAD_STATE_KEY] : [:]
+    Map<String, List<String>> followers = payload.followersByCoordinator instanceof Map
+        ? (Map<String, List<String>>)payload.followersByCoordinator : [:]
+    publishZgtGroupAttributes(sortedZgtFollowers(followers))
+  }
+
+  startupTransitionStage(token, 'open')
+  Map<String, Map> carried = [:]
+  synchronized(appLock('startup')) {
+    Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(current?.token?.toString() == token) {
+      current.status = 'done'
+      current.completedAt = now()
+      // Players that checked in too late for this sequence must not read as done; they start a follow-up.
+      carried = startupQueuedCarryOver(current)
+    }
+  }
+  startupHandOffQueuedVolumeWork()
+  refreshPlayerAnnouncementPolicySnapshots(true)
+  Boolean pendingGroupEvents = (Boolean)withMemoryMap(PENDING_GROUP_STATE_QUEUE_KEY) { Map<String, Map> pending -> !pending.isEmpty() }
+  if(pendingGroupEvents) { runInMillis(1, 'drainGroupStateUpdates', [overwrite: true]) }
+  startupLogSummary(token)
+  startupStartFollowUpSession(token, carried)
+}
+
+/**
+ * Hand players a finished session never started to the next session. A check-in after Open may already have
+ * opened one; merge into it rather than replacing it.
+ */
+void startupStartFollowUpSession(String finishedToken, Map<String, Map> carried) {
+  if(carried == null || carried.isEmpty()) { return }
+  String followUpToken = null
+  synchronized(appLock('startup')) {
+    Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(current != null && current.status == 'running' && current.token?.toString() != finishedToken) {
+      // That session's own Open carries anything it cannot admit any more.
+      Map<String, Map> registered = (Map<String, Map>)current.registered
+      carried.each { String dni, Map player ->
+        if(!registered.containsKey(dni)) {
+          registered[dni] = player
+          startupAdmitLatePlayer(current, dni)
+        }
+      }
+      followUpToken = current.stage in ['opening', 'open'] ? null : current.token?.toString()
+    } else {
+      Map followUp = newPlayerStartupSession('lateCheckIn', false)
+      ((Map<String, Map>)followUp.registered).putAll(carried)
+      appMemory().put(PLAYER_STARTUP_SESSION_MEMORY_KEY, followUp)
+      followUpToken = followUp.token?.toString()
+    }
+  }
+  logInfo("Handing late player check-ins to the next startup session: ${carried.keySet().join(', ')}")
+  if(followUpToken) {
+    runInMillis(1, 'startupSequencerCallback', [data: [token: followUpToken, action: 'start'], overwrite: false])
+  }
+}
+
+/** Registrations that never started in a session; caller holds appLock('startup'). */
+Map<String, Map> startupQueuedCarryOver(Map session) {
+  Map<String, Map> carried = [:]
+  if(session?.registered instanceof Map) {
+    ((Map<String, Map>)session.registered).each { String dni, Map player ->
+      if(player?.status == 'queued') {
+        carried[dni] = [reason: player.reason?.toString() ?: 'lateCheckIn', status: 'queued',
+          requestedAt: (player.requestedAt ?: now()) as Long, registeredAt: now(), acks: [:]]
+      }
+    }
+  }
+  return carried
+}
+
+/**
+ * Volume reports that arrive while the consolidated pass runs are merged into the pending request without a
+ * job, and later reports see that request as pending. Schedule it once starting mode has ended.
+ */
+void startupHandOffQueuedVolumeWork() {
+  if(isPlayerStartupMode()) { return }
+  Boolean pending = (Boolean)withMemoryMap(PENDING_VOLUME_RECALC_MEMORY_KEY) { Map<String, Map> requests ->
+    Map request = requests['request']
+    if(request == null) { return false }
+    request.queuedAt = now()
+    return true
+  }
+  if(pending) { runInMillis(VOLUME_RECALC_COALESCE_MS, 'recalculateVolumeStateCallback', [overwrite: true]) }
+}
+
+Long startupPercentile(List<Long> samples, Integer percentile) {
+  if(samples == null || samples.isEmpty()) { return 0L }
+  List<Long> sorted = new ArrayList<Long>(samples)
+  sorted.sort(false)
+  Integer index = Math.max(0, Math.min(sorted.size() - 1,
+      (Integer)Math.ceil((percentile / 100.0d) * sorted.size()) - 1))
+  return sorted[index]
+}
+
+void startupLogSummary(String token) {
+  Map session = playerStartupSessionSnapshot()
+  if(session == null || session.token?.toString() != token) { return }
+  List<Long> lagSamples = session.lagSamples instanceof List ? (List<Long>)session.lagSamples : []
+  Long maxLag = lagSamples.isEmpty() ? 0L : lagSamples.max() as Long
+  Map summary = [reason: session.reason, kind: session.kind,
+    totalMs: now() - ((session.startedAt ?: now()) as Long), stages: session.stageTimings ?: [:],
+    players: session.playerTimings ?: [:], lagSamples: lagSamples.size(), lagMaxMs: maxLag,
+    lagP50Ms: startupPercentile(lagSamples, 50), lagP90Ms: startupPercentile(lagSamples, 90),
+    backstops: session.backstops ?: 0, degradedPlayers: session.degradedPlayers ?: [],
+    skippedPlayers: session.skippedPlayers ?: [],
+    recalculateVolumeRuns: ((Map)session.counters).recalculateVolumeRuns ?: 0,
+    notifyCounts: ((Map)session.counters).notifyCounts ?: [:],
+    appExecutionMs: ((Map)session.counters).appExecutionMs ?: 0L]
+  logInfo("Deferred startup summary: ${JsonOutput.toJson(summary)}")
 }
 
 
@@ -2549,6 +3778,7 @@ void subscribeToGroupCommandRequests() {
 
 /** Publish announcement mode preferences; drivers read playback attributes when each command runs. */
 void refreshPlayerAnnouncementPolicySnapshots(Boolean force = false) {
+  if(isPlayerStartupMode()) { return }
   List<ChildDeviceWrapper> players = getCurrentPlayerDevices()
   Map<String, String> policySettings = [
     normal: getAnnouncementMode(false),
@@ -2567,6 +3797,7 @@ void refreshPlayerAnnouncementPolicySnapshots(Boolean force = false) {
 }
 
 void refreshPlayerAnnouncementPolicySnapshot(ChildDeviceWrapper player) {
+  if(isPlayerStartupMode()) { return }
   if(!player?.getDeviceNetworkId() || !player.getDataValue('id')) { return }
   updatePlayerPolicySnapshotValue(player, 'normalAnnouncementMode', getAnnouncementMode(false))
   updatePlayerPolicySnapshotValue(player, 'highPriorityAnnouncementMode', getAnnouncementMode(true))
@@ -2625,11 +3856,53 @@ Map buildPlayerDeviceData(Map playerInfo, Map<String, Map> secondaryInfoByDni) {
   return [values: values, remove: remove]
 }
 
+@Field static final String HAS_BATTERY_DEVICE_DATA_KEY = 'hasBattery'
+@Field static final Integer BATTERY_PROBE_TIMEOUT_SECONDS = 3
+
 /**
- * Create one player, or bring an existing one up to date. Returns true when a new device was created. The hub
- * runs the driver's initialization inside addChildDevice, which takes several seconds, so a request never
- * holds more than one player.
+ * Read whether a speaker runs on a battery from its local UPnP status page. Returns null when the speaker cannot
+ * be reached, so an unknown value is never recorded as mains power. Runs from scheduled app work only.
  */
+Boolean probePlayerHasBattery(String deviceIp, String upnpPort) {
+  if(!deviceIp) { return null }
+  String port = upnpPort ?: '1400'
+  Boolean hasBattery = null
+  try {
+    httpGet([uri: "http://${deviceIp}:${port}/status/batterystatus".toString(), timeout: BATTERY_PROBE_TIMEOUT_SECONDS]) { resp ->
+      if(resp.status == 200) { hasBattery = hasBatteryStatusData(resp.data) }
+    }
+  } catch(Exception e) {
+    logDebug("Could not read battery status from ${deviceIp}: ${e.message}")
+  }
+  return hasBattery
+}
+
+/** True when the battery status page reports a numeric level. */
+Boolean hasBatteryStatusData(Object responseData) {
+  if(responseData == null) { return false }
+  GPathResult root
+  if(responseData instanceof String) {
+    try { root = new XmlSlurper().parseText(responseData.toString()) }
+    catch(Exception e) { return false }
+  } else if(responseData instanceof GPathResult) {
+    root = (GPathResult)responseData
+  } else {
+    return false
+  }
+  GPathResult batteryStatus = (GPathResult)root.children().find { GPathResult node -> node.name() == 'LocalBatteryStatus' }
+  if(batteryStatus == null) { return false }
+  return batteryStatus.children().any { GPathResult node ->
+    if(node.name() != 'Data') { return false }
+    try {
+      Integer level = node.text()?.trim()?.toInteger()
+      return level != null && level >= 0 && level <= 100
+    } catch(Exception ignored) {
+      return false
+    }
+  }
+}
+
+/** Create or update one player. New devices and endpoint changes enter the paced startup sequencer. */
 Boolean provisionPlayerDevice(String dni, Map playerInfo, Map<String, Map> secondaryInfoByDni) {
   if(!dni || !(playerInfo instanceof Map)) { return false }
   Map desired = buildPlayerDeviceData(playerInfo, secondaryInfoByDni)
@@ -2641,6 +3914,11 @@ Boolean provisionPlayerDevice(String dni, Map playerInfo, Map<String, Map> secon
   }
   Boolean created = false
   ChildDeviceWrapper cd = app.getChildDevice(dni)
+  // ZGT eligibility comes from hasBattery, so it is known before the player exists or is first elected.
+  if(cd == null || !cd.getDataValue(HAS_BATTERY_DEVICE_DATA_KEY)) {
+    Boolean hasBattery = probePlayerHasBattery(values.deviceIp, values.upnpPort)
+    if(hasBattery != null) { values[HAS_BATTERY_DEVICE_DATA_KEY] = hasBattery.toString() }
+  }
   if(cd == null) {
     try {
       // The hub calls the driver's installed() before addChildDevice returns, and that initialization connects
@@ -2658,14 +3936,9 @@ Boolean provisionPlayerDevice(String dni, Map playerInfo, Map<String, Map> secon
   } else {
     applyProvisionedPlayerData(cd, desired)
   }
+  if(created) { enqueuePlayerStartupRequest(dni, 'newPlayer') }
   if(cd) { refreshPlayerAnnouncementPolicySnapshot(cd) }
   refreshGroupDeviceCoordinators()
-  // The driver's installed() deliberately does not initialize: the device is not committed until addChildDevice
-  // returns. With the handle in hand it is live, so bring the player up now.
-  if(created) {
-    try { cd.initialize() }
-    catch(Exception e) { logError("Could not initialize new player ${dni}: ${e.message}") }
-  }
   return created
 }
 
@@ -2692,6 +3965,7 @@ void applyProvisionedPlayerData(ChildDeviceWrapper cd, Map desired) {
   }
   if(changed.any { String key -> PLAYER_ENDPOINT_DATA_KEYS.contains(key) }) {
     cd.provisioningDataChanged(true)
+    enqueuePlayerStartupRequest(cd.getDeviceNetworkId()?.toString(), 'endpointChanged')
   } else if(changed.any { String key -> PLAYER_MEMBERSHIP_DATA_KEYS.contains(key) }) {
     cd.provisioningDataChanged(false)
   }
@@ -6639,6 +7913,7 @@ void setZgtPayload(Map<String, Object> payload) {
     }
     Map<String, Object> snapshot = [followersByCoordinator: followersByCoordinator, groupNamesById: groupNamesById]
     Boolean publish = false
+    Boolean membershipChanged = false
     Long zgtWaitStart = now()
     synchronized(appLock('zgt')) {
       noteLockWait('zgt', zgtWaitStart)
@@ -6659,10 +7934,31 @@ void setZgtPayload(Map<String, Object> payload) {
       Map<String, List<Map>> projection = buildZgtEventProjection(snapshot)
       if(!(previousSnapshot instanceof Map && previousSnapshot == snapshot && getStoredZgtEventsMap() == projection)) {
         atomicState[ZGT_PAYLOAD_STATE_KEY] = snapshot
-        storeUpnpTopology([sourceDni: 'elected-subscriber', eventsByGroupId: projection])
+        membershipChanged = storeUpnpTopology([sourceDni: 'elected-subscriber', eventsByGroupId: projection])
       }
     }
     if(publish) { runInMillis(1, 'publishZgtPlayerAttributes', [overwrite: true]) }
+    if(membershipChanged) { queueVolumeRecalculation([], [], true) }
+    if(publish && payload.requested != true) {
+      String token = null
+      Long revision = null
+      synchronized(appLock('startup')) {
+        Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+            ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+        Map zgtSession = session?.zgt instanceof Map ? (Map)session.zgt : [:]
+        if(session?.status == 'running' && session.stage == 'zgt' &&
+            zgtSession.candidateDni?.toString() == payload.sourceDni?.toString()) {
+          zgtSession.payloadCount = ((zgtSession.payloadCount ?: 0) as Integer) + 1
+          zgtSession.lastPayloadAt = now()
+          token = session.token?.toString()
+          revision = (zgtSession.revision ?: 0L) as Long
+        }
+      }
+      if(token) {
+        runInMillis(1, 'startupZgtPayloadCallback',
+            [data: [token: token, revision: revision], overwrite: false])
+      }
+    }
   }
 }
 
@@ -6810,7 +8106,7 @@ void publishZgtPlayerAttributes() {
       ]
       sendChildAttributeEvents(player, changedChildAttributes(player, attributes))
     }
-    publishZgtGroupAttributes(followers)
+    if(!isPlayerStartupMode()) { publishZgtGroupAttributes(followers) }
   }
 }
 
@@ -6920,17 +8216,15 @@ void processUpnpNotification(Map notification) {
 }
 
 /** Store a topology notification and schedule volume recalculation; writes no child. */
-void storeUpnpTopology(Map notification) {
+Boolean storeUpnpTopology(Map notification) {
   String sourceDni = notification?.sourceDni?.toString()
   Map<String, List<Map>> next = notification?.eventsByGroupId instanceof Map
       ? (Map<String, List<Map>>)notification.eventsByGroupId : [:]
-  if(!sourceDni) { return }
+  if(!sourceDni) { return false }
   Map<String, List<Map>> previous = getStoredZgtEventsMap()
   putZgtTopology(sourceDni, next)
   // Group membership changes move every derived group volume and mute value.
-  if(rosterMembershipByCoordinator(previous) != rosterMembershipByCoordinator(getStoredZgtEventsMap())) {
-    queueVolumeRecalculation([], [], true)
-  }
+  return rosterMembershipByCoordinator(previous) != rosterMembershipByCoordinator(getStoredZgtEventsMap())
 }
 
 void processUpnpTopologyNotification(Map notification) {
@@ -6938,7 +8232,8 @@ void processUpnpTopologyNotification(Map notification) {
   Map<String, List<Map>> next = notification?.eventsByGroupId instanceof Map
       ? (Map<String, List<Map>>)notification.eventsByGroupId : [:]
   if(!sourceDni) { return }
-  storeUpnpTopology(notification)
+  Boolean membershipChanged = storeUpnpTopology(notification)
+  if(membershipChanged) { queueVolumeRecalculation([], [], true) }
   next.each { String groupId, List<Map> events ->
     String coordinatorId = events.find { Map e -> e?.name?.toString() == 'groupCoordinatorId' }?.value?.toString()
     List<String> members = normalizeGroupPlayerIds(events.find { Map e -> e?.name?.toString() == 'groupPlayerIds' }?.value?.toString())
@@ -7481,6 +8776,7 @@ Map<String, Object> calculateGroupDeviceVolumeState(ChildDeviceWrapper groupDevi
  * callback carries no data and delivers whatever memory holds, which is why a replaceable job is valid here.
  */
 void queueVolumeRecalculation(Collection<String> playerIds, Collection<String> groupDnis, Boolean all) {
+  Boolean startupMode = isPlayerStartupMode()
   Boolean schedule = (Boolean)withMemoryMap(PENDING_VOLUME_RECALC_MEMORY_KEY) { Map<String, Map> pending ->
     Long nowMs = now()
     Map existing = pending['request']
@@ -7494,10 +8790,13 @@ void queueVolumeRecalculation(Collection<String> playerIds, Collection<String> g
     pending['request'] = request
     return !wasPending
   }
-  if(schedule) { runInMillis(VOLUME_RECALC_COALESCE_MS, 'recalculateVolumeStateCallback', [overwrite: true]) }
+  if(schedule && !startupMode) {
+    runInMillis(VOLUME_RECALC_COALESCE_MS, 'recalculateVolumeStateCallback', [overwrite: true])
+  }
 }
 
 void recalculateVolumeStateCallback(Map data = null) {
+  if(isPlayerStartupMode()) { return }
   Map claimed = (Map)withMemoryMap(PENDING_VOLUME_RECALC_MEMORY_KEY) { Map<String, Map> pending -> pending.remove('request') }
   if(claimed == null) { return }
   recalculateVolumeState(new ArrayList<String>((Set<String>)claimed.players), new ArrayList<String>((Set<String>)claimed.groups), claimed.all == true)
@@ -7508,6 +8807,7 @@ void recalculateVolumeStateCallback(Map data = null) {
  * recalculate group-device state. Only players and group devices touched by the change are published.
  */
 void recalculateVolumeState(Collection<String> changedPlayerIds, Collection<String> changedGroupDnis, Boolean all) {
+  recordStartupRecalculation()
   timedExecution('recalculateVolumeState') {
     applyPendingGroupRendering()
     Map context = buildVolumeCalculationContext()
@@ -8645,6 +9945,7 @@ void queueGroupDeviceState(String groupDni, Map attributes) {
   if(!groupDni || !attributes || attributes.isEmpty()) {
     return
   }
+  Boolean startupMode = isPlayerStartupMode()
   Boolean added = (Boolean)withMemoryMap(PENDING_GROUP_STATE_QUEUE_KEY) { Map<String, Map> pending ->
     Map<String, Object> groupState = pending[groupDni] instanceof Map ? (Map<String, Object>)pending[groupDni] : [:]
     attributes.each { String name, Object value ->
@@ -8654,7 +9955,7 @@ void queueGroupDeviceState(String groupDni, Map attributes) {
     pending[groupDni] = groupState
     return true
   }
-  if(!added) { return }
+  if(!added || startupMode) { return }
   // Re-arm on every enqueue; the drain claims whatever is pending when it runs.
   runInMillis(1000, 'drainGroupStateUpdates', [overwrite: true])
 }
@@ -8664,6 +9965,7 @@ void queueGroupDeviceState(String groupDni, Map attributes) {
  * Each event is attempted once; event publication has no retry queue.
  */
 void drainGroupStateUpdates() {
+  if(isPlayerStartupMode()) { return }
   timedExecution('drainGroupStateUpdates') {
     Map<String, Map<String, Object>> pending = (Map<String, Map<String, Object>>)withMemoryMap(PENDING_GROUP_STATE_QUEUE_KEY) { Map<String, Map> live ->
       Map<String, Map<String, Object>> claimed = new LinkedHashMap<String, Map<String, Object>>((Map<String, Map<String, Object>>)live)

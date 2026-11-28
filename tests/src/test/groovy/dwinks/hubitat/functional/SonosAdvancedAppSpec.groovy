@@ -6,6 +6,7 @@ import dwinks.hubitat.stubs.HubitatScriptHarness
 import dwinks.hubitat.stubs.ScriptLoader
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
+import groovy.util.XmlSlurper
 import hubitat.scheduling.AsyncResponse
 import org.apache.commons.lang3.StringEscapeUtils
 import spock.lang.Shared
@@ -52,7 +53,16 @@ class SonosAppPlayerDouble extends ChildDeviceWrapper {
   Map playlistsMap = [:]
   List<String> acknowledgedParentRequests = []
   List<String> refreshedPlaybackUpdates = []
+  List<Map> startupCalls = []
+  Boolean startupBusyValue = false
   Closure<Boolean> topologyApplyHook
+
+  void startupSubscribeZgt(String token) { startupCalls << [phase: 'zgt', token: token] }
+  void startupFullInit(String token) { startupCalls << [phase: 'full', token: token] }
+  void startupRefreshCatalogs(String token) { startupCalls << [phase: 'catalogs', token: token] }
+  Boolean startupBusy() { return startupBusyValue }
+  Boolean startupOwnsZgtValue = true
+  Boolean startupOwnsZgt() { return startupOwnsZgtValue }
 
   Map<String, Object> emittedAttributes() {
     return events.findAll { Map event -> event?.name != null }.collectEntries { Map event ->
@@ -224,7 +234,9 @@ class SonosAdvancedAppSpec extends Specification {
     'recalculateVolumeStateCallback', 'publishGroupRenderingCallback', 'deliverCatalogSnapshot',
     'deliverFavoritesCatalogSnapshot', 'deliverPlaylistsCatalogSnapshot',
     'processPlayerCommandRequest', 'processGroupCommandRequest', 'refreshPlayerPolicyCallback',
-    'completePlayerAudioClipCallback', 'dispatchNextPlayerAudioClipsCallback']
+    'completePlayerAudioClipCallback', 'dispatchNextPlayerAudioClipsCallback',
+    'startupSequencerCallback', 'startupLagProbe', 'startupZgtPayloadCallback', 'startupZgtTimeout',
+    'startupZgtQuietTimeout', 'startupPlayerAckTimeout', 'startupCatalogTimeout']
 
   /** Run the recorded runInMillis callbacks (and any they schedule) in submission order, as the hub would. */
   void runScheduledCallbacks(Collection<String> only = NEW_CALLBACKS) {
@@ -893,8 +905,47 @@ class SonosAdvancedAppSpec extends Specification {
     player.dataValues.groupCoordinatorId = coordinatorId
     player.dataValues.groupPlayerIds = playerIds
     player.dataValues.deviceIp = id == 'RINCON_COORD' ? '192.0.2.10' : '192.0.2.11'
+    player.dataValues.hasBattery = 'false'
     player.currentValues.transportStatus = 'stopped'
     player
+  }
+
+  Map installStartupClock(Long uptimeSeconds = 120L) {
+    Map clock = [millis: appScript.now(), uptime: uptimeSeconds]
+    appScript.metaClass.now = { -> clock.millis as Long }
+    appScript.metaClass.getHubUptimeSeconds = { -> clock.uptime as Long }
+    return clock
+  }
+
+  Map createStartupSession(String token, String stage, Collection<String> registeredDnis = []) {
+    Map session = appScript.newPlayerStartupSession('test', stage == 'settle')
+    Long startedAt = appScript.now()
+    session.token = token
+    session.stage = stage
+    session.status = 'running'
+    session.startedAt = startedAt
+    session.stageStartedAt = startedAt
+    session.stageTimings = [:]
+    session.forceElectionReset = false
+    session.electionResetDone = true
+    session.registered = [:]
+    session.participants = new ArrayList<String>(registeredDnis ?: [])
+    session.expectedDnis = []
+    session.collectStartedAt = stage == 'collect' ? startedAt : null
+    session.collectQuietAt = stage == 'collect' ? startedAt : null
+    session.collectCapAt = stage == 'collect' ? startedAt + appScript.STARTUP_COLLECT_CAP_MS : null
+    session.collectCapJobAt = null
+    session.lowLagCount = 0
+    session.lowLagReady = false
+    session.lagWaitStartedAt = startedAt
+    session.lagSamples = []
+    session.lagBackstops = 0
+    session.backstops = 0
+    session.registered = ((Collection<String>)(registeredDnis ?: [])).collectEntries { String dni ->
+      [(dni): [reason: 'test', status: 'queued', requestedAt: startedAt, registeredAt: startedAt, acks: [:]]]
+    }
+    appScript.appMemory().put(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY, session)
+    return session
   }
 
   Map request(String command, Map args = [:], Integer sequence = 1) {
@@ -4171,7 +4222,7 @@ class SonosAdvancedAppSpec extends Specification {
     !appScript.scheduled.any { List item -> item[1] in ['runSecondaryConfiguration', 'retryProvisionedDeviceConfiguration'] }
   }
 
-  def "a new player is initialized by the app after addChildDevice returns, not inside installed()"() {
+  def "a new player is queued by the app after addChildDevice returns, not initialized inline"() {
     given:
     RecordingPlayerDevice created = new RecordingPlayerDevice(deviceNetworkId: '542A1B671954')
     appScript.metaClass.addChildDevice = { String ns, String type, String dni, Map props ->
@@ -4185,7 +4236,8 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.provisionPlayerDevice('542A1B671954', player, [:])
 
     then:
-    created.initializeCalls == 1
+    created.initializeCalls == 0
+    appScript.appMemoryMap(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY).registered[created.deviceNetworkId].reason == 'newPlayer'
   }
 
   def "a player without an id or address is not created"() {
@@ -4231,7 +4283,7 @@ class SonosAdvancedAppSpec extends Specification {
     existing.provisioningCalls.isEmpty()
   }
 
-  def "a changed speaker address reconnects the player and a changed companion only reconciles its children"() {
+  def "a changed speaker address queues sequenced setup and a changed companion only reconciles its children"() {
     given:
     RecordingPlayerDevice existing = new RecordingPlayerDevice(deviceNetworkId: '542A1B671954')
     existing.dataValues.putAll(id: 'RINCON_542A1B67195401400', name: "Kids' Room", deviceIp: '192.168.1.34', upnpPort: '1400',
@@ -4256,6 +4308,8 @@ class SonosAdvancedAppSpec extends Specification {
     then:
     existing.provisioningCalls == [true]
     existing.dataValues.deviceIp == '192.168.1.50'
+    ((Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY))
+      .registered[existing.deviceNetworkId].reason == 'endpointChanged'
 
     when: 'the partner leaves'
     existing.provisioningCalls.clear()
@@ -4723,6 +4777,8 @@ class SonosAdvancedAppSpec extends Specification {
 
     when:
     appScript.systemStartHandler()
+    Map startup = (Map)appScript.appMemoryMap(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+    appScript.startupSequencerCallback([token: startup.token, action: 'start'])
 
     then:
     appScript.atomicState.readyForZgt == null
@@ -4770,6 +4826,612 @@ class SonosAdvancedAppSpec extends Specification {
     outcome.previousDni == coordinator.deviceNetworkId
     appScript.atomicState.readyForZgt.dni == follower.deviceNetworkId
     (appScript.atomicState.readyForZgt.electedAt as Long) > staleAt
+  }
+
+  def "startup child entries store requests and acknowledgements then defer progression"() {
+    when:
+    appScript.playerInitRequested(coordinator.deviceNetworkId, 'firstSinceLoad')
+    Map session = (Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+    String token = session.token.toString()
+
+    then:
+    appScript.playerStartupStatus(coordinator.deviceNetworkId) == 'queued'
+    appScript.playerStartupStatus(extra.deviceNetworkId) == 'unknown'
+    session.registered[coordinator.deviceNetworkId].reason == 'firstSinceLoad'
+    appScript.scheduled.any { List job -> job[1] == 'startupSequencerCallback' && job[2].overwrite == false }
+    coordinator.events.isEmpty()
+
+    when: 'an acknowledgement from an older session arrives'
+    appScript.playerStartupPhaseComplete(coordinator.deviceNetworkId, 'full', 'stale-token', false)
+
+    then:
+    !session.registered[coordinator.deviceNetworkId].acks.containsKey('full')
+
+    when: 'the current acknowledgement is stored and a repeated manual Initialize is dropped'
+    appScript.scheduled.clear()
+    appScript.playerStartupPhaseComplete(coordinator.deviceNetworkId, 'full', token, true)
+    appScript.playerInitRequested(coordinator.deviceNetworkId, 'manual')
+
+    then:
+    session.registered[coordinator.deviceNetworkId].acks.full.degraded
+    appScript.scheduled.count { List job -> job[1] == 'startupSequencerCallback' } == 1
+    appScript.logs.any { String line -> line.startsWith('WARN') && line.contains('Dropping manual Initialize') }
+    coordinator.events.isEmpty()
+
+    when:
+    session.registered[coordinator.deviceNetworkId].status = 'active'
+    String active = appScript.playerStartupStatus(coordinator.deviceNetworkId)
+    session.registered[coordinator.deviceNetworkId].status = 'done'
+    String done = appScript.playerStartupStatus(coordinator.deviceNetworkId)
+
+    then:
+    active == 'active'
+    done == 'done'
+  }
+
+  def "Settle waits for uptime and two low-lag probes, with a sixty-second backstop"() {
+    given:
+    Map clock = installStartupClock(59L)
+    Map session = createStartupSession('settle-token', 'settle')
+    session.lagWaitStartedAt = clock.millis
+
+    when:
+    appScript.startupLagProbe([token: 'settle-token', scheduledAt: clock.millis])
+    clock.millis += 1000L
+    appScript.startupLagProbe([token: 'settle-token', scheduledAt: clock.millis])
+
+    then:
+    session.lowLagCount == 2
+    !session.lowLagReady
+    session.lagSamples == [0L, 0L]
+
+    when: 'the hub passes the minimum uptime'
+    clock.uptime = 60L
+    clock.millis += 1000L
+    appScript.startupLagProbe([token: 'settle-token', scheduledAt: clock.millis])
+    appScript.startupSequencerCallback([token: 'settle-token', action: 'lagReady'])
+
+    then:
+    session.stage == 'collect'
+    !session.lowLagReady
+    session.lagSamples == [0L, 0L, 0L]
+
+    when: 'a later lag wait reaches its hard limit'
+    session = createStartupSession('backstop-token', 'settle')
+    session.lagWaitStartedAt = clock.millis - appScript.STARTUP_LAG_BACKSTOP_MS
+    appScript.startupLagProbe([token: 'backstop-token', scheduledAt: clock.millis - 300L])
+    appScript.startupSequencerCallback([token: 'backstop-token', action: 'lagReady'])
+
+    then:
+    session.lagBackstops == 1
+    session.backstops == 1
+    session.stage == 'collect'
+  }
+
+  def "Collect advances after all players register, the quiet window or the fifteen-second cap"() {
+    given:
+    Map clock = installStartupClock()
+    appScript.playerInitRequested(coordinator.deviceNetworkId, 'firstSinceLoad')
+    Map session = (Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+    String token = session.token.toString()
+
+    when: 'the first request arms both bounded windows'
+    appScript.startupCollectPlayers(token, 'request')
+
+    then:
+    session.stage == 'collect'
+    appScript.scheduled.any { List job -> job[1] == 'startupSequencerCallback' && job[2].data.action == 'collectQuiet' }
+    appScript.scheduled.any { List job -> job[1] == 'startupSequencerCallback' && job[2].data.action == 'collectCap' }
+
+    when: 'the quiet window expires without another check-in'
+    clock.millis += appScript.STARTUP_SHORT_COLLECT_QUIET_MS
+    appScript.startupCollectPlayers(token, 'collectQuiet')
+
+    then:
+    session.stage == 'elect'
+    session.participants == [coordinator.deviceNetworkId]
+
+    when: 'the hard cap advances a separate session and records the backstop'
+    session = createStartupSession('collect-cap-token', 'collect', [coordinator.deviceNetworkId])
+    session.collectStartedAt = clock.millis - appScript.STARTUP_COLLECT_CAP_MS
+    session.collectCapAt = clock.millis
+    session.collectQuietAt = clock.millis - appScript.STARTUP_COLLECT_CAP_MS
+    session.collectCapJobAt = session.collectCapAt
+    appScript.startupCollectPlayers('collect-cap-token', 'collectCap')
+
+    then:
+    session.stage == 'elect'
+    session.backstops == 1
+    session.participants == [coordinator.deviceNetworkId]
+  }
+
+  def "startup election considers only checked-in mains-powered players and keeps a live short-session owner"() {
+    given:
+    installStartupClock()
+    clearZgtElection()
+    follower.dataValues.hasBattery = 'true'
+    Map session = createStartupSession('boot-election-token', 'elect', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    session.kind = 'boot'
+    session.participants = [coordinator.deviceNetworkId, follower.deviceNetworkId]
+
+    when:
+    appScript.startupRunElection('boot-election-token')
+
+    then:
+    appScript.atomicState.readyForZgt.dni == coordinator.deviceNetworkId
+    session.zgt.candidates == [coordinator.deviceNetworkId]
+    coordinator.startupCalls == [[phase: 'zgt', token: 'boot-election-token']]
+
+    when: 'a short request arrives while that elected owner is still alive'
+    Long existingRevision = appScript.atomicState.readyForZgt.electedAt as Long
+    session = createStartupSession('short-election-token', 'elect', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    session.kind = 'short'
+    session.participants = [coordinator.deviceNetworkId, follower.deviceNetworkId]
+    appScript.startupRunElection('short-election-token')
+
+    then:
+    appScript.atomicState.readyForZgt.electedAt == existingRevision
+    session.ownerDni == coordinator.deviceNetworkId
+    coordinator.startupCalls == [[phase: 'zgt', token: 'boot-election-token']]
+    session.zgt.skippedElection
+    session.stage == 'playerLag'
+    session.playerQueue == [coordinator.deviceNetworkId, follower.deviceNetworkId]
+  }
+
+  def "ZGT quiet time debounces every payload and two failed owners let startup continue"() {
+    given:
+    Map clock = installStartupClock()
+    Map session = createStartupSession('zgt-quiet-token', 'zgt', [coordinator.deviceNetworkId])
+    session.ownerDni = coordinator.deviceNetworkId
+    session.zgt.candidateDni = coordinator.deviceNetworkId
+    session.zgt.revision = 100L
+    session.zgt.payloadCount = 1
+    session.zgt.lastPayloadAt = clock.millis
+
+    when:
+    appScript.startupZgtPayloadCallback([token: 'zgt-quiet-token', revision: 100L])
+    clock.millis += 2000L
+    session.zgt.payloadCount = 2
+    session.zgt.lastPayloadAt = clock.millis
+    appScript.startupZgtPayloadCallback([token: 'zgt-quiet-token', revision: 100L])
+    appScript.startupZgtQuietTimeout([token: 'zgt-quiet-token', revision: 100L])
+
+    then:
+    appScript.scheduled.findAll { List job -> job[1] == 'startupZgtQuietTimeout' }.every { List job -> job[2].overwrite == true }
+    session.stage == 'zgt'
+
+    when:
+    clock.millis += appScript.STARTUP_ZGT_QUIET_MS
+    appScript.startupZgtQuietTimeout([token: 'zgt-quiet-token', revision: 100L])
+
+    then:
+    session.zgt.quiet
+    session.zgt.available
+    session.stage == 'playerLag'
+
+    when: 'each of two candidates fails to deliver a ZGT payload'
+    session = createStartupSession('zgt-failure-token', 'zgt', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    session.ownerDni = coordinator.deviceNetworkId
+    session.zgt.candidateDni = coordinator.deviceNetworkId
+    session.zgt.revision = 200L
+    session.zgt.candidates = [coordinator.deviceNetworkId, follower.deviceNetworkId]
+    session.zgt.tried = [coordinator.deviceNetworkId]
+    appScript.atomicState.readyForZgt = [dni: coordinator.deviceNetworkId, electedAt: 200L, deviceIp: null, lastPayloadAt: null]
+    appScript.startupFailZgtCandidate('zgt-failure-token', 200L, 'test timeout')
+    Map afterFirst = appScript.playerStartupSessionSnapshot()
+    appScript.startupFailZgtCandidate('zgt-failure-token', afterFirst.zgt.revision as Long, 'test timeout')
+
+    then:
+    session.zgt.failures == 2
+    session.zgt.available == false
+    session.stage == 'playerLag'
+    appScript.logs.any { String line -> line.startsWith('WARN') && line.contains('Continuing deferred player startup without ZGT') }
+  }
+
+  def "players are sequenced owner then coordinators then followers and absent ZGT members are skipped"() {
+    given:
+    installStartupClock()
+    extra.dataValues.groupCoordinatorId = 'RINCON_EXTRA'
+    Map session = createStartupSession('order-token', 'zgt', [coordinator.deviceNetworkId, follower.deviceNetworkId, extra.deviceNetworkId])
+    session.ownerDni = coordinator.deviceNetworkId
+    session.zgt.available = true
+    session.zgt.payloadCount = 1
+    appScript.atomicState[appScript.ZGT_PAYLOAD_STATE_KEY] = [followersByCoordinator: [
+      RINCON_COORD: ['RINCON_FOLLOW'], RINCON_EXTRA: []]]
+
+    when:
+    appScript.startupBeginPlayerSequence('order-token', true)
+
+    then:
+    session.playerQueue == [coordinator.deviceNetworkId, extra.deviceNetworkId, follower.deviceNetworkId]
+    session.skippedPlayers.isEmpty()
+
+    when: 'a fresh topology omits one checked-in player'
+    session = createStartupSession('skip-token', 'zgt', [coordinator.deviceNetworkId, follower.deviceNetworkId, extra.deviceNetworkId])
+    session.ownerDni = coordinator.deviceNetworkId
+    session.zgt.available = true
+    session.zgt.payloadCount = 1
+    appScript.atomicState[appScript.ZGT_PAYLOAD_STATE_KEY] = [followersByCoordinator: [RINCON_COORD: ['RINCON_FOLLOW']]]
+    appScript.startupBeginPlayerSequence('skip-token', true)
+
+    then:
+    session.playerQueue == [coordinator.deviceNetworkId, follower.deviceNetworkId]
+    session.skippedPlayers == [extra.deviceNetworkId]
+    session.registered[extra.deviceNetworkId].status == 'skipped'
+  }
+
+  def "a player remains current while busy until the ninety-second limit, then degrades without overlap"() {
+    given:
+    Map clock = installStartupClock()
+    Map session = createStartupSession('busy-token', 'player', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    session.playerQueue = [coordinator.deviceNetworkId, follower.deviceNetworkId]
+    session.playerIndex = 0
+    session.currentDni = coordinator.deviceNetworkId
+    session.registered[coordinator.deviceNetworkId].status = 'active'
+    session.playerWaitStartedAt = clock.millis
+    session.playerHardLimitAt = clock.millis + appScript.STARTUP_PLAYER_HARD_LIMIT_MS
+    coordinator.startupBusyValue = true
+
+    when:
+    clock.millis += appScript.STARTUP_PLAYER_ACK_TIMEOUT_MS
+    appScript.startupPlayerAckTimeout([token: 'busy-token', dni: coordinator.deviceNetworkId])
+
+    then:
+    session.stage == 'player'
+    session.currentDni == coordinator.deviceNetworkId
+    appScript.scheduled.any { List job -> job[1] == 'startupPlayerAckTimeout' && job[2].overwrite == true }
+    !follower.startupCalls.any { Map call -> call.phase == 'full' }
+
+    when: 'the hard deadline expires while the first player still reports busy'
+    clock.millis += appScript.STARTUP_PLAYER_HARD_LIMIT_MS - appScript.STARTUP_PLAYER_ACK_TIMEOUT_MS
+    appScript.startupPlayerAckTimeout([token: 'busy-token', dni: coordinator.deviceNetworkId])
+
+    then:
+    session.stage == 'playerLag'
+    session.currentDni == null
+    session.playerIndex == 1
+    session.degradedPlayers == [coordinator.deviceNetworkId]
+    !follower.startupCalls.any { Map call -> call.phase == 'full' }
+  }
+
+  def "catalog startup waits for the owner acknowledgement and has a thirty-second timeout"() {
+    given:
+    Map clock = installStartupClock()
+    Map session = createStartupSession('catalog-ack-token', 'players', [coordinator.deviceNetworkId])
+    session.ownerDni = coordinator.deviceNetworkId
+    session.zgt.available = true
+
+    when:
+    appScript.startupStartCatalogs('catalog-ack-token')
+
+    then:
+    session.stage == 'catalogs'
+    session.catalogRequestSent
+    coordinator.startupCalls.last() == [phase: 'catalogs', token: 'catalog-ack-token']
+    appScript.scheduled.any { List job -> job[1] == 'startupCatalogTimeout' }
+
+    when: 'the owner reports that its asynchronous catalog work finished'
+    appScript.playerStartupPhaseComplete(coordinator.deviceNetworkId, 'catalogs', 'catalog-ack-token', false)
+    appScript.startupSequencerCallback([token: 'catalog-ack-token', action: 'ack'])
+
+    then:
+    session.stage == 'opening'
+    appScript.scheduled.any { List job -> job[1] == 'startupSequencerCallback' && job[2].data.action == 'open' }
+
+    when: 'a separate owner never acknowledges and the timeout expires'
+    session = createStartupSession('catalog-timeout-token', 'players', [coordinator.deviceNetworkId])
+    session.ownerDni = coordinator.deviceNetworkId
+    session.zgt.available = true
+    appScript.startupStartCatalogs('catalog-timeout-token')
+    clock.millis += appScript.STARTUP_CATALOG_TIMEOUT_MS
+    appScript.startupCatalogTimeout([token: 'catalog-timeout-token'])
+
+    then:
+    session.stage == 'opening'
+    appScript.logs.any { String line -> line.startsWith('WARN') && line.contains('Catalog startup timed out') }
+  }
+
+  def "startup Open runs one consolidated volume pass and releases group publishing and policies"() {
+    given:
+    installStartupClock()
+    Map session = createStartupSession('open-token', 'players', [])
+    List<Map> recalculations = []
+    coordinator.dataValues.remove('normalAnnouncementMode')
+    coordinator.dataValues.remove('highPriorityAnnouncementMode')
+    follower.dataValues.remove('normalAnnouncementMode')
+    follower.dataValues.remove('highPriorityAnnouncementMode')
+    appScript.metaClass.recalculateVolumeState = { Collection<String> players, Collection<String> groups, Boolean all ->
+      recalculations << [players: new ArrayList(players), groups: new ArrayList(groups), all: all]
+      appScript.recordStartupRecalculation()
+    }
+
+    when:
+    appScript.queueVolumeRecalculation([coordinator.deviceNetworkId], [group.deviceNetworkId], false)
+    appScript.queueGroupDeviceState(group.deviceNetworkId, [volume: 44])
+    appScript.refreshPlayerAnnouncementPolicySnapshots(true)
+    appScript.recalculateVolumeStateCallback()
+
+    then:
+    appScript.isPlayerStartupMode()
+    recalculations.isEmpty()
+    coordinator.dataValues.normalAnnouncementMode == null
+    follower.dataValues.normalAnnouncementMode == null
+    appScript.appMemoryMap(appScript.PENDING_VOLUME_RECALC_MEMORY_KEY).containsKey('request')
+    appScript.appMemoryMap(appScript.PENDING_GROUP_STATE_QUEUE_KEY)[group.deviceNetworkId].volume == 44
+    !appScript.scheduled.any { List job -> job[1] in ['recalculateVolumeStateCallback', 'drainGroupStateUpdates'] }
+
+    when:
+    session.stage = 'opening'
+    appScript.startupOpenSession('open-token')
+
+    then:
+    !appScript.isPlayerStartupMode()
+    recalculations == [[players: [], groups: [], all: true]]
+    coordinator.dataValues.normalAnnouncementMode != null
+    follower.dataValues.normalAnnouncementMode != null
+    appScript.appMemoryMap(appScript.PENDING_VOLUME_RECALC_MEMORY_KEY).isEmpty()
+    appScript.scheduled.count { List job -> job[1] == 'drainGroupStateUpdates' } == 1
+    appScript.logs.any { String line -> line.startsWith('INFO') && line.contains('Deferred startup summary') }
+  }
+
+  def "a player that checks in after Collect joins the running queue or a follow-up session"() {
+    given:
+    installStartupClock()
+    Map session = createStartupSession('late-token', 'player', [coordinator.deviceNetworkId])
+    session.playerQueue = [coordinator.deviceNetworkId]
+    session.playerQueueBuilt = true
+    session.playerIndex = 0
+    session.currentDni = coordinator.deviceNetworkId
+
+    when:
+    appScript.playerInitRequested(follower.deviceNetworkId, 'firstSinceLoad')
+
+    then:
+    session.playerQueue == [coordinator.deviceNetworkId, follower.deviceNetworkId]
+    session.participants.contains(follower.deviceNetworkId)
+    appScript.playerStartupStatus(follower.deviceNetworkId) == 'queued'
+
+    when: 'a check-in during Catalogs misses the queue and Open hands it on'
+    appScript.scheduled.clear()
+    appScript.metaClass.recalculateVolumeState = { Collection<String> p, Collection<String> g, Boolean all -> }
+    session = createStartupSession('late-catalog-token', 'catalogs', [coordinator.deviceNetworkId])
+    session.playerQueueBuilt = true
+    session.registered[coordinator.deviceNetworkId].status = 'done'
+    appScript.playerInitRequested(extra.deviceNetworkId, 'firstSinceLoad')
+    session.stage = 'opening'
+    appScript.startupOpenSession('late-catalog-token')
+    Map followUp = (Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+
+    then:
+    session.status == 'done'
+    followUp.token != 'late-catalog-token'
+    followUp.status == 'running'
+    followUp.stage == 'collect'
+    followUp.registered.keySet() as List == [extra.deviceNetworkId]
+    appScript.playerStartupStatus(extra.deviceNetworkId) == 'queued'
+    appScript.playerStartupStatus(coordinator.deviceNetworkId) == 'unknown'
+    appScript.scheduled.any { List job -> job[1] == 'startupSequencerCallback' && job[2].data.token == followUp.token }
+    appScript.logs.any { String line -> line.startsWith('INFO') && line.contains('Deferred startup summary') }
+  }
+
+  def "a finished session reports done only for players it actually finished"() {
+    given:
+    installStartupClock()
+    Map session = createStartupSession('finished-token', 'open', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    session.status = 'done'
+    session.registered[coordinator.deviceNetworkId].status = 'done'
+
+    expect:
+    appScript.playerStartupStatus(coordinator.deviceNetworkId) == 'done'
+    appScript.playerStartupStatus(follower.deviceNetworkId) == 'unknown'
+  }
+
+  def "a short session with no check-ins still reaches the end of Collect"() {
+    given:
+    Map clock = installStartupClock()
+    appScript.appMemory().remove(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+
+    when:
+    appScript.beginPlayerStartupSession('appInitialize', false)
+    Map session = (Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+    appScript.startupSequencerCallback([token: session.token, action: 'start'])
+
+    then:
+    session.stage == 'collect'
+    session.registered.isEmpty()
+    appScript.scheduled.any { List job -> job[1] == 'startupSequencerCallback' && job[2].data.action == 'collectQuiet' }
+    appScript.scheduled.any { List job -> job[1] == 'startupSequencerCallback' && job[2].data.action == 'collectCap' }
+
+    when:
+    clock.millis += appScript.STARTUP_SHORT_COLLECT_QUIET_MS
+    appScript.startupSequencerCallback([token: session.token, action: 'collectQuiet'])
+
+    then:
+    session.stage == 'elect'
+  }
+
+  def "a recurring lag probe that runs on time measures no lag"() {
+    given:
+    Map clock = installStartupClock()
+    Map session = createStartupSession('lag-token', 'playerLag')
+
+    when:
+    appScript.startupLagProbe([token: 'lag-token', scheduledAt: clock.millis])
+    Map next = (Map)appScript.scheduled.findAll { List job -> job[1] == 'startupLagProbe' }.last()[2].data
+
+    then:
+    next.scheduledAt == clock.millis + appScript.STARTUP_LAG_SAMPLE_INTERVAL_MS
+    !session.lowLagReady
+
+    when: 'the delayed probe fires 10 ms after it was due'
+    clock.millis += appScript.STARTUP_LAG_SAMPLE_INTERVAL_MS + 10L
+    appScript.startupLagProbe(next)
+
+    then:
+    session.lagSamples == [0L, 10L]
+    session.lowLagReady
+    session.lagBackstops == 0
+  }
+
+  def "a persisted owner that lost its live subscription to a driver reload is elected again"() {
+    given:
+    installStartupClock()
+    clearZgtElection()
+    follower.dataValues.hasBattery = 'true'
+    Map boot = createStartupSession('boot-owner-token', 'elect', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    boot.kind = 'boot'
+    appScript.startupRunElection('boot-owner-token')
+    Long previousRevision = appScript.atomicState.readyForZgt.electedAt as Long
+
+    when:
+    coordinator.startupOwnsZgtValue = false
+    Map session = createStartupSession('reload-owner-token', 'elect', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    session.kind = 'short'
+    appScript.startupRunElection('reload-owner-token')
+
+    then:
+    !session.zgt.skippedElection
+    (appScript.atomicState.readyForZgt.electedAt as Long) > previousRevision
+    coordinator.startupCalls.last() == [phase: 'zgt', token: 'reload-owner-token']
+    session.stage == 'zgt'
+  }
+
+  def "election reads a missing battery value before choosing candidates"() {
+    given:
+    installStartupClock()
+    clearZgtElection()
+    coordinator.dataValues.remove('hasBattery')
+    follower.dataValues.hasBattery = 'true'
+    List<String> probed = []
+    appScript.metaClass.probePlayerHasBattery = { String ip, String port -> probed << ip; return false }
+    Map session = createStartupSession('battery-token', 'elect', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    session.kind = 'boot'
+
+    when:
+    appScript.startupRunElection('battery-token')
+
+    then:
+    probed.size() == 1
+    coordinator.dataValues.hasBattery == 'false'
+    session.zgt.candidates == [coordinator.deviceNetworkId]
+  }
+
+  def "a new player is created with its battery capability already in its data"() {
+    given:
+    List<List<String>> probes = []
+    appScript.metaClass.probePlayerHasBattery = { String ip, String port -> probes << [ip, port]; return result }
+    Map player = [id: 'RINCON_542A1B67195401400', name: "Kids' Room", deviceIp: '192.168.1.34', upnpPort: 1400]
+
+    when:
+    appScript.provisionPlayerDevice('542A1B671954', player, [:])
+    Map props = appScript.addedChildProperties.last()
+
+    then:
+    probes == [['192.168.1.34', '1400']]
+    props.data.hasBattery == expected
+
+    where:
+    result | expected
+    false  | 'false'
+    true   | 'true'
+    null   | null
+  }
+
+  def "battery status needs a numeric level and the probe reads the speaker's status page"() {
+    expect:
+    !appScript.hasBatteryStatusData(new XmlSlurper().parseText('<ZPSupportInfo><LocalBatteryStatus/></ZPSupportInfo>'))
+    !appScript.hasBatteryStatusData(new XmlSlurper().parseText('<ZPSupportInfo><LocalBatteryStatus><Data name="Level">unknown</Data></LocalBatteryStatus></ZPSupportInfo>'))
+    appScript.hasBatteryStatusData(new XmlSlurper().parseText('<ZPSupportInfo><LocalBatteryStatus><Data name="Level">87</Data></LocalBatteryStatus></ZPSupportInfo>'))
+    !appScript.hasBatteryStatusData(new XmlSlurper().parseText('<ZPSupportInfo></ZPSupportInfo>'))
+
+    when:
+    Map requested = [:]
+    appScript.metaClass.httpGet = { Map params, Closure callback ->
+      requested.putAll(params)
+      callback.call([status: 200, data: new XmlSlurper().parseText(
+          '<ZPSupportInfo><LocalBatteryStatus><Data name="Level">100</Data></LocalBatteryStatus></ZPSupportInfo>')])
+    }
+
+    then:
+    appScript.probePlayerHasBattery('192.168.1.50', null) == true
+    requested.uri == 'http://192.168.1.50:1400/status/batterystatus'
+    requested.timeout == appScript.BATTERY_PROBE_TIMEOUT_SECONDS
+
+    when:
+    appScript.metaClass.httpGet = { Map params, Closure callback -> throw new IOException('unreachable') }
+
+    then:
+    appScript.probePlayerHasBattery('192.168.1.50', '1400') == null
+  }
+
+  def "a ZGT timeout and a degraded ack for one candidate fail it once"() {
+    given:
+    installStartupClock()
+    Map session = createStartupSession('zgt-race-token', 'zgt',
+        [coordinator.deviceNetworkId, follower.deviceNetworkId, extra.deviceNetworkId])
+    session.ownerDni = coordinator.deviceNetworkId
+    session.zgt.candidateDni = coordinator.deviceNetworkId
+    session.zgt.revision = 300L
+    session.zgt.candidates = [coordinator.deviceNetworkId, follower.deviceNetworkId, extra.deviceNetworkId]
+    session.zgt.tried = [coordinator.deviceNetworkId]
+    appScript.atomicState.readyForZgt = [dni: coordinator.deviceNetworkId, electedAt: 300L, deviceIp: null, lastPayloadAt: null]
+
+    when:
+    appScript.startupFailZgtCandidate('zgt-race-token', 300L, 'no ZGT payload within 20 seconds')
+    appScript.startupFailZgtCandidate('zgt-race-token', 300L, 'ZGT subscription phase failed')
+
+    then:
+    session.zgt.failures == 1
+    session.zgt.candidateDni == follower.deviceNetworkId
+    follower.startupCalls.count { Map call -> call.phase == 'zgt' } == 1
+    !extra.startupCalls.any { Map call -> call.phase == 'zgt' }
+    appScript.scheduled.any { List job -> job[1] == 'startupZgtTimeout' && job[2].data.revision == session.zgt.revision }
+  }
+
+  def "a full ack and its timeout finish one player once without skipping the next"() {
+    given:
+    installStartupClock()
+    Map session = createStartupSession('finish-token', 'player', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    session.playerQueue = [coordinator.deviceNetworkId, follower.deviceNetworkId]
+    session.playerQueueBuilt = true
+    session.playerIndex = 0
+    session.currentDni = coordinator.deviceNetworkId
+
+    when:
+    appScript.startupFinishCurrentPlayer('finish-token', coordinator.deviceNetworkId, false, 'full phase acknowledgement')
+    appScript.startupFinishCurrentPlayer('finish-token', coordinator.deviceNetworkId, true, 'no phase acknowledgement')
+
+    then:
+    session.playerIndex == 1
+    session.registered[coordinator.deviceNetworkId].status == 'done'
+    session.degradedPlayers.isEmpty()
+    session.stage == 'playerLag'
+    session.registered[follower.deviceNetworkId].status == 'queued'
+  }
+
+  def "volume work queued during the consolidated pass is scheduled once Open completes"() {
+    given:
+    installStartupClock()
+    createStartupSession('handoff-token', 'opening', [])
+    List<Boolean> passes = []
+    appScript.metaClass.recalculateVolumeState = { Collection<String> p, Collection<String> g, Boolean all ->
+      passes << all
+      if(passes.size() == 1) { appScript.queueVolumeRecalculation(['RINCON_COORD'], [], false) }
+    }
+
+    when:
+    appScript.startupOpenSession('handoff-token')
+
+    then:
+    !appScript.isPlayerStartupMode()
+    appScript.scheduled.count { List job -> job[1] == 'recalculateVolumeStateCallback' } == 1
+
+    when:
+    appScript.recalculateVolumeStateCallback()
+
+    then:
+    passes == [true, false]
+    appScript.appMemoryMap(appScript.PENDING_VOLUME_RECALC_MEMORY_KEY).isEmpty()
   }
 
   def "slow execution threshold is exclusive and logs a WARN naming the method"() {
