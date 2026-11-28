@@ -2703,7 +2703,7 @@ Boolean reportSlowExecution(String name, Long startedAt, Long thresholdMs = SLOW
   Long elapsed = now() - startedAt
   logExecutionTimer(name, elapsed)
   if(!isSlowExecution(elapsed, thresholdMs)) { return false }
-  logWarn("Slow execution: ${name} took ${elapsed} ms (threshold ${thresholdMs} ms)")
+  if(executionTimersEnabled()) { logWarn("Slow execution: ${name} took ${elapsed} ms (threshold ${thresholdMs} ms)") }
   return true
 }
 

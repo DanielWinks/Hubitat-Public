@@ -6072,6 +6072,7 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.isSlowExecution(51L, 50L)
 
     when:
+    appScript.settings = [logExecutionTimers: true]
     appScript.logs.clear()
     Boolean fast = appScript.reportSlowExecution('fastMethod', appScript.now())
     Boolean slow = appScript.reportSlowExecution('slowMethod', appScript.now() - 1500L)
@@ -6085,12 +6086,13 @@ class SonosAdvancedAppSpec extends Specification {
 
   def "timedExecution returns the body's value and reports a slow body"() {
     when:
+    appScript.settings = [logExecutionTimers: true]
     appScript.logs.clear()
     Object value = appScript.timedExecution('quick') { 42 }
 
     then:
     value == 42
-    appScript.logs.isEmpty()
+    !appScript.logs.any { String line -> line.startsWith('WARN') }
 
     when:
     Object slowValue = appScript.timedExecution('sleeper') { Thread.sleep(1100); 'done' }
@@ -6102,6 +6104,7 @@ class SonosAdvancedAppSpec extends Specification {
 
   def "a lock wait over the threshold is logged separately, naming the lock"() {
     when:
+    appScript.settings = [logExecutionTimers: true]
     appScript.logs.clear()
     appScript.noteLockWait('zgt', appScript.now())
     appScript.noteLockWait('zgt', appScript.now() - 2000L)
@@ -6110,9 +6113,23 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.logs.count { String line -> line.startsWith('WARN') && line.contains('Slow lock wait') && line.contains('zgt') } == 1
   }
 
+  def "slow-execution and lock-wait warnings are hidden while Log execution timers is off"() {
+    given:
+    appScript.settings = [logLevel: 'info', logExecutionTimers: false]
+    appScript.logs.clear()
+
+    when:
+    Boolean slow = appScript.reportSlowExecution('quietMethod', appScript.now() - 5000L)
+    appScript.noteLockWait('zgt', appScript.now() - 5000L)
+
+    then:
+    slow
+    appScript.logs.isEmpty()
+  }
+
   def "slow-execution warnings follow the log level"() {
     given:
-    appScript.settings = [logLevel: 'error']
+    appScript.settings = [logLevel: 'error', logExecutionTimers: true]
     appScript.logs.clear()
 
     when:

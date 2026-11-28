@@ -3203,6 +3203,7 @@ class SonosAdvPlayerSpec extends Specification {
     given:
     List<String> warnings = []
     driver.metaClass.logWarn = { String message -> warnings << message }
+    driver.metaClass.executionTimersEnabled = { -> true }
 
     expect:
     !driver.isSlowExecution(1000L)
@@ -3224,6 +3225,13 @@ class SonosAdvPlayerSpec extends Specification {
 
     then:
     result == 'ok'
+    warnings.isEmpty()
+
+    when:
+    driver.metaClass.executionTimersEnabled = { -> false }
+    driver.reportSlowExecution('parent.setZgtPayload', driver.now() - 2500L)
+
+    then:
     warnings.isEmpty()
   }
 

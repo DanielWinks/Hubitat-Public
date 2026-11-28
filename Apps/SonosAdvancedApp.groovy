@@ -780,7 +780,7 @@ Map<String, Map> memoryMapCopy(String key) {
 
 // =============================================================================
 // Slow-execution diagnostics
-// Executions of the key entry points that take over SLOW_EXECUTION_THRESHOLD_MS log a WARN naming the method, and a
+// With "Log execution timers" on, executions of the key entry points that take over SLOW_EXECUTION_THRESHOLD_MS log a WARN naming the method, and a
 // wait for an app lock over the threshold is logged separately. Counters log once a minute at debug. Both ride on the
 // level-gated log helpers; the cost per call is one now() read and, once a minute, one debug line.
 // =============================================================================
@@ -799,7 +799,7 @@ Boolean isSlowExecution(Long elapsedMs, Long thresholdMs = SLOW_EXECUTION_THRESH
 Boolean reportSlowExecution(String name, Long startedAt, Long thresholdMs = SLOW_EXECUTION_THRESHOLD_MS) {
   Long elapsed = now() - startedAt
   if(!isSlowExecution(elapsed, thresholdMs)) { return false }
-  logWarn("Slow execution: ${name} took ${elapsed} ms (threshold ${thresholdMs} ms); lock waits over the threshold are logged separately")
+  if(executionTimersEnabled()) { logWarn("Slow execution: ${name} took ${elapsed} ms (threshold ${thresholdMs} ms); lock waits over the threshold are logged separately") }
   return true
 }
 
@@ -818,7 +818,7 @@ Object timedExecution(String name, Closure body) {
 /** Call as the first statement inside a synchronized(appLock(...)) block, with the time taken before entering it. */
 void noteLockWait(String lockName, Long waitStartedAt) {
   Long waited = now() - waitStartedAt
-  if(isSlowExecution(waited)) {
+  if(isSlowExecution(waited) && executionTimersEnabled()) {
     logWarn("Slow lock wait: ${lockName} was held by another execution for ${waited} ms")
   }
 }
