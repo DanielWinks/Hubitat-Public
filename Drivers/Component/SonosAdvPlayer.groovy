@@ -188,7 +188,6 @@ Boolean getChimeBeforeHighPriorityTTS() { return settings.chimeBeforeHighPriorit
 // Retain the legacy setting for existing direct-player commands. Group
 // announcements use the parent app's single group policy instead.
 Boolean getEnableAirPlayUnmuteVolumeFix() { return settings.enableAirPlayUnmuteVolumeFix != null ? settings.enableAirPlayUnmuteVolumeFix : true }
-Boolean getEnableRawWebsocketLogging() { return settings.enableRawWebsocketLogging != null ? settings.enableRawWebsocketLogging : false }
 
 @CompileStatic
 Boolean processBatteryStatusChildDeviceMessages() {return getCreateBatteryStatusChildDevice()}
@@ -266,32 +265,26 @@ Object getDeviceCurrentStateValue(String name, Boolean skipCache = false) {
 // =============================================================================
 // Logging
 // =============================================================================
-@Field static final List<String> LOG_LEVELS = ['trace', 'debug', 'info', 'warn', 'error', 'off']
-void logError(String message) {
-  if (loggingEnabled('error')) {
-    if(device) log.error "${device.label ?: device.name }: ${message}"
-    if(app) log.error "${app.label ?: app.name }: ${message}"
-  }
-}
-void logWarn(String message) {
-  if (loggingEnabled('warn')) {
-    if(device) log.warn "${device.label ?: device.name }: ${message}"
-    if(app) log.warn "${app.label ?: app.name }: ${message}"
-  }
-}
-void logInfo(String message) {
-  if (loggingEnabled('info')) {
-    if(device) log.info "${device.label ?: device.name }: ${message}"
-    if(app) log.info "${app.label ?: app.name }: ${message}"
-  }
-}
-void logDebug(String message) {
-  if (loggingEnabled('debug')) {
-    if(device) log.debug "${device.label ?: device.name }: ${message}"
-    if(app) log.debug "${app.label ?: app.name }: ${message}"
-  }
-}
-void logException(String message) {
+// Levels from most to least detailed. Diagnostic logs everything: trace, execution timers and payloads.
+@Field static final List<String> LOG_LEVELS = ['diagnostic', 'trace', 'debug', 'info', 'warn', 'error', 'off']
+@Field static final Map<String, String> LOG_LEVEL_OPTIONS = [diagnostic: 'Diagnostic', trace: 'Trace', debug: 'Debug',
+  info: 'Info', warn: 'Warn', error: 'Error', off: 'Off']
+// The parent app's "Override child logging preference", held in memory per device: [level:, executionTimers:,
+// upnpPayloads:], or NO_LOGGING_OVERRIDE when the override is off. The app pushes changes; a device that has none
+// yet (a reboot or code save emptied the map) asks its parent once.
+@Field static final ConcurrentHashMap<String, Map> LOGGING_OVERRIDE_BY_DNI = new ConcurrentHashMap<String, Map>()
+@Field static final Map NO_LOGGING_OVERRIDE = Collections.unmodifiableMap([:])
+
+String logPrefix() { return device ? (device.label ?: device.name).toString() : (app ? (app.label ?: app.name).toString() : '') }
+// Messages are taken as Object so a GString is only rendered when its level is enabled.
+void logError(Object message) { if(loggingEnabled('error')) { log.error("${logPrefix()}: ${message}") } }
+void logWarn(Object message) { if(loggingEnabled('warn')) { log.warn("${logPrefix()}: ${message}") } }
+void logInfo(Object message) { if(loggingEnabled('info')) { log.info("${logPrefix()}: ${message}") } }
+void logDebug(Object message) { if(loggingEnabled('debug')) { log.debug("${logPrefix()}: ${message}") } }
+void logTrace(Object message) { if(loggingEnabled('trace')) { log.trace("${logPrefix()}: ${message}") } }
+/** The finest detail: per-step breadcrumbs that only Diagnostic shows. */
+void logDiagnostic(Object message) { if(loggingEnabled('diagnostic')) { log.trace("${logPrefix()}: [diagnostic] ${message}") } }
+void logException(Object message) {
   logError(message)
 }
 void logException(String context, Exception exception) {
@@ -304,16 +297,11 @@ void logException(String context, Exception exception) {
   if(!stackFrames.isEmpty()) { details += " | stack=${stackFrames.join(' <- ')}" }
   logException(details)
 }
-void logTrace(String message) {
-  if (loggingEnabled('trace')) {
-    if(device) log.trace "${device.label ?: device.name }: ${message}"
-    if(app) log.trace "${app.label ?: app.name }: ${message}"
-  }
-}
 
-void logPayloadAtTrace(String debugMessage, String traceMessage) {
-  if(getConfiguredLogLevel() == 'trace') {
-    logTrace(traceMessage)
+/** Log the payload when payload logging is on; otherwise the short message at debug. */
+void logPayloadAtTrace(Object debugMessage, Object payloadMessage) {
+  if(upnpPayloadsEnabled()) {
+    log.trace("${logPrefix()}: ${payloadMessage}")
   } else {
     logDebug(debugMessage)
   }
@@ -321,20 +309,21 @@ void logPayloadAtTrace(String debugMessage, String traceMessage) {
 
 void logUpnpXmlAtTrace(String serviceType, String dni, String xmlBody) {
   String label = serviceType ?: 'unknown'
-  if(getConfiguredLogLevel() != 'trace') {
-    logDebug("Received ${label} NOTIFY for ${dni}; XML body omitted; bodyLength=${xmlBody.length()}")
+  if(!upnpPayloadsEnabled()) {
+    logTrace("Received ${label} NOTIFY for ${dni}; XML body omitted; bodyLength=${xmlBody.length()}")
     return
   }
   // Escaped so the Hubitat log page shows the XML instead of rendering it. Hubitat stores a long message whole,
   // so the payload is one entry.
   String escapedXml = StringEscapeUtils.escapeHtml4(xmlBody ?: '')
-  logTrace("UPnP ${label} NOTIFY XML; dni=${dni}; length=${xmlBody.length()}; data=${escapedXml}")
+  log.trace("${logPrefix()}: UPnP ${label} NOTIFY XML; dni=${dni}; length=${xmlBody.length()}; data=${escapedXml}")
 }
 
 void logWebSocketSubscriptionPayload(String json) {
   logPayloadAtTrace('Sending Sonos audioClip status subscription; payload omitted', json)
 }
 
+/** This device's own logging level preference (the override does not change it). */
 String getConfiguredLogLevel() {
   if(settings.logLevel != null) { return normalizeLogLevel(settings.logLevel.toString()) }
   if(settings.logEnable == false) { return 'off' }
@@ -343,17 +332,93 @@ String getConfiguredLogLevel() {
   return 'info'
 }
 
+/** The level logging uses now: the parent's override while it is on, otherwise this device's preference. */
+String getEffectiveLogLevel() {
+  Map override = loggingOverride()
+  return override != null ? override.level.toString() : getConfiguredLogLevel()
+}
+
 String normalizeLogLevel(String level) {
   String normalized = level?.toLowerCase(Locale.ROOT)
   return LOG_LEVELS.contains(normalized) ? normalized : 'info'
 }
 
 Boolean loggingEnabled(String messageLevel) {
-  Integer configuredIndex = LOG_LEVELS.indexOf(getConfiguredLogLevel())
+  Integer configuredIndex = LOG_LEVELS.indexOf(getEffectiveLogLevel())
   Integer messageIndex = LOG_LEVELS.indexOf(messageLevel)
   return configuredIndex >= 0 && messageIndex >= configuredIndex && messageIndex < LOG_LEVELS.indexOf('off')
 }
-// True at debug and trace: the levels at which the player publishes its live subscription state.
+
+/** Execution timers log every timed step's duration, at any level. */
+Boolean executionTimersEnabled() {
+  Map override = loggingOverride()
+  if(override != null) { return override.executionTimers == true || override.level == 'diagnostic' }
+  return settings.logExecutionTimers == true || getConfiguredLogLevel() == 'diagnostic'
+}
+
+/** UPnP and WebSocket payloads are logged whole, at any level. */
+Boolean upnpPayloadsEnabled() {
+  Map override = loggingOverride()
+  if(override != null) { return override.upnpPayloads == true || override.level == 'diagnostic' }
+  return settings.logUpnpPayloads == true || getConfiguredLogLevel() == 'diagnostic'
+}
+
+/** The active override, or null when the parent's override is off. */
+Map loggingOverride() {
+  String dni = device?.getDeviceNetworkId()?.toString()
+  if(!dni) { return null }
+  Map cached = LOGGING_OVERRIDE_BY_DNI.get(dni)
+  if(cached == null) {
+    cached = fetchLoggingOverride()
+    LOGGING_OVERRIDE_BY_DNI.put(dni, cached)
+  }
+  return cached.isEmpty() ? null : cached
+}
+
+/** Ask the parent once per load; any failure means no override, never a retry on every log line. */
+Map fetchLoggingOverride() {
+  try {
+    Object override = parent?.childLoggingOverride()
+    return normalizeLoggingOverride(override instanceof Map ? (Map)override : null)
+  } catch(Exception ignored) {
+    return NO_LOGGING_OVERRIDE
+  }
+}
+
+Map normalizeLoggingOverride(Map override) {
+  if(override == null || override.level == null) { return NO_LOGGING_OVERRIDE }
+  return Collections.unmodifiableMap([level: normalizeLogLevel(override.level.toString()),
+    executionTimers: override.executionTimers == true, upnpPayloads: override.upnpPayloads == true])
+}
+
+/**
+ * The parent app sets or clears the logging override. It is held only in memory and never changes this device's
+ * own preference. The player passes it on to its own Sonos Advanced child devices.
+ */
+void setLoggingOverride(Map override) {
+  String dni = device?.getDeviceNetworkId()?.toString()
+  if(!dni) { return }
+  LOGGING_OVERRIDE_BY_DNI.put(dni, normalizeLoggingOverride(override))
+  syncDiagnosticState()
+  getChildDevices()?.each { child ->
+    if(child?.getTypeName()?.toString()?.startsWith('Sonos Advanced')) {
+      try { child.setLoggingOverride(override) }
+      catch(Exception e) { logDebug("Could not pass the logging override to ${child.getDeviceNetworkId()}: ${e.message}") }
+    }
+  }
+}
+
+/** This player's own children ask here for the override after a reload. Reads memory only. */
+Map childLoggingOverride() {
+  return loggingOverride() ?: [:]
+}
+
+/** Log one timed step's duration when execution timers are on. */
+void logExecutionTimer(String name, Long elapsedMs) {
+  if(executionTimersEnabled()) { log.debug("${logPrefix()}: [timer] ${name} took ${elapsedMs} ms") }
+}
+
+// True at debug and finer: the levels at which the player publishes its live subscription state.
 Boolean isDebugLoggingEnabled() {
   return loggingEnabled('debug')
 }
@@ -390,6 +455,10 @@ void refreshDiagnosticState() {
 }
 
 void publishDiagnosticState() {
+  timedExecution('publishDiagnosticState') { publishDiagnosticStateTimed() }
+}
+
+void publishDiagnosticStateTimed() {
   Map<String, Map<String, String>> subscriptions = [:]
   UPNP_SUBSCRIPTION_KEYS.each { String key ->
     String sid = getSid(key)
@@ -689,7 +758,7 @@ String getBaseControlXML(Map service, String action, Map controlValues = null) {
 
 @CompileStatic
 Map getSoapActionParams(String deviceIp, Map service, String action, Map controlValues = null) {
-  if(getConfiguredLogLevel() == 'trace') {
+  if(upnpPayloadsEnabled()) {
     logTrace("Get SOAP action params: IP=${deviceIp} Service=${service} Action=${action} ControlValues=${controlValues}")
   } else {
     logDebug("Preparing SOAP action ${action} for ${deviceIp}; control payload omitted")
@@ -908,11 +977,11 @@ metadata {
       input name: 'volumeAdjustAmountMid', title: 'Volume up/down Adjust (Speaker Levels 11-20)', type: 'enum', required: false, defaultValue: 5,
       options: [1:'+/- 1%', 2:'+/- 2%', 3:'+/- 3%', 4:'+/- 4%', 5:'+/- 5%', 10:'+/- 10%', 20:'+/- 20%']
 
-      // Diagnostics
-      input 'enableRawWebsocketLogging', 'bool', title: 'Enable raw WebSocket message logging (verbose, requires trace logging enabled)', required: false, defaultValue: false
     }
     section('Logging Settings') {
-      input name: 'logLevel', type: 'enum', title: 'Logging level', options: [trace: 'Trace', debug: 'Debug', info: 'Info', warn: 'Warn', error: 'Error', off: 'Off'], defaultValue: 'info', submitOnChange: true
+      input name: 'logLevel', type: 'enum', title: 'Logging level', options: [diagnostic: 'Diagnostic', trace: 'Trace', debug: 'Debug', info: 'Info', warn: 'Warn', error: 'Error', off: 'Off'], defaultValue: 'info', submitOnChange: true
+      input name: 'logExecutionTimers', type: 'bool', title: 'Log execution timers', defaultValue: false
+      input name: 'logUpnpPayloads', type: 'bool', title: 'Log UPnP and WebSocket payloads', defaultValue: false
     }
   }
 }
@@ -1234,6 +1303,8 @@ metadata {
 
 @Field static final Set<String> ACTIVE_PLAYER_SETTINGS_KEYS = Collections.unmodifiableSet(new HashSet<String>([
   'logLevel',
+  'logExecutionTimers',
+  'logUpnpPayloads',
   'enableTrackPositionUpdates',
   'disableTrackDataEvents',
   'includeTrackDataMetaData',
@@ -1259,7 +1330,6 @@ metadata {
   'chimeBeforeStandardPriorityTTS',
   'chimeBeforeHighPriorityTTS',
   'enableAirPlayUnmuteVolumeFix',
-  'enableRawWebsocketLogging',
 ]))
 
 // =============================================================================
@@ -1400,6 +1470,10 @@ void updated() {
 }
 
 void initialize() {
+  timedExecution('initialize') { initializeTimed() }
+}
+
+void initializeTimed() {
   String dni = device?.getDeviceNetworkId()?.toString()
   if(!dni) {
     logWarn('Cannot initialize this player because its device network ID is missing')
@@ -1608,6 +1682,10 @@ void sendPlayerPreferencesToParent() {
 
 /** Clear obsolete bridge attributes before local initialization. */
 void clearLegacyBridgeAttributesForInitialization() {
+  timedExecution('clearLegacyBridgeAttributesForInitialization') { clearLegacyBridgeAttributesForInitializationTimed() }
+}
+
+void clearLegacyBridgeAttributesForInitializationTimed() {
   String dni = device.getDeviceNetworkId()
   clearLegacyBridgeCurrentStates()
   logDebug("Cleared stale bridge attributes for ${dni} before fresh initialization snapshot")
@@ -1615,6 +1693,10 @@ void clearLegacyBridgeAttributesForInitialization() {
 
 /** Local preparation is kept separate so the app can pace every player's network setup. */
 void preparePlayerInitialization(Boolean preserveZgtOwned) {
+  timedExecution('preparePlayerInitialization') { preparePlayerInitializationTimed(preserveZgtOwned) }
+}
+
+void preparePlayerInitializationTimed(Boolean preserveZgtOwned) {
   runtimeState.remove(INITIALIZED_RUNTIME_KEY)
   if(isWebsocketConnected() || runtimeState[WS_CONNECT_PENDING_STATE_KEY] == true) {
     try { wsClose() }
@@ -1634,6 +1716,10 @@ void preparePlayerInitialization(Boolean preserveZgtOwned) {
 
 /** Network setup used by the sequencer and the lost-session fallback. */
 void performNetworkInitialization() {
+  timedExecution('performNetworkInitialization') { performNetworkInitializationTimed() }
+}
+
+void performNetworkInitializationTimed() {
   runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] = isZgtElectionEligible()
   if(runtimeState[CATALOG_REFRESH_OWNER_RUNTIME_KEY] != true) {
     runtimeState[CATALOG_REFRESH_OWNER_RUNTIME_KEY] = false
@@ -1651,6 +1737,10 @@ void performNetworkInitialization() {
 
 /** Subscribe to the household-only services after the app has elected this player. */
 void startupSubscribeZgt(String token) {
+  timedExecution('startupSubscribeZgt') { startupSubscribeZgtTimed(token) }
+}
+
+void startupSubscribeZgtTimed(String token) {
   if(!beginStartupPhase('zgt', token, ['subscribe:zgt', 'subscribe:alarmClock'])) { return }
   runtimeState[ZGT_ELIGIBLE_RUNTIME_KEY] = isZgtElectionEligible()
   runtimeState[CATALOG_REFRESH_OWNER_RUNTIME_KEY] = true
@@ -1675,6 +1765,10 @@ void releaseHeldSidsForFreshSubscribe(List<String> sidKeys) {
 
 /** Start the per-player network setup after the app has paced this player. */
 void startupFullInit(String token) {
+  timedExecution('startupFullInit') { startupFullInitTimed(token) }
+}
+
+void startupFullInitTimed(String token) {
   if(!token || !beginStartupPhase('full', token, ['subscribe:renderingControl', 'subscribe:groupRenderingControl',
       'subscribe:avTransport', 'websocket', 'profile'])) { return }
   Boolean preserveZgtOwned = isCatalogRefreshOwner()
@@ -1711,6 +1805,10 @@ void settleStartupWebSocketIfOpen(String token) {
 
 /** Only the elected owner reads the notification service and refreshes shared catalogs. */
 void startupRefreshCatalogs(String token) {
+  timedExecution('startupRefreshCatalogs') { startupRefreshCatalogsTimed(token) }
+}
+
+void startupRefreshCatalogsTimed(String token) {
   if(!beginStartupPhase('catalogs', token, ['subscribe:contentDirectory', 'browse:favorites', 'browse:playlists'])) { return }
   if(!isCatalogRefreshOwner()) {
     completeStartupPhase('catalogs', token, true)
@@ -1735,6 +1833,10 @@ Boolean startupBusy() {
  * the held SIDs, so only a player that still owns the role and holds a live ZGT lease counts.
  */
 Boolean startupOwnsZgt() {
+  return timedExecution('startupOwnsZgt') { startupOwnsZgtTimed() } as Boolean
+}
+
+Boolean startupOwnsZgtTimed() {
   return isCatalogRefreshOwner() && subValid('zgt')
 }
 
@@ -2115,6 +2217,10 @@ void clearLegacyBridgeCurrentStates() {
 }
 
 void reconcileChildDevices() {
+  timedExecution('reconcileChildDevices') { reconcileChildDevicesTimed() }
+}
+
+void reconcileChildDevicesTimed() {
   // Remove transient parent-app bridge attributes from existing devices.
   device.deleteCurrentState('sonosPlayerStateUpdate')
   device.deleteCurrentState('sonosPlayerAppRequest')
@@ -2298,7 +2404,6 @@ void migrationCleanup() {
   }
   if(settings.chimeBeforeHighPriorityTTS == null) { settings.chimeBeforeHighPriorityTTS = false }
   if(settings.enableAirPlayUnmuteVolumeFix == null) { settings.enableAirPlayUnmuteVolumeFix = true }
-  if(settings.enableRawWebsocketLogging == null) { settings.enableRawWebsocketLogging = false }
   if(settings.createMuteChildDevice == null) { settings.createMuteChildDevice = false }
   // Whitelist prune now handles WS-* keys, endpoint URLs, event timestamps,
   // and stale sid-expiresFormatted keys (see pruneOrphanDeviceData).
@@ -2584,6 +2689,7 @@ Boolean isSlowExecution(Long elapsedMs, Long thresholdMs = SLOW_EXECUTION_THRESH
 /** Log a WARN when `name` ran longer than the threshold; returns true when it did. */
 Boolean reportSlowExecution(String name, Long startedAt, Long thresholdMs = SLOW_EXECUTION_THRESHOLD_MS) {
   Long elapsed = now() - startedAt
+  logExecutionTimer(name, elapsed)
   if(!isSlowExecution(elapsed, thresholdMs)) { return false }
   logWarn("Slow execution: ${name} took ${elapsed} ms (threshold ${thresholdMs} ms)")
   return true
@@ -2665,7 +2771,7 @@ Boolean sendParentAppRequest(String action, Map args = [:], Map observedStamp = 
   } else {
     stampParentPayload(payload)
   }
-  logDebug("Sending parent app request action=${action}, eventRequestId=${payload.requestId}, ttsRequestId=${args?.requestId ?: 'none'}, sourceDni=${dni}")
+  logTrace("Sending parent app request action=${action}, eventRequestId=${payload.requestId}, ttsRequestId=${args?.requestId ?: 'none'}, sourceDni=${dni}")
   try { return timedParentCall('playerAppRequest') { parent.playerAppRequest(payload) } as Boolean }
   catch(Exception e) {
     logWarn("parent.playerAppRequest failed for ${action}: ${e.message}")
@@ -4562,22 +4668,22 @@ Long getHubitatCurrentTime() { return now() }
 void parse(String raw) {
   if(raw == null || raw == '') {return}
   if(raw.startsWith('UPNP_RESPONSE|')) {
-    logDebug("UPnP response parse entered; payloadLength=${raw.length()}")
+    logDiagnostic("UPnP response parse entered; payloadLength=${raw.length()}")
     timedExecution('handleUpnpRawResponse') { handleUpnpRawResponse(raw) }
     return
   }
   if(!raw.startsWith('mac:')) {
-    logDebug("WebSocket parse entered; dni=${device?.getDeviceNetworkId() ?: 'unknown'}, payloadLength=${raw.length()}")
+    logDiagnostic("WebSocket parse entered; dni=${device?.getDeviceNetworkId() ?: 'unknown'}, payloadLength=${raw.length()}")
     try {
       setLastWebsocketEvent()
-      logDebug('WebSocket last-event timestamp updated')
+      logDiagnostic('WebSocket last-event timestamp updated')
     } catch(Exception e) {
       logException('WebSocket last-event timestamp update failed', e)
     }
     try {
-      logDebug('WebSocket message dispatch beginning')
+      logDiagnostic('WebSocket message dispatch beginning')
       processWebsocketMessage(raw)
-      logDebug('WebSocket message dispatch completed')
+      logDiagnostic('WebSocket message dispatch completed')
     } catch(Exception e) {
       logException('WebSocket message processing failed after JSON dispatch', e)
       logWarn("WebSocket payload processing failed; payloadLength=${raw.length()}")
@@ -4585,7 +4691,7 @@ void parse(String raw) {
     return
   }
   try {
-    logDebug("UPnP NOTIFY parse entered; dni=${device?.getDeviceNetworkId() ?: 'unknown'}, payloadLength=${raw.length()}")
+    logDiagnostic("UPnP NOTIFY parse entered; dni=${device?.getDeviceNetworkId() ?: 'unknown'}, payloadLength=${raw.length()}")
     LinkedHashMap message = getMapForRaw(raw)
     LinkedHashMap messageHeaders = (LinkedHashMap)message?.headers
     String xmlBody = (String)message?.body
@@ -4598,9 +4704,9 @@ void parse(String raw) {
       return
     }
     String serviceType = messageHeaders["X-SONOS-SERVICETYPE"]?.toString()
-    logDebug("UPnP NOTIFY parsed; serviceType=${serviceType ?: 'header-unset'}, bodyLength=${xmlBody.length()}, headerNames=${messageHeaders.keySet().join(',')}")
+    logDiagnostic("UPnP NOTIFY parsed; serviceType=${serviceType ?: 'header-unset'}, bodyLength=${xmlBody.length()}, headerNames=${messageHeaders.keySet().join(',')}")
     if(serviceType == 'ZoneGroupTopology' || serviceType == 'AVTransport' || serviceType == 'ContentDirectory') {
-      logDebug("UPnP NOTIFY header values; serviceType=${serviceType}, headerValues=${renderHeaderValues(messageHeaders)}")
+      logDiagnostic("UPnP NOTIFY header values; serviceType=${serviceType}, headerValues=${renderHeaderValues(messageHeaders)}")
     }
     if(serviceType == null || !NOTIFY_SERVICE_LABELS.containsKey(serviceType)) {
       logPayloadAtTrace('UPnP NOTIFY message had an unrecognized service type; payload omitted',
@@ -6052,7 +6158,7 @@ void enqueueUpnpRequest(String operation, String method, String resub, String si
     }
   }
   if(added) {
-    logDebug("Queued UPnP ${operation} ${eventUrl} guid=${request.guid} generation=${queueGeneration} depth=${pendingDepth} activeGuid=${activeGuid ?: 'none'}")
+    logTrace("Queued UPnP ${operation} ${eventUrl} guid=${request.guid} generation=${queueGeneration} depth=${pendingDepth} activeGuid=${activeGuid ?: 'none'}")
     dispatchNextUpnpRequest(entry)
   } else {
     logDebug("Coalesced duplicate UPnP ${operation} ${eventUrl} sidKey=${sidKey} activeGuid=${activeGuid ?: 'none'} depth=${pendingDepth}")
@@ -6080,7 +6186,7 @@ void dispatchNextUpnpRequest(Map entry) {
     remaining = (entry.queue as List<Map>).size()
   }
   if(request != null) {
-    logDebug("Claimed UPnP queue request guid=${request.guid} operation=${request.operation} sidKey=${request.sidKey} generation=${request.lifecycleGeneration} queuedRemaining=${remaining}")
+    logDiagnostic("Claimed UPnP queue request guid=${request.guid} operation=${request.operation} sidKey=${request.sidKey} generation=${request.lifecycleGeneration} queuedRemaining=${remaining}")
     dispatchUpnpRequest(entry, request)
   }
 }
@@ -6167,7 +6273,7 @@ void dispatchUpnpRequest(Map entry, Map request) {
   String guid = request.guid as String
   Integer port = Integer.parseInt(portValue)
   Integer requestBytes = http.toString().getBytes('UTF-8').length
-  logDebug("UPnP outbound guid=${guid} operation=${request.operation} target=${target} endpoint=${host}:${portValue} callback=${callbackUrl ?: 'none'} sidHeader=${sidHeaderSent ? 'present' : 'none'} capturedSidPresent=${request.sid != null} timeout=${timeoutHeader ?: 'none'} bytes=${requestBytes}")
+  logTrace("UPnP outbound guid=${guid} operation=${request.operation} target=${target} endpoint=${host}:${portValue} callback=${callbackUrl ?: 'none'} sidHeader=${sidHeaderSent ? 'present' : 'none'} capturedSidPresent=${request.sid != null} timeout=${timeoutHeader ?: 'none'} bytes=${requestBytes}")
   StringBuilder responseBuffer = new StringBuilder()
   Boolean emitted = false
   Boolean trailingCallbackLogged = false
@@ -6189,7 +6295,7 @@ void dispatchUpnpRequest(Map entry, Map request) {
         if(emitted) {
           if(!trailingCallbackLogged) {
             trailingCallbackLogged = true
-            logDebug("Ignoring additional raw socket callbacks after response completion guid=${guid}")
+            logDiagnostic("Ignoring additional raw socket callbacks after response completion guid=${guid}")
           }
           return
         }
@@ -6202,7 +6308,7 @@ void dispatchUpnpRequest(Map entry, Map request) {
         }
         responseBuffer.append(new String(inputBytes, 0, bytesRead, 'UTF-8'))
         Integer headerEnd = responseBuffer.indexOf('\r\n\r\n')
-        logDebug("UPnP socket read guid=${guid} bytesRead=${bytesRead} bufferedBytes=${responseBuffer.length()} headersComplete=${headerEnd >= 0}")
+        logDiagnostic("UPnP socket read guid=${guid} bytesRead=${bytesRead} bufferedBytes=${responseBuffer.length()} headersComplete=${headerEnd >= 0}")
         if(headerEnd >= 0) {
           emitted = true
           if((headerEnd + 4) > UPNP_MAX_HEADER_BYTES) {
@@ -6223,7 +6329,7 @@ void dispatchUpnpRequest(Map entry, Map request) {
     interfaces.rawSocket.sendMessage(http.toString())
     synchronized(entry.lock) {
       if(entry.active?.guid == guid && request.phase == 'waiting') {
-        logDebug("Dispatched ${verb} ${target} guid=${guid} sidKey=${request.sidKey} attempt=${request.attempts} watchdogSeconds=${UPNP_REQUEST_TIMEOUT_SECONDS}")
+        logTrace("Dispatched ${verb} ${target} guid=${guid} sidKey=${request.sidKey} attempt=${request.attempts} watchdogSeconds=${UPNP_REQUEST_TIMEOUT_SECONDS}")
       }
     }
   } catch(Exception e) {
@@ -6238,7 +6344,7 @@ void handleUpnpRawResponse(String raw) {
   if(separator < 1) { return }
   String guid = rest.substring(0, separator)
   String payload = rest.substring(separator + 1)
-  logDebug("UPnP response callback guid=${guid} payloadBytes=${payload.getBytes('UTF-8').length}")
+  logDiagnostic("UPnP response callback guid=${guid} payloadBytes=${payload.getBytes('UTF-8').length}")
   Map entry = upnpRequestQueues.get(getDNI())
   if(entry == null) { logDebug("Ignoring UPnP response guid=${guid}; no queue for dni=${getDNI()}"); return }
   Map request = null
@@ -6268,7 +6374,7 @@ void handleUpnpRawResponse(String raw) {
         if(colon > 0) { headers.put(lines[i].substring(0, colon).trim().toLowerCase(Locale.ROOT), lines[i].substring(colon + 1).trim()) }
       }
       response = [status: status, headers: headers]
-      logDebug("Parsed UPnP response guid=${guid} statusLine=${lines[0]} headerNames=${headers.keySet().join(',')}")
+      logDiagnostic("Parsed UPnP response guid=${guid} statusLine=${lines[0]} headerNames=${headers.keySet().join(',')}")
     }
   }
   completeUpnpCurrent(entry, request, response, error)
@@ -6285,7 +6391,7 @@ void completeUpnpCurrent(Map entry, Map request, Map response, String error) {
     request.phase = 'complete'
     completed = true
     Integer status = response?.status as Integer
-    logDebug("UPnP response guid=${request.guid} operation=${request.operation} status=${status ?: 'none'} error=${error ?: 'none'}")
+    logTrace("UPnP response guid=${request.guid} operation=${request.operation} status=${status ?: 'none'} error=${error ?: 'none'}")
     if(error) { logDebug("UPnP request failed guid=${request.guid} reason=${error}") }
     Map<String,String> headers = response?.headers as Map<String,String> ?: [:]
     String sidValue = headers['sid']
@@ -6295,7 +6401,7 @@ void completeUpnpCurrent(Map entry, Map request, Map response, String error) {
         deleteSid(request.sidKey as String)
         sidRemoved = true
       }
-      logDebug("UPnP unsubscribe outcome guid=${request.guid} sidKey=${request.sidKey} status=${status ?: 'none'} sidRemoved=${sidRemoved}")
+      logTrace("UPnP unsubscribe outcome guid=${request.guid} sidKey=${request.sidKey} status=${status ?: 'none'} sidRemoved=${sidRemoved}")
     } else if(status == 200 && (sidValue || request.operation == 'renew') &&
         ZGT_OWNED_SID_KEYS.contains(request.sidKey as String) && !isCatalogRefreshOwner()) {
       // Ownership was lost while this request was in flight: do not install the lease or schedule renewals.
@@ -6309,7 +6415,7 @@ void completeUpnpCurrent(Map entry, Map request, Map response, String error) {
         else { updateSid(request.sidKey as String, [SID: request.sid], timeout) }
         clearPendingSubscribeToken(request.sidKey as String)
         mirrorSubscriptionToDeviceData(request.sidKey as String)
-        logDebug("UPnP SID accepted guid=${request.guid} sidKey=${request.sidKey} sidPresent=${sidValue != null} grantedTimeoutSeconds=${timeout} resubscribe=${request.resub ?: 'none'}")
+        logTrace("UPnP SID accepted guid=${request.guid} sidKey=${request.sidKey} sidPresent=${sidValue != null} grantedTimeoutSeconds=${timeout} resubscribe=${request.resub ?: 'none'}")
         if(request.sidKey == 'zgt') {
           logDebug("ZGT subscription ${request.operation} accepted with SID, device data zgtSub updated")
         }
@@ -10248,7 +10354,7 @@ void processWebsocketMessage(String message) {
   Map eventData
   try {
     dni = device.getDeviceNetworkId()
-    logDebug("WebSocket JSON decoding started; dni=${dni ?: 'unknown'}, payloadLength=${message.length()}")
+    logDiagnostic("WebSocket JSON decoding started; dni=${dni ?: 'unknown'}, payloadLength=${message.length()}")
     groovy.json.JsonSlurper deviceSlurper = jsonSlurpers.computeIfAbsent(dni, { String ignored ->
       new groovy.json.JsonSlurper()
     } as java.util.function.Function<String, groovy.json.JsonSlurper>)
@@ -10264,12 +10370,12 @@ void processWebsocketMessage(String message) {
       logDebug('Ignoring WebSocket JSON envelope with a null event type or event body')
       return
     }
-    logDebug("WebSocket JSON envelope decoded; entryCount=${json.size()}, typeKeys=${eventType.keySet().join(',')}, dataKeys=${eventData.keySet().join(',')}")
+    logDiagnostic("WebSocket JSON envelope decoded; entryCount=${json.size()}, typeKeys=${eventType.keySet().join(',')}, dataKeys=${eventData.keySet().join(',')}")
   } catch(Exception e) {
     logDebug("WebSocket JSON decoding/envelope extraction failed; type=${e.class.name}, message=${e.message ?: '(no message)'}")
     throw e
   }
-  logDebug("WebSocket message dispatched; type=${eventType.type ?: 'unset'}, namespace=${eventType.namespace ?: 'unset'}, name=${eventType.name ?: 'unset'}, response=${eventType.response ?: 'unset'}")
+  logDiagnostic("WebSocket message dispatched; type=${eventType.type ?: 'unset'}, namespace=${eventType.namespace ?: 'unset'}, name=${eventType.name ?: 'unset'}, response=${eventType.response ?: 'unset'}")
   if(loggingEnabled('trace')) {
     // Suppress consecutive duplicate WS event log messages to reduce logging load
     String eventSig = eventType.toString()
@@ -10278,13 +10384,13 @@ void processWebsocketMessage(String message) {
       logTrace("WS event: ${eventType}")
     }
   }
-  if(deviceSettings.enableRawWebsocketLogging == true) {
-    logPayloadAtTrace('WebSocket raw message received; payload omitted', "WS raw: ${message}")
+  if(upnpPayloadsEnabled()) {
+    log.trace("${logPrefix()}: WS raw: ${message}")
   }
 
   //Process subscriptions
   if(eventType?.type == 'none' && eventType?.response == 'subscribe') {
-    logDebug("WebSocket subscription response processing beginning; namespace=${eventType?.namespace}, success=${eventType?.success}")
+    logDiagnostic("WebSocket subscription response processing beginning; namespace=${eventType?.namespace}, success=${eventType?.success}")
     logDebug("Subscription to ${eventType?.namespace} ${eventType?.success ? 'was successful' : 'failed'}")
     if(eventType?.namespace == 'audioClip') {
       if(eventType?.success == true) {
@@ -10293,7 +10399,7 @@ void processWebsocketMessage(String message) {
         setWsSubscriptionValue('audioClip', 'Unsubscribed')
       }
     }
-    logDebug('WebSocket subscription response processing completed')
+    logDiagnostic('WebSocket subscription response processing completed')
   }
 
 
@@ -10312,7 +10418,7 @@ void processWebsocketMessage(String message) {
     return
   }
 
-  logDebug('WebSocket status message processing completed')
+  logDiagnostic('WebSocket status message processing completed')
 }
 
 /** Send one audioClip status straight to the parent app; the app orders it by the stamp. */
@@ -10341,7 +10447,7 @@ void observeUpnpPlaybackSource(Map snapshot) {
     signalStatus = connected == null ? 'unknown' : (connected.toString() == '1' ? 'signal' : 'no-signal')
   }
   sendEvent(name: 'audioSourceSignalStatus', value: signalStatus)
-  logDebug("UPnP playback-source observation player=${getId()}, uri=${uri}, itemClass=${itemClass}, signalStatus=${signalStatus}")
+  logTrace("UPnP playback-source observation player=${getId()}, uri=${uri}, itemClass=${itemClass}, signalStatus=${signalStatus}")
 }
 
 void handleHtControlPayload(String xmlBody) {

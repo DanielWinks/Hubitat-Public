@@ -58,13 +58,22 @@ preferences {
 // =============================================================================
 // Logging
 // =============================================================================
-void logError(String message) { if(getConfiguredLogLevel() in ['trace', 'debug', 'info', 'warn', 'error']) { log.error("${app.label ?: app.name}: ${message}") } }
-void logWarn(String message) { if(getConfiguredLogLevel() in ['trace', 'debug', 'info', 'warn']) { log.warn("${app.label ?: app.name}: ${message}") } }
-void logInfo(String message) { if(getConfiguredLogLevel() in ['trace', 'debug', 'info']) { log.info("${app.label ?: app.name}: ${message}") } }
-void logDebug(String message) { if(getConfiguredLogLevel() in ['trace', 'debug']) { log.debug("${app.label ?: app.name}: ${message}") } }
+// Levels from most to least detailed; Diagnostic logs everything. The parent app sets this child's level.
+@Field static final List<String> LOG_LEVELS = ['diagnostic', 'trace', 'debug', 'info', 'warn', 'error', 'off']
+// Messages are taken as Object so a GString is only rendered when its level is enabled.
+void logError(Object message) { if(loggingEnabled('error')) { log.error("${app.label ?: app.name}: ${message}") } }
+void logWarn(Object message) { if(loggingEnabled('warn')) { log.warn("${app.label ?: app.name}: ${message}") } }
+void logInfo(Object message) { if(loggingEnabled('info')) { log.info("${app.label ?: app.name}: ${message}") } }
+void logDebug(Object message) { if(loggingEnabled('debug')) { log.debug("${app.label ?: app.name}: ${message}") } }
+void logTrace(Object message) { if(loggingEnabled('trace')) { log.trace("${app.label ?: app.name}: ${message}") } }
 String getConfiguredLogLevel() {
   String level = settings.logLevel?.toString()?.toLowerCase(Locale.ROOT)
-  return level in ['trace', 'debug', 'info', 'warn', 'error', 'off'] ? level : 'info'
+  return LOG_LEVELS.contains(level) ? level : 'info'
+}
+Boolean loggingEnabled(String messageLevel) {
+  Integer configuredIndex = LOG_LEVELS.indexOf(getConfiguredLogLevel())
+  Integer messageIndex = LOG_LEVELS.indexOf(messageLevel)
+  return configuredIndex >= 0 && messageIndex >= configuredIndex && messageIndex < LOG_LEVELS.indexOf('off')
 }
 
 // =============================================================================
@@ -116,7 +125,7 @@ Map mainPage() {
     }
     section('Logging') {
       input 'logLevel', 'enum', title: 'Logging level',
-        options: [trace: 'Trace', debug: 'Debug', info: 'Info', warn: 'Warn', error: 'Error', off: 'Off'],
+        options: [diagnostic: 'Diagnostic', trace: 'Trace', debug: 'Debug', info: 'Info', warn: 'Warn', error: 'Error', off: 'Off'],
         required: false, defaultValue: 'info'
     }
   }

@@ -25,6 +25,77 @@ import groovy.transform.Field
 import groovy.json.JsonOutput
 import java.math.BigDecimal
 
+// =============================================================================
+// Logging
+// Levels from most to least detailed; Diagnostic logs everything. The parent app's "Override child logging
+// preference" is held in memory per device and never changes this device's own preference.
+// =============================================================================
+@Field static final List<String> LOG_LEVELS = ['diagnostic', 'trace', 'debug', 'info', 'warn', 'error', 'off']
+@Field static final java.util.concurrent.ConcurrentHashMap<String, Map> LOGGING_OVERRIDE_BY_DNI = new java.util.concurrent.ConcurrentHashMap<String, Map>()
+@Field static final Map NO_LOGGING_OVERRIDE = Collections.unmodifiableMap([:])
+
+String logPrefix() { return device ? (device.label ?: device.name).toString() : (app ? (app.label ?: app.name).toString() : '') }
+// Messages are taken as Object so a GString is only rendered when its level is enabled.
+void logError(Object message) { if(loggingEnabled('error')) { log.error("${logPrefix()}: ${message}") } }
+void logWarn(Object message) { if(loggingEnabled('warn')) { log.warn("${logPrefix()}: ${message}") } }
+void logInfo(Object message) { if(loggingEnabled('info')) { log.info("${logPrefix()}: ${message}") } }
+void logDebug(Object message) { if(loggingEnabled('debug')) { log.debug("${logPrefix()}: ${message}") } }
+void logTrace(Object message) { if(loggingEnabled('trace')) { log.trace("${logPrefix()}: ${message}") } }
+void logDiagnostic(Object message) { if(loggingEnabled('diagnostic')) { log.trace("${logPrefix()}: [diagnostic] ${message}") } }
+
+/** This device's own logging level preference. */
+String getConfiguredLogLevel() {
+  if(settings.logLevel != null) { return normalizeLogLevel(settings.logLevel.toString()) }
+  if(settings.logEnable == false) { return 'off' }
+  return 'info'
+}
+
+/** The level logging uses now: the parent's override while it is on, otherwise this device's preference. */
+String getEffectiveLogLevel() {
+  Map override = loggingOverride()
+  return override != null ? override.level.toString() : getConfiguredLogLevel()
+}
+
+String normalizeLogLevel(String level) {
+  String normalized = level?.toLowerCase(Locale.ROOT)
+  return LOG_LEVELS.contains(normalized) ? normalized : 'info'
+}
+
+Boolean loggingEnabled(String messageLevel) {
+  Integer configuredIndex = LOG_LEVELS.indexOf(getEffectiveLogLevel())
+  Integer messageIndex = LOG_LEVELS.indexOf(messageLevel)
+  return configuredIndex >= 0 && messageIndex >= configuredIndex && messageIndex < LOG_LEVELS.indexOf('off')
+}
+
+/** The active override, or null when it is off. A device with none in memory asks its parent once per load. */
+Map loggingOverride() {
+  String dni = device?.getDeviceNetworkId()?.toString()
+  if(!dni) { return null }
+  Map cached = LOGGING_OVERRIDE_BY_DNI.get(dni)
+  if(cached == null) {
+    try {
+      Object fetched = parent?.childLoggingOverride()
+      cached = normalizeLoggingOverride(fetched instanceof Map ? (Map)fetched : null)
+    } catch(Exception ignored) {
+      cached = NO_LOGGING_OVERRIDE
+    }
+    LOGGING_OVERRIDE_BY_DNI.put(dni, cached)
+  }
+  return cached.isEmpty() ? null : cached
+}
+
+Map normalizeLoggingOverride(Map override) {
+  if(override == null || override.level == null) { return NO_LOGGING_OVERRIDE }
+  return Collections.unmodifiableMap([level: normalizeLogLevel(override.level.toString()),
+    executionTimers: override.executionTimers == true, upnpPayloads: override.upnpPayloads == true])
+}
+
+/** The parent sets or clears the logging override; it lives only in memory. */
+void setLoggingOverride(Map override) {
+  String dni = device?.getDeviceNetworkId()?.toString()
+  if(dni) { LOGGING_OVERRIDE_BY_DNI.put(dni, normalizeLoggingOverride(override)) }
+}
+
 metadata {
   definition(
     name: 'Sonos Advanced Alarm Manager',
@@ -85,11 +156,13 @@ metadata {
       [name: 'Room UUID (RINCON)', type: 'STRING']
     ]
   }
+  preferences {
+    input name: 'logLevel', type: 'enum', title: 'Logging level', options: [diagnostic: 'Diagnostic', trace: 'Trace', debug: 'Debug', info: 'Info', warn: 'Warn', error: 'Error', off: 'Off'], defaultValue: 'info'
+  }
 }
 
 @Field static final String SONOS_ALARM_REQUEST_ATTRIBUTE = 'sonosAlarmRequest'
 
-void logDebug(String message) { log.debug(message) }
 
 void sendParentAppRequest(String action, Map args = [:]) {
   Map payload = [version: 1, channel: 'alarmManager', action: action,

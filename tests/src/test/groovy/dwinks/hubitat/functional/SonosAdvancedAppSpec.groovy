@@ -65,6 +65,8 @@ class SonosAppPlayerDouble extends ChildDeviceWrapper {
   Boolean startupOwnsZgt() { return startupOwnsZgtValue }
   Boolean playerSetUpValue = true
   Boolean playerSetUpThisLoad() { return playerSetUpValue }
+  List<Map> loggingOverrides = []
+  void setLoggingOverride(Map override) { loggingOverrides << override }
 
   Map<String, Object> emittedAttributes() {
     return events.findAll { Map event -> event?.name != null }.collectEntries { Map event ->
@@ -297,6 +299,73 @@ class SonosAdvancedAppSpec extends Specification {
     }
     appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId, followersByCoordinator: followers, groupNamesById: names])
     if(publish) { runScheduledCallbacks(['publishZgtPlayerAttributes']) }
+  }
+
+  def "children receive no logging override until the app's override is on"() {
+    expect:
+    appScript.childLoggingOverride() == [:]
+
+    when:
+    appScript.settings.logLevel = 'trace'
+    appScript.settings.logExecutionTimers = true
+    appScript.settings.overrideChildLogging = true
+
+    then:
+    appScript.childLoggingOverride() == [level: 'trace', executionTimers: true, upnpPayloads: false]
+  }
+
+  def "the logging override reaches every Sonos Advanced child device and never changes their settings"() {
+    given:
+    appScript.settings.logLevel = 'diagnostic'
+    appScript.settings.overrideChildLogging = true
+    coordinator.typeName = 'Sonos Advanced Player'
+    follower.typeName = 'Sonos Advanced Player'
+    extra.typeName = 'Generic Component Switch'
+    coordinator.updatedSettings.logLevel = 'info'
+
+    when:
+    appScript.pushChildLoggingOverride()
+
+    then:
+    coordinator.loggingOverrides == [[level: 'diagnostic', executionTimers: false, upnpPayloads: false]]
+    follower.loggingOverrides.size() == 1
+    extra.loggingOverrides.isEmpty()
+    coordinator.updatedSettings.logLevel == 'info'
+
+    when: 'the override is switched off'
+    appScript.settings.overrideChildLogging = false
+    appScript.pushChildLoggingOverride()
+
+    then:
+    coordinator.loggingOverrides.last() == [:]
+  }
+
+  def "a level change while the override is on is pushed to the children"() {
+    given:
+    appScript.state.logLevel = 'info'
+    appScript.settings.logLevel = 'debug'
+    appScript.settings.overrideChildLogging = true
+    appScript.scheduled.clear()
+
+    when:
+    appScript.applyLogLevelChange()
+
+    then:
+    appScript.scheduled.any { List job -> job[1] == 'pushChildLoggingOverride' }
+  }
+
+  def "app execution timers log only when enabled"() {
+    given:
+    appScript.settings.logLevel = 'info'
+
+    when:
+    appScript.timedExecution('appStepA') { 1 }
+    appScript.settings.logExecutionTimers = true
+    appScript.timedExecution('appStepB') { 1 }
+
+    then:
+    !appScript.logs.any { String line -> line.contains('[timer] appStepA') }
+    appScript.logs.any { String line -> line.contains('[timer] appStepB took') }
   }
 
   def "orphan pruning removes the retired last sent child state cache"() {

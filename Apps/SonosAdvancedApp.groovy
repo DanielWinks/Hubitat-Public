@@ -64,7 +64,8 @@ import org.quartz.CronExpression
 // =============================================================================
 // Library: Utilities and Logging (inlined)
 // =============================================================================
-@Field static final List<String> APP_LOG_LEVELS = ['trace', 'debug', 'info', 'warn', 'error', 'off']
+// Levels from most to least detailed. Diagnostic logs everything: trace, execution timers and payloads.
+@Field static final List<String> APP_LOG_LEVELS = ['diagnostic', 'trace', 'debug', 'info', 'warn', 'error', 'off']
 @Field static final String GROUP_MANAGEMENT_RESULTS_KEY = 'groupManagementResults'
 @Field static final DateTimeFormatter APP_TIMESTAMP_FORMATTER = DateTimeFormatter.ofPattern('yyyy-MM-dd HH:mm:ss')
 @Field static final JsonSlurper SHARED_JSON_SLURPER = new JsonSlurper()
@@ -147,38 +148,72 @@ Boolean isValidSonosRecurrence(String recurrence) {
   return recurrence in ['ONCE', 'DAILY', 'WEEKDAYS', 'WEEKENDS']
 }
 
-void logError(String message) {
-  if(loggingEnabled('error')) {
-    if(app) { log.error("${app.label ?: app.name}: ${message}") }
-  }
-}
-void logWarn(String message) {
-  if(loggingEnabled('warn')) {
-    if(app) { log.warn("${app.label ?: app.name}: ${message}") }
-  }
-}
-void logInfo(String message) {
-  if(loggingEnabled('info')) {
-    if(app) { log.info("${app.label ?: app.name}: ${message}") }
-  }
-}
-void logDebug(String message) {
-  if(loggingEnabled('debug')) {
-    if(app) { log.debug("${app.label ?: app.name}: ${message}") }
-  }
-}
-void logTrace(String message) {
-  if(loggingEnabled('trace')) {
-    if(app) { log.trace("${app.label ?: app.name}: ${message}") }
-  }
-}
+String logPrefix() { return app ? (app.label ?: app.name).toString() : '' }
+// Messages are taken as Object so a GString is only rendered when its level is enabled.
+void logError(Object message) { if(loggingEnabled('error')) { log.error("${logPrefix()}: ${message}") } }
+void logWarn(Object message) { if(loggingEnabled('warn')) { log.warn("${logPrefix()}: ${message}") } }
+void logInfo(Object message) { if(loggingEnabled('info')) { log.info("${logPrefix()}: ${message}") } }
+void logDebug(Object message) { if(loggingEnabled('debug')) { log.debug("${logPrefix()}: ${message}") } }
+void logTrace(Object message) { if(loggingEnabled('trace')) { log.trace("${logPrefix()}: ${message}") } }
+/** The finest detail: per-step breadcrumbs that only Diagnostic shows. */
+void logDiagnostic(Object message) { if(loggingEnabled('diagnostic')) { log.trace("${logPrefix()}: [diagnostic] ${message}") } }
 
-void logPayloadAtTrace(String debugMessage, String traceMessage) {
-  if(getConfiguredLogLevel() == 'trace') {
-    logTrace(traceMessage)
+/** Log the payload when payload logging is on; otherwise the short message at debug. */
+void logPayloadAtTrace(Object debugMessage, Object payloadMessage) {
+  if(upnpPayloadsEnabled()) {
+    log.trace("${logPrefix()}: ${payloadMessage}")
   } else {
     logDebug(debugMessage)
   }
+}
+
+/** Execution timers log every timed step's duration, at any level. */
+Boolean executionTimersEnabled() {
+  return settings?.logExecutionTimers == true || getConfiguredLogLevel() == 'diagnostic'
+}
+
+/** UPnP and WebSocket payloads are logged whole, at any level. */
+Boolean upnpPayloadsEnabled() {
+  return settings?.logUpnpPayloads == true || getConfiguredLogLevel() == 'diagnostic'
+}
+
+/** Log one timed step's duration when execution timers are on. */
+void logExecutionTimer(String name, Long elapsedMs) {
+  if(executionTimersEnabled()) { log.debug("${logPrefix()}: [timer] ${name} took ${elapsedMs} ms") }
+}
+
+// =============================================================================
+// Child logging override
+// "Override child logging preference" makes every Sonos Advanced child device log at this app's level and with
+// its timer and payload options. Each device keeps the override in memory only; its own preference is untouched.
+// A device that has none in memory (a reboot or code save emptied it) asks childLoggingOverride() once.
+// =============================================================================
+/** The override children apply, or an empty map while it is off. A child entry point: reads settings only. */
+Map childLoggingOverride() {
+  if(settings?.overrideChildLogging != true) { return [:] }
+  return [level: getConfiguredLogLevel(), executionTimers: settings?.logExecutionTimers == true,
+    upnpPayloads: settings?.logUpnpPayloads == true]
+}
+
+/** Push the current override, or its removal, to every child device from an execution of its own. */
+void queueChildLoggingOverridePush() {
+  runInMillis(1, 'pushChildLoggingOverride', [overwrite: true])
+}
+
+void pushChildLoggingOverride() {
+  Map override = childLoggingOverride()
+  Integer pushed = 0
+  (app.getChildDevices() ?: []).each { ChildDeviceWrapper child ->
+    try {
+      if(!child?.getTypeName()?.toString()?.startsWith('Sonos Advanced')) { return }
+      child.setLoggingOverride(override)
+      pushed++
+    } catch(Exception e) {
+      logDebug("Could not pass the logging override to ${child.getDeviceNetworkId()}: ${e.message}")
+    }
+  }
+  logInfo(override.isEmpty() ? "Child logging override cleared on ${pushed} device(s)" :
+    "Child logging override (${override.level}) applied to ${pushed} device(s)")
 }
 
 String getConfiguredLogLevel() {
@@ -213,6 +248,8 @@ void applyLogLevelChange() {
   if(previousLevel == selectedLevel) { return }
 
   state.logLevel = selectedLevel
+  // An active override carries this level, so the children must hear about the change.
+  if(settings?.overrideChildLogging == true) { queueChildLoggingOverridePush() }
   String changeMessage = "Logging level changed from ${previousLevel} to ${selectedLevel}"
   switch(selectedLevel) {
     case 'warn': log.warn("${app.label ?: app.name}: ${changeMessage}"); break
@@ -563,7 +600,8 @@ preferences {
   'playerAppRequest', 'playerCommandRequest', 'groupAppRequest', 'groupAnnouncementProgress',
   'playerAttributeUpdate', 'putPlayerUpnpEvents', 'setZgtPayload', 'putAvtEvents', 'requestCoordinatorEvents',
   'putRcEvents', 'putCatalogSnapshot', 'putAudioClipStatus', 'playerPreferencesUpdated', 'groupPreferencesUpdated', 'playerGroupTopologyOperationUpdate',
-  'playerInitRequested', 'playerStartupPhaseComplete', 'playerStartupStatus', 'playerNotifyObserved'
+  'playerInitRequested', 'playerStartupPhaseComplete', 'playerStartupStatus', 'playerNotifyObserved',
+  'childLoggingOverride'
 ]
 // Working data that lives only in app memory (see appMemoryMap/withMemoryMap); never read or written through state.
 @Field final List<String> APP_MEMORY_KEYS = [
@@ -597,6 +635,9 @@ preferences {
 
 @Field static final Set<String> ACTIVE_APP_SETTINGS_KEYS = Collections.unmodifiableSet(new HashSet<String>([
   'logLevel',
+  'logExecutionTimers',
+  'logUpnpPayloads',
+  'overrideChildLogging',
   'useOldUi',
   'maximumTtsRetention',
   'groupAnnouncementMode',
@@ -762,6 +803,7 @@ Object timedExecution(String name, Closure body) {
   try { return body.call() }
   finally {
     Long elapsed = Math.max(0L, now() - startedAt)
+    logExecutionTimer(name, elapsed)
     reportSlowExecution(name, startedAt)
     recordStartupExecution(name, elapsed)
   }
@@ -1011,8 +1053,15 @@ Map mainPage() {
     }
     section('Logging') {
       input 'logLevel', 'enum', title: 'Logging level',
-        options: [trace: 'Trace', debug: 'Debug', info: 'Info', warn: 'Warn', error: 'Error', off: 'Off'],
+        options: [diagnostic: 'Diagnostic', trace: 'Trace', debug: 'Debug', info: 'Info', warn: 'Warn', error: 'Error', off: 'Off'],
         required: false, defaultValue: 'info', submitOnChange: true
+      input 'logExecutionTimers', 'bool', title: 'Log execution timers', required: false, defaultValue: false,
+        submitOnChange: true
+      input 'logUpnpPayloads', 'bool', title: 'Log UPnP and WebSocket payloads', required: false, defaultValue: false,
+        submitOnChange: true
+      input 'overrideChildLogging', 'bool', title: 'Override child logging preference',
+        description: 'Every Sonos Advanced device logs at this level and with these options, without changing its own setting.',
+        required: false, defaultValue: false, submitOnChange: true
     }
     if(state.updateAvailable == true) {
       section('Update Available') {
@@ -1717,6 +1766,7 @@ void configure(Boolean startup = false) {
   if(startup) { beginPlayerStartupSession('appInitialize', getHubUptimeSeconds() < 60L) }
   applyLogLevelChange()
   synchronizeDiscoveryChildLogLevel()
+  queueChildLoggingOverridePush()
   logInfo("${app.name} updated")
   // Prune retired parent keys after management state has moved to the child app.
   migrateSharedDataToAtomicState()
@@ -2249,7 +2299,7 @@ void startupSequencerCallbackBody(Map data) {
   String action = data?.action?.toString()
   List<String> allowedActions = STARTUP_STAGE_ACTIONS[stage] ?: []
   if(!allowedActions.contains(action)) {
-    logDebug("Ignoring startup callback action ${action ?: 'none'} in stage ${stage ?: 'none'}")
+    logTrace("Ignoring startup callback action ${action ?: 'none'} in stage ${stage ?: 'none'}")
     return
   }
 
@@ -2466,7 +2516,7 @@ Boolean startupStillInStage(String token, String stage) {
 Boolean startupDriverOwnsZgt(String ownerDni) {
   ChildDeviceWrapper owner = ownerDni ? getChildDevice(ownerDni) : null
   if(owner == null) { return false }
-  try { return owner.startupOwnsZgt() == true }
+  try { return timedExecution('child.startupOwnsZgt') { owner.startupOwnsZgt() } == true }
   catch(Exception e) {
     logWarn("Could not confirm ZGT ownership on ${ownerDni}: ${e.message}")
     return false
@@ -2587,7 +2637,7 @@ void startupCallZgtCandidate(String token, String dni, Long revision) {
     return
   }
   try {
-    player.startupSubscribeZgt(token)
+    timedExecution('child.startupSubscribeZgt') { player.startupSubscribeZgt(token) }
     runInMillis(STARTUP_ZGT_TIMEOUT_MS, 'startupZgtTimeout',
         [data: [token: token, revision: revision], overwrite: true])
   } catch(Exception e) {
@@ -2611,7 +2661,7 @@ void startupReleaseZgtOwnerCallback(Map data = [:]) {
   String dni = data?.dni?.toString()
   ChildDeviceWrapper player = dni ? getChildDevice(dni) : null
   if(player == null) { return }
-  try { player.releaseZgtOwnership(data?.revision != null ? (data.revision as Long) : null) }
+  try { timedExecution('child.releaseZgtOwnership') { player.releaseZgtOwnership(data?.revision != null ? (data.revision as Long) : null) } }
   catch(Exception e) { logWarn("Could not release the previous ZGT owner ${dni}: ${e.message}") }
 }
 
@@ -2879,7 +2929,7 @@ void startupStartCurrentPlayer(String token) {
   }
   startupTransitionStage(token, 'player')
   try {
-    player.startupFullInit(token)
+    timedExecution('child.startupFullInit') { player.startupFullInit(token) }
     runInMillis(STARTUP_PLAYER_ACK_TIMEOUT_MS, 'startupPlayerAckTimeout',
         [data: [token: token, dni: dni], overwrite: false])
   } catch(Exception e) {
@@ -2997,7 +3047,7 @@ void startupStartCatalogs(String token) {
     }
   }
   try {
-    owner.startupRefreshCatalogs(token)
+    timedExecution('child.startupRefreshCatalogs') { owner.startupRefreshCatalogs(token) }
     runInMillis(STARTUP_CATALOG_TIMEOUT_MS, 'startupCatalogTimeout',
         [data: [token: token], overwrite: true])
   } catch(Exception e) {
@@ -4345,7 +4395,7 @@ void handleNewUiSettingChange(String buttonName) {
       maximumTtsRetention: ['1', '3', '5', '10', '15', '30', '60', '120', '180', '240', '360', '720', '1440', 'unlimited'],
       groupAnnouncementMode: ['automatic', 'alwaysNonInterrupting', 'alwaysCoordinatorStream'],
       highPriorityAnnouncementMode: ['automatic', 'alwaysNonInterrupting', 'alwaysCoordinatorStream'],
-      logLevel: ['trace', 'debug', 'info', 'warn', 'error', 'off']
+      logLevel: ['diagnostic', 'trace', 'debug', 'info', 'warn', 'error', 'off']
     ]
     if(!(requestedEnumValue in allowedValues[settingName])) {
       logWarn("Ignored unsupported value '${requestedEnumValue}' for custom setting '${settingName}'")
@@ -5014,7 +5064,7 @@ Boolean playerAppRequestHandler(Object event) {
     Map args = request.args instanceof Map ? (Map)request.args : [:]
     Long eventAgeMs = args.createdAt != null
         ? Math.max(0L, now() - (args.createdAt as Long)) : -1L
-    logDebug("Received player app request action=${request.action ?: 'unknown'}, eventRequestId=${request.requestId ?: 'unknown'}, ttsRequestId=${args.requestId ?: 'none'}, correlation=${args.correlationId ?: 'none'}, sourceDni=${playerDni}, ageMs=${eventAgeMs}")
+    logTrace("Received player app request action=${request.action ?: 'unknown'}, eventRequestId=${request.requestId ?: 'unknown'}, ttsRequestId=${args.requestId ?: 'none'}, correlation=${args.correlationId ?: 'none'}, sourceDni=${playerDni}, ageMs=${eventAgeMs}")
     switch(request.action?.toString()) {
       case 'refreshPolicy':
         runInMillis(1, 'refreshPlayerPolicyCallback', [overwrite: false, data: [playerDni: playerDni]])
@@ -5126,7 +5176,7 @@ void deliverZgtElection(Map data) {
       }
     }
     countDiagnostic("zgtElectionDelivered:${result}".toString())
-    try { player.zgtElectionResult(result, currentRevision) }
+    try { timedExecution('child.zgtElectionResult') { player.zgtElectionResult(result, currentRevision) } }
     catch(Exception e) { logWarn("Could not deliver ZGT election result to ${playerDni}: ${e.message}") }
   }
 }
@@ -8229,7 +8279,7 @@ void deliverZgtRelease(Map data) {
   }
   Long revision = current != null ? zgtElectionRevision(current) : ((data?.revision ?: 0L) as Long)
   withMemoryMap(ZGT_GRANTED_MEMORY_KEY) { Map<String, Map> granted -> granted.remove(playerDni) }
-  try { player.releaseZgtOwnership(revision) }
+  try { timedExecution('child.releaseZgtOwnership') { player.releaseZgtOwnership(revision) } }
   catch(Exception e) { logWarn("Could not tell ${playerDni} to release its ZGT subscription: ${e.message}") }
 }
 
@@ -10065,7 +10115,7 @@ void queueGroupDeviceState(String groupDni, Map attributes) {
   }
   if(!added) { return }
   if(startupMode) {
-    logDebug("Holding group state for ${groupDni} until player startup opens")
+    logTrace("Holding group state for ${groupDni} until player startup opens")
     return
   }
   // Re-arm on every enqueue; the drain claims whatever is pending when it runs.
@@ -10109,12 +10159,12 @@ void drainGroupStateUpdates() {
         if(changed.containsKey(name) && groupDevice.currentValue(name)?.toString() == changed[name]?.toString()) { changed.remove(name) }
       }
       if(changed.isEmpty()) {
-        logDebug("Group state for ${groupDni} already current: attributes=${attributes.keySet()}")
+        logTrace("Group state for ${groupDni} already current: attributes=${attributes.keySet()}")
         return
       }
-      logDebug("Delivering group state to ${groupDni}: attributes=${changed.keySet()}")
+      logTrace("Delivering group state to ${groupDni}: attributes=${changed.keySet()}")
       deliverGroupAttributes(groupDevice, changed)
-      logDebug("Attempted ${attributes.size()} group state event(s) for ${groupDni}")
+      logDiagnostic("Attempted ${attributes.size()} group state event(s) for ${groupDni}")
     }
   }
 }

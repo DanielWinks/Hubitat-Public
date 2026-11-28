@@ -6,6 +6,7 @@ class DeviceWrapper {
   String displayName
   String label
   String name
+  String typeName
   Map<String, Object> currentValues = [:]
   Map<String, String> dataValues = [:]
   Map<String, Object> updatedSettings = [:]
@@ -20,6 +21,7 @@ class DeviceWrapper {
   String getDisplayName()     { displayName }
   String getLabel()           { label ?: displayName }
   String getName()            { name ?: displayName }
+  String getTypeName()        { typeName }
   String getDataValue(String key) { dataValues[key] }
   void updateDataValue(String key, String value) { dataValues[key] = value }
   void removeDataValue(String key) { dataValues.remove(key) }

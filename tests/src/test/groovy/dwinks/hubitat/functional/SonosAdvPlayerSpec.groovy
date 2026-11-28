@@ -1704,6 +1704,7 @@ class SonosAdvPlayerSpec extends Specification {
 
   def setup() {
     driver.metaClass = driver.class.metaClass
+    driver.LOGGING_OVERRIDE_BY_DNI.clear()
     parentPlayerUpdates.clear()
     parentPlayerRequests.clear()
     parentPlayerPresence.clear()
@@ -4344,6 +4345,7 @@ class SonosAdvPlayerSpec extends Specification {
 
   def "ZGT notification logs header values with SEQ 0"() {
     given:
+    driver.settings.logLevel = 'diagnostic'
     driver.device.deviceNetworkId = 'SONOS-TEST-DNI'
     String zoneState = '<ZoneGroups><ZoneGroup ID="G1:1" Coordinator="RINCON_TEST">' +
       '<ZoneGroupMember UUID="RINCON_TEST" ZoneName="Test Speaker" Location="http://192.168.1.50:1400/xml/device_description.xml"/>' +
@@ -4369,6 +4371,7 @@ class SonosAdvPlayerSpec extends Specification {
 
   def "ZGT notification logs header values with SEQ greater than 0"() {
     given:
+    driver.settings.logLevel = 'diagnostic'
     driver.device.deviceNetworkId = 'SONOS-TEST-DNI'
     String zoneState = '<ZoneGroups><ZoneGroup ID="G1:1" Coordinator="RINCON_TEST">' +
       '<ZoneGroupMember UUID="RINCON_TEST" ZoneName="Test Speaker"/></ZoneGroup></ZoneGroups>'
@@ -4389,6 +4392,7 @@ class SonosAdvPlayerSpec extends Specification {
 
   def "AVT notification logs header values with SEQ 0"() {
     given:
+    driver.settings.logLevel = 'diagnostic'
     driver.device.deviceNetworkId = 'SONOS-TEST-DNI'
     String body = '<propertyset><property><LastChange>&lt;Event&gt;&lt;InstanceID val="0"&gt;&lt;TransportState val="PLAYING"/&gt;&lt;/InstanceID&gt;&lt;/Event&gt;</LastChange></property></propertyset>'
     String raw = 'mac:AA:BB:CC:DD:EE:FF\r\nNOTIFY /avt/test-token HTTP/1.1\r\n' +
@@ -5197,15 +5201,18 @@ class SonosAdvPlayerSpec extends Specification {
     driver.logError('visible')
 
     then:
-    driver.logs.size() == 2
+    driver.logs.size() == 1
     driver.logs.every { String entry -> entry.contains('visible') }
   }
 
-  def "raw diagnostic payloads are logged only at trace level"() {
+  def "UPnP payloads are logged only with the payload option or at Diagnostic, never at plain Trace"() {
     given:
     String xml = '<ZoneGroupState>' + ('x' * 2400) + '</ZoneGroupState>'
     driver.logs.clear()
     driver.settings.logLevel = 'info'
+    Closure<List<String>> payloadLogs = { ->
+      driver.logs.findAll { String entry -> entry.startsWith('TRACE Test Device: UPnP AVTransport NOTIFY XML;') }
+    }
 
     when:
     driver.logUpnpXmlAtTrace('AVTransport', 'TEST-DNI', xml)
@@ -5214,25 +5221,136 @@ class SonosAdvPlayerSpec extends Specification {
     driver.logs.empty
 
     when:
-    driver.settings.logLevel = 'debug'
-    driver.logUpnpXmlAtTrace('AVTransport', 'TEST-DNI', xml)
-
-    then:
-    driver.logs.size() == 2
-    driver.logs.every { String entry -> entry.contains('XML body omitted') && !entry.contains(xml) }
-
-    when:
-    driver.logs.clear()
     driver.settings.logLevel = 'trace'
     driver.logUpnpXmlAtTrace('AVTransport', 'TEST-DNI', xml)
-    List<String> payloadLogs = driver.logs.findAll { String entry ->
-      entry.startsWith('TRACE Test Device: UPnP AVTransport NOTIFY XML;')
-    }
+
+    then: 'trace shows only the short line'
+    driver.logs.size() == 1
+    driver.logs.every { String entry -> entry.contains('XML body omitted') && !entry.contains(xml) }
+
+    when: 'the payload option logs the payload whatever the level'
+    driver.logs.clear()
+    driver.settings.logLevel = 'info'
+    driver.settings.logUpnpPayloads = true
+    driver.logUpnpXmlAtTrace('AVTransport', 'TEST-DNI', xml)
 
     then:
-    payloadLogs.size() == 1
-    payloadLogs[0].contains("dni=TEST-DNI; length=${xml.length()}; data=")
-    payloadLogs[0].substring(payloadLogs[0].indexOf(' data=') + 6) == StringEscapeUtils.escapeHtml4(xml)
+    payloadLogs().size() == 1
+    payloadLogs()[0].contains("dni=TEST-DNI; length=${xml.length()}; data=")
+    payloadLogs()[0].substring(payloadLogs()[0].indexOf(' data=') + 6) == StringEscapeUtils.escapeHtml4(xml)
+
+    when: 'Diagnostic logs payloads without the option'
+    driver.logs.clear()
+    driver.settings.logUpnpPayloads = false
+    driver.settings.logLevel = 'diagnostic'
+    driver.logUpnpXmlAtTrace('AVTransport', 'TEST-DNI', xml)
+
+    then:
+    payloadLogs().size() == 1
+  }
+
+  def "a disabled level never renders its message"() {
+    given:
+    driver.settings.logLevel = 'info'
+    Integer renders = 0
+    Object expensive = new Object() { String toString() { renders++; return 'rendered' } }
+
+    when:
+    driver.logDebug("debug ${expensive}")
+    driver.logTrace("trace ${expensive}")
+    driver.logDiagnostic("diagnostic ${expensive}")
+    driver.logInfo("info ${expensive}")
+    List<String> rendered = driver.logs.collect { Object entry -> entry.toString() }
+
+    then: 'only the enabled Info line is rendered'
+    renders == 1
+    rendered.size() == 1
+    rendered[0].contains('info rendered')
+  }
+
+  def "execution timers log every timed step only when enabled or at Diagnostic"() {
+    given:
+    driver.settings.logLevel = 'info'
+
+    when:
+    driver.timedExecution('stepA') { 1 }
+
+    then:
+    !driver.logs.any { String entry -> entry.contains('[timer] stepA') }
+
+    when:
+    driver.settings.logExecutionTimers = true
+    driver.timedExecution('stepB') { 1 }
+
+    then:
+    driver.logs.any { String entry -> entry.contains('[timer] stepB took') }
+
+    when:
+    driver.settings.logExecutionTimers = false
+    driver.settings.logLevel = 'diagnostic'
+    driver.timedExecution('stepC') { 1 }
+
+    then:
+    driver.logs.any { String entry -> entry.contains('[timer] stepC took') }
+  }
+
+  def "the parent's logging override replaces the player's level without changing its preference"() {
+    given:
+    driver.settings.logLevel = 'info'
+    driver.LOGGING_OVERRIDE_BY_DNI.clear()
+
+    when:
+    driver.setLoggingOverride([level: 'trace', executionTimers: true, upnpPayloads: false])
+    driver.logTrace('traced while overridden')
+
+    then:
+    driver.settings.logLevel == 'info'
+    driver.getEffectiveLogLevel() == 'trace'
+    driver.executionTimersEnabled()
+    !driver.upnpPayloadsEnabled()
+    driver.logs.any { String entry -> entry.contains('traced while overridden') }
+
+    when: 'the parent clears the override'
+    driver.logs.clear()
+    driver.setLoggingOverride([:])
+    driver.logTrace('hidden again')
+
+    then:
+    driver.getEffectiveLogLevel() == 'info'
+    driver.logs.empty
+  }
+
+  def "a player with no override in memory asks its parent once"() {
+    given:
+    driver.settings.logLevel = 'info'
+    driver.LOGGING_OVERRIDE_BY_DNI.clear()
+    Integer asks = 0
+    driver.metaClass.getParent = { -> new Expando(childLoggingOverride: { -> asks++; [level: 'debug'] }) }
+
+    when:
+    driver.logDebug('first')
+    driver.logDebug('second')
+
+    then:
+    asks == 1
+    driver.logs.findAll { String entry -> entry.contains('first') || entry.contains('second') }.size() == 2
+  }
+
+  def "the player passes the override to its own Sonos Advanced child devices"() {
+    given:
+    driver.LOGGING_OVERRIDE_BY_DNI.clear()
+    List<Map> received = []
+    Expando sonosChild = new Expando(getTypeName: { -> 'Sonos Advanced Battery Status' }, getDeviceNetworkId: { -> 'CHILD-1' },
+      setLoggingOverride: { Map override -> received << override })
+    Expando genericChild = new Expando(getTypeName: { -> 'Generic Component Switch' }, getDeviceNetworkId: { -> 'CHILD-2' },
+      setLoggingOverride: { Map override -> throw new IllegalStateException('must not be called') })
+    driver.metaClass.getChildDevices = { -> [sonosChild, genericChild] }
+
+    when:
+    driver.setLoggingOverride([level: 'diagnostic'])
+
+    then:
+    received == [[level: 'diagnostic']]
   }
 
   def "player audioClip commands are handed to the parent app with priority metadata"() {

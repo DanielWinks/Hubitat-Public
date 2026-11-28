@@ -39,6 +39,7 @@ class SonosAdvGroupSpec extends Specification {
     driver.locationEvents.clear()
     driver.runtimeState.clear()
     driver.state.clear()
+    driver.LOGGING_OVERRIDE_BY_DNI.clear()
     driver.PARENT_SEQUENCE_BY_DNI.clear()
     driver.device.deviceNetworkId = 'SONOS-GROUP-TEST-DNI'
     driver.device.dataValues.clear()
@@ -57,6 +58,31 @@ class SonosAdvGroupSpec extends Specification {
       groupId: 'GROUP-1', coordinatorId: coordinatorId,
       playerIds: playerIds, playerNames: playerNames
     ]]])
+  }
+
+  def "the parent's logging override sets the group's level without changing its preference"() {
+    given:
+    driver.settings = [logLevel: 'warn']
+    driver.LOGGING_OVERRIDE_BY_DNI.clear()
+    driver.metaClass.getParent = { -> new Expando(childLoggingOverride: { -> [:] }) }
+
+    when:
+    driver.logInfo('hidden at warn')
+
+    then:
+    driver.logs.empty
+
+    when:
+    driver.setLoggingOverride([level: 'diagnostic'])
+    driver.logDiagnostic('shown while overridden')
+
+    then:
+    driver.settings.logLevel == 'warn'
+    driver.logs.any { String entry -> entry.contains('[diagnostic] shown while overridden') }
+
+    cleanup:
+    driver.LOGGING_OVERRIDE_BY_DNI.clear()
+    driver.metaClass = null
   }
 
   def "group preference save schedules the full refresh and sends the snapshot directly"() {
