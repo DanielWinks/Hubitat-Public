@@ -7,7 +7,6 @@
   "engines": { "vscode": "^1.85.0" },
   "categories": ["Other"],
   "files": ["extension.js", "README.md", "LICENSE", "package.json"],
-  "activationEvents": ["onCommand:hubitatDynamicPublisher.publishActive"],
   "main": "./extension.js",
   "contributes": {
     "commands": [{ "command": "hubitatDynamicPublisher.publishActive", "title": "Hubitat: Publish Active App or Driver" }],
