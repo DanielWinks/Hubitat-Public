@@ -63,6 +63,8 @@ class SonosAppPlayerDouble extends ChildDeviceWrapper {
   Boolean startupBusy() { return startupBusyValue }
   Boolean startupOwnsZgtValue = true
   Boolean startupOwnsZgt() { return startupOwnsZgtValue }
+  Boolean playerSetUpValue = true
+  Boolean playerSetUpThisLoad() { return playerSetUpValue }
 
   Map<String, Object> emittedAttributes() {
     return events.findAll { Map event -> event?.name != null }.collectEntries { Map event ->
@@ -5213,6 +5215,105 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.scheduled.any { List job -> job[1] == 'startupSequencerCallback' && job[2].data.token == followUp.token }
     appScript.logs.any { String line -> line.startsWith('INFO') && line.contains('Deferred startup summary') }
   }
+
+  List<String> topologyListingAllPlayers() {
+    return ['RINCON_COORD', 'RINCON_FOLLOW', 'RINCON_EXTRA']
+  }
+
+  def "a topology report queues startup for a listed player that has not been set up since it loaded"() {
+    given:
+    installStartupClock()
+    appScript.appMemory().remove(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+    extra.playerSetUpValue = false
+
+    when:
+    appScript.startupQueueUnstartedPlayers(topologyListingAllPlayers())
+    Map session = (Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+
+    then:
+    session.registered.keySet() as List == [extra.deviceNetworkId]
+    session.registered[extra.deviceNetworkId].reason == 'zgtArrival'
+    appScript.playerStartupStatus(extra.deviceNetworkId) == 'queued'
+    appScript.scheduled.any { List job -> job[1] == 'startupSequencerCallback' && job[2].data.token == session.token }
+  }
+
+  def "a topology report queues a player the running session skipped"() {
+    given:
+    installStartupClock()
+    Map session = createStartupSession('skip-token', 'player', [coordinator.deviceNetworkId])
+    session.playerQueue = [coordinator.deviceNetworkId]
+    session.playerQueueBuilt = true
+    session.playerIndex = 0
+    session.currentDni = coordinator.deviceNetworkId
+    session.registered[extra.deviceNetworkId] = [reason: 'firstSinceLoad', status: 'skipped',
+      requestedAt: appScript.now(), registeredAt: appScript.now(), acks: [:]]
+    extra.playerSetUpValue = false
+
+    when:
+    appScript.startupQueueUnstartedPlayers(topologyListingAllPlayers())
+
+    then:
+    session.registered[extra.deviceNetworkId].status == 'queued'
+    session.playerQueue == [coordinator.deviceNetworkId, extra.deviceNetworkId]
+    appScript.playerStartupStatus(extra.deviceNetworkId) == 'queued'
+  }
+
+  def "a topology report leaves alone a player the running session is already starting"() {
+    given:
+    installStartupClock()
+    Map session = createStartupSession('busy-token', 'player', [coordinator.deviceNetworkId, extra.deviceNetworkId])
+    session.playerQueue = [coordinator.deviceNetworkId, extra.deviceNetworkId]
+    session.playerQueueBuilt = true
+    session.playerIndex = 0
+    session.currentDni = coordinator.deviceNetworkId
+    coordinator.playerSetUpValue = false
+    extra.playerSetUpValue = false
+    appScript.scheduled.clear()
+
+    when:
+    appScript.startupQueueUnstartedPlayers(topologyListingAllPlayers())
+
+    then:
+    session.playerQueue == [coordinator.deviceNetworkId, extra.deviceNetworkId]
+    session.registered.keySet() as List == [coordinator.deviceNetworkId, extra.deviceNetworkId]
+    !appScript.scheduled.any { List job -> job[1] == 'startupSequencerCallback' }
+  }
+
+  def "each published ZGT report checks every listed player for one that needs startup"() {
+    given:
+    List<List<String>> checked = []
+    appScript.metaClass.startupQueueUnstartedPlayers = { Collection<String> rincons -> checked << (rincons as List) }
+    appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId, epoch: 1L, sequence: 1L,
+      followersByCoordinator: ['RINCON_COORD': ['RINCON_FOLLOW'], 'RINCON_EXTRA': []],
+      groupNamesById: ['RINCON_COORD:1': 'Downstairs', 'RINCON_EXTRA:2': 'Office']])
+
+    when:
+    appScript.publishZgtPlayerAttributes()
+
+    then:
+    checked.size() == 1
+    checked[0] as Set == ['RINCON_COORD', 'RINCON_FOLLOW', 'RINCON_EXTRA'] as Set
+  }
+
+  def "a returning speaker in a published ZGT report is queued for startup end to end"() {
+    given:
+    installStartupClock()
+    appScript.appMemory().remove(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+    extra.playerSetUpValue = false
+    appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId, epoch: 1L, sequence: 1L,
+      followersByCoordinator: ['RINCON_COORD': ['RINCON_FOLLOW'], 'RINCON_EXTRA': []],
+      groupNamesById: ['RINCON_COORD:1': 'Downstairs', 'RINCON_EXTRA:2': 'Office']])
+
+    when:
+    appScript.publishZgtPlayerAttributes()
+    Map session = (Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+
+    then:
+    session.registered.keySet() as List == [extra.deviceNetworkId]
+    session.registered[extra.deviceNetworkId].reason == 'zgtArrival'
+    appScript.playerStartupStatus(extra.deviceNetworkId) == 'queued'
+  }
+
 
   def "a finished session reports done only for players it actually finished"() {
     given:

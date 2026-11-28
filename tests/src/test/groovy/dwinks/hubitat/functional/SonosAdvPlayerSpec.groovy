@@ -2166,6 +2166,40 @@ class SonosAdvPlayerSpec extends Specification {
     setupCalls == 5
   }
 
+  def "full startup counts a websocket that opened before the phase began"() {
+    given:
+    List<Map> acknowledgements = []
+    driver.runtimeState.clear()
+    driver.runtimeState[driver.LOCAL_PREP_RUNTIME_KEY] = true
+    driver.runtimeState.websocketStatus = 'open'
+    driver.metaClass.getParent = { -> new Expando(playerStartupPhaseComplete: { String dni, String phase, String token, Boolean degraded ->
+      acknowledgements << [dni: dni, phase: phase, token: token, degraded: degraded]
+    }) }
+    driver.metaClass.subscribeToMrRcEvents = { String token, String phase -> }
+    driver.metaClass.subscribeToMrGrcEvents = { String token, String phase -> }
+    driver.metaClass.subscribeToAVTransport = { String token, String phase -> }
+    driver.metaClass.hasHTPlaybackCapability = { -> false }
+    driver.metaClass.scheduleWebsocketHealthCheck = { -> }
+    driver.metaClass.requestPlayerProfile = { Integer attempt, String token -> }
+    driver.metaClass.syncDiagnosticState = { -> }
+
+    when:
+    driver.startupFullInit('startup-1')
+
+    then:
+    websocketConnections.isEmpty()
+    driver.startupBusy()
+    acknowledgements.isEmpty()
+
+    when:
+    ['subscribe:renderingControl', 'subscribe:groupRenderingControl', 'subscribe:avTransport', 'profile']
+        .each { String work -> driver.settleStartupWork('full', 'startup-1', work, false) }
+
+    then:
+    !driver.startupBusy()
+    acknowledgements == [[dni: 'SONOS-TEST-DNI', phase: 'full', token: 'startup-1', degraded: false]]
+  }
+
   def "a completed phase rejects its old token after a later startup token becomes current"() {
     given:
     driver.runtimeState.clear()
@@ -2513,6 +2547,82 @@ class SonosAdvPlayerSpec extends Specification {
     driver.getWebSocketStatus() == 'closed'
     driver.scheduled.any { List job -> job[1] == 'retryWebSocketConnection' }
   }
+
+  def "health check on a set-up player with a closed socket reports offline and schedules a reconnect"() {
+    given:
+    driver.runtimeState.websocketStatus = 'closed'
+    driver.metaClass.syncDiagnosticState = { -> }
+    driver.metaClass.getParent = { -> new Expando(playerAppRequest: { Map payload ->
+      parentPlayerRequests << new LinkedHashMap(payload)
+      true
+    }) }
+
+    when:
+    driver.websocketHealthCheck()
+
+    then:
+    parentPlayerRequests*.action == ['reportPlayerOffline']
+    driver.scheduled.any { List job -> job[1] == 'retryWebSocketConnection' }
+    driver.scheduled.any { List job -> job[1] == 'websocketHealthCheck' }
+  }
+
+  def "health check before this load's setup neither reconnects nor reports the player offline"() {
+    given:
+    driver.runtimeState.remove(driver.INITIALIZED_RUNTIME_KEY)
+    driver.runtimeState.websocketStatus = 'closed'
+    driver.runtimeState["${driver.INIT_SEEN_RUNTIME_PREFIX}SONOS-TEST-DNI".toString()] = true
+    driver.metaClass.syncDiagnosticState = { -> }
+    driver.metaClass.getParent = { -> new Expando(playerAppRequest: { Map payload ->
+      parentPlayerRequests << new LinkedHashMap(payload)
+      true
+    }) }
+
+    when:
+    driver.websocketHealthCheck()
+
+    then:
+    parentPlayerRequests.isEmpty()
+    websocketConnections.isEmpty()
+    driver.runtimeState[driver.ZGT_OFFLINE_REPORTED_RUNTIME_KEY] == null
+    !driver.scheduled.any { List job -> job[1] in ['retryWebSocketConnection', 'initializeAfterReload'] }
+    driver.scheduled.any { List job -> job[1] == 'websocketHealthCheck' }
+  }
+
+  def "health check after a code-save reload routes setup through the app instead of reconnecting"() {
+    given:
+    driver.runtimeState.remove(driver.INITIALIZED_RUNTIME_KEY)
+    driver.runtimeState.websocketStatus = 'closed'
+    driver.metaClass.syncDiagnosticState = { -> }
+    driver.metaClass.getParent = { -> new Expando(playerAppRequest: { Map payload ->
+      parentPlayerRequests << new LinkedHashMap(payload)
+      true
+    }) }
+
+    when:
+    driver.websocketHealthCheck()
+
+    then:
+    parentPlayerRequests.isEmpty()
+    websocketConnections.isEmpty()
+    !driver.scheduled.any { List job -> job[1] == 'retryWebSocketConnection' }
+    driver.scheduled.any { List job -> job[1] == 'initializeAfterReload' }
+  }
+
+  def "a reconnect retry before this load's setup does not open the socket"() {
+    given:
+    driver.runtimeState.remove(driver.INITIALIZED_RUNTIME_KEY)
+    driver.runtimeState.websocketStatus = 'closed'
+    driver.runtimeState[driver.WS_RETRY_SCHEDULED_KEY] = true
+
+    when:
+    driver.retryWebSocketConnection()
+
+    then:
+    websocketConnections.isEmpty()
+    driver.getWebSocketStatus() == 'closed'
+    driver.runtimeState[driver.WS_RETRY_SCHEDULED_KEY] == null
+  }
+
 
   def "a retry that races uninstall cannot reopen the socket"() {
     given:
@@ -3659,6 +3769,59 @@ class SonosAdvPlayerSpec extends Specification {
     job != null
     job[0] == 73440 - driver.getDeviceResubJitterSeconds()
   }
+
+  def "per-player renewal from before this load's setup sends nothing"() {
+    given:
+    driver.runtimeState.remove(driver.INITIALIZED_RUNTIME_KEY)
+
+    when:
+    driver."${handler}"()
+
+    then:
+    rawRequests.isEmpty()
+    rawConnections.isEmpty()
+
+    where:
+    handler << ['resubscribeToAVTransport', 'resubscribeToMrRcEvents', 'resubscribeToMrGrcEvents',
+                'resubscribeToHtControlEvents']
+  }
+
+  def "per-player renewal on a set-up player still subscribes"() {
+    when:
+    driver."${handler}"()
+
+    then:
+    rawRequests.size() == 1
+    rawRequests[0].startsWith("SUBSCRIBE ${eventUrl} HTTP/1.1")
+
+    where:
+    handler                        | eventUrl
+    'resubscribeToAVTransport'     | '/MediaRenderer/AVTransport/Event'
+    'resubscribeToMrRcEvents'      | '/MediaRenderer/RenderingControl/Event'
+    'resubscribeToMrGrcEvents'     | '/MediaRenderer/GroupRenderingControl/Event'
+    'resubscribeToHtControlEvents' | '/HTControl/Event'
+  }
+
+
+  def "a startup subscribe that finds the subscription already valid still settles its work"() {
+    given:
+    List<Map> acknowledgements = []
+    driver.metaClass.getParent = { -> new Expando(playerStartupPhaseComplete: { String dni, String phase, String token, Boolean degraded ->
+      acknowledgements << [phase: phase, token: token, degraded: degraded]
+    }) }
+    driver.setSid('avTransport', 'uuid:live')
+    driver.subscriptionExpiryEpochs.put('SONOS-TEST-DNI-avTransport', Instant.now().getEpochSecond() + 7200L)
+    driver.beginStartupPhase('full', 'startup-1', ['subscribe:avTransport'])
+
+    when:
+    driver.subscribeToAVTransport('startup-1', 'full')
+
+    then:
+    rawRequests.isEmpty()
+    !driver.startupBusy()
+    acknowledgements == [[phase: 'full', token: 'startup-1', degraded: false]]
+  }
+
 
   def "expired renewal accepts the replacement SID returned by a fresh subscribe"() {
     given:
@@ -4978,20 +5141,14 @@ class SonosAdvPlayerSpec extends Specification {
     driver.logs.clear()
     driver.settings.logLevel = 'trace'
     driver.logUpnpXmlAtTrace('AVTransport', 'TEST-DNI', xml)
-    List<Map> chunks = driver.logs.findAll { String entry ->
+    List<String> payloadLogs = driver.logs.findAll { String entry ->
       entry.startsWith('TRACE Test Device: UPnP AVTransport NOTIFY XML;')
-    }.collect { String entry ->
-      List<String> marker = (entry =~ /chunk=(\d+)\/(\d+)/)[0] as List<String>
-      [index: marker[1] as Integer, data: entry.substring(entry.indexOf(' data=') + 6)]
-    }.sort { Map left, Map right -> left.index <=> right.index }
+    }
 
     then:
-    chunks.size() > 1
-    chunks.every { Map chunk -> chunk.data.toString().length() <= 900 }
-    chunks.collect { Map chunk -> chunk.data }.join() == StringEscapeUtils.escapeHtml4(xml)
-    chunks.any { Map chunk -> chunk.data.toString().contains('&lt;') }
-    driver.logs.findAll { String entry -> entry.contains('UPnP AVTransport NOTIFY XML;') }
-      .every { String entry -> entry.length() < 1400 }
+    payloadLogs.size() == 1
+    payloadLogs[0].contains("dni=TEST-DNI; length=${xml.length()}; data=")
+    payloadLogs[0].substring(payloadLogs[0].indexOf(' data=') + 6) == StringEscapeUtils.escapeHtml4(xml)
   }
 
   def "player audioClip commands are handed to the parent app with priority metadata"() {

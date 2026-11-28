@@ -60,6 +60,11 @@ test {
   // workers, so small specs finish alongside them.
   maxParallelForks = Math.min(8, Math.max(2, Runtime.getRuntime().availableProcessors()))
   maxHeapSize = '768m'
+  // Specs load production sources from ../Apps, ../Drivers and ../Libraries at runtime. Declare them so the
+  // build cache and up-to-date checks rerun the tests when only production code changes.
+  inputs.dir('../Apps').withPropertyName('hubitatApps').withPathSensitivity(PathSensitivity.RELATIVE)
+  inputs.dir('../Drivers').withPropertyName('hubitatDrivers').withPathSensitivity(PathSensitivity.RELATIVE)
+  inputs.dir('../Libraries').withPropertyName('hubitatLibraries').withPathSensitivity(PathSensitivity.RELATIVE)
   testLogging {
     events 'passed', 'skipped', 'failed'
     exceptionFormat 'full'

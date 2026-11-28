@@ -48,6 +48,59 @@ class HubitatLogsMCPSpec extends Specification {
     body.nextCursor == null
   }
 
+  def "long log messages are kept whole and cut only when a page is rendered"() {
+    given:
+    String longMessage = 'x' * 1500 + 'END'
+    Map parsed = app.parseHistoricalLogRow("2026-01-01 12:00:00.000\tinfo\tapp|126|Sonos|${longMessage}".toString())
+    Map snapshot = app.createSearchSnapshot([parsed, [message: 'short']], System.currentTimeMillis(), 2, false)
+
+    when:
+    Map byDefault = (Map) new JsonSlurper().parseText(app.renderLogPage(snapshot, 0, 25, false).content[0].text)
+    Map whole = (Map) new JsonSlurper().parseText(app.renderLogPage(snapshot, 0, 25, false, 16000).content[0].text)
+    Map continued = (Map) new JsonSlurper().parseText(app.continueLogSearch("${snapshot.id}:0".toString(), 1, 'logs', 16000).content[0].text)
+
+    then:
+    parsed.message == longMessage
+    byDefault.entries[0].message.length() == 1400
+    byDefault.entries[0].truncated == true
+    byDefault.entries[0].messageLength == 1503
+    byDefault.entries[1] == [message: 'short']
+    whole.entries[0].message == longMessage
+    whole.entries[0].truncated == null
+    continued.entries[0].message == longMessage
+    snapshot.entries[0].message == longMessage
+  }
+
+  def "maxMessageChars is validated and defaults to the compact length"() {
+    expect:
+    app.validateLogFilters([:], true).messageChars == 1400
+    app.validateLogFilters([maxMessageChars: 16000], true).messageChars == 16000
+    app.validateLogFilters([maxMessageChars: value], true).error
+
+    where:
+    value << [0, 16001, 'bad']
+  }
+
+  def "log summary keeps repeated issue messages compact"() {
+    given:
+    String longMessage = 'w' * 2000
+    app.metaClass.getParsedLogSnapshot = { ->
+      [entries: [[timestamp: '2026-01-01 12:00:00.000', level: 'WARN', sourceType: 'app', sourceId: '1', sourceName: 'A', message: longMessage]],
+       fetchedAt: System.currentTimeMillis(), rawCount: 1, cacheHit: true]
+    }
+
+    when:
+    Map body = (Map) new JsonSlurper().parseText(app.summarizeLogs([:]).content[0].text)
+
+    then:
+    body.repeatedIssues[0].message.length() == 1400
+    body.repeatedIssues[0].truncated == true
+    body.latestWarningsAndErrors[0].message.length() == 1400
+
+    cleanup:
+    app.metaClass = null
+  }
+
   def "timeline combines selected app and device logs in stable chronological order"() {
     given:
     List<Map> rows = [

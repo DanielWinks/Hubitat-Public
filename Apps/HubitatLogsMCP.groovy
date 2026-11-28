@@ -64,6 +64,10 @@ import java.text.SimpleDateFormat
 @Field static final int DEFAULT_PAGE_SIZE = 25
 @Field static final int MAX_PAGE_SIZE = 50
 @Field static final int MAX_RESPONSE_BYTES = 65000
+// Log messages are kept whole (up to MAX_MESSAGE_CHARS) in the cache and cut only when a page is rendered, so a
+// caller can ask for the full text of a long message with maxMessageChars.
+@Field static final int DEFAULT_MESSAGE_CHARS = 1400
+@Field static final int MAX_MESSAGE_CHARS = 16000
 @Field static final long LOG_CACHE_TTL_MS = 3000L
 @Field static final long SEARCH_SNAPSHOT_TTL_MS = 60000L
 @Field static final int MAX_SEARCH_SNAPSHOTS = 8
@@ -245,6 +249,7 @@ Map logsToolDefinition() {
                 since: [type: "string", description: "Inclusive timestamp, formatted YYYY-MM-DD HH:mm:ss.SSS."],
                 before: [type: "string", description: "Exclusive timestamp, formatted YYYY-MM-DD HH:mm:ss.SSS."],
                 maxEntries: [type: "integer", minimum: 1, maximum: MAX_PAGE_SIZE, description: "Page size (default ${DEFAULT_PAGE_SIZE}, maximum ${MAX_PAGE_SIZE})."],
+                maxMessageChars: maxMessageCharsSchema(),
                 cursor: [type: "string", description: "Opaque cursor returned by the previous page."]
             ],
             additionalProperties: false
@@ -299,9 +304,15 @@ Map timelineToolDefinition() {
             appIds: [type: "array", items: [type: "integer", minimum: 1], maxItems: 50],
             deviceIds: [type: "array", items: [type: "integer", minimum: 1], maxItems: 50],
             maxEntries: [type: "integer", minimum: 1, maximum: MAX_PAGE_SIZE],
-            cursor: [type: "string", description: "Continue a previous timeline snapshot; other filters are ignored."]
+            maxMessageChars: maxMessageCharsSchema(),
+            cursor: [type: "string", description: "Continue a previous timeline snapshot; other filters except maxEntries and maxMessageChars are ignored."]
         ], additionalProperties: false]
     ]
+}
+
+Map maxMessageCharsSchema() {
+    return [type: "integer", minimum: 1, maximum: MAX_MESSAGE_CHARS,
+        description: "Characters of each message to return (default ${DEFAULT_MESSAGE_CHARS}, maximum ${MAX_MESSAGE_CHARS}). A cut message carries truncated=true and its full messageLength. Use a larger value with a small maxEntries to read a long message whole."]
 }
 
 Map deviceDetailsToolDefinition() {
@@ -1432,10 +1443,11 @@ Map renderDeviceDetailPage(Map snapshot, int offset, int pageSize) {
 }
 
 Map diagnosticTimeline(Map arguments) {
-    Map paging = validateLogFilters([maxEntries: arguments.maxEntries], true)
+    Map paging = validateLogFilters([maxEntries: arguments.maxEntries, maxMessageChars: arguments.maxMessageChars], true)
     if (paging.error) { return mcpError(paging.error.toString()) }
     int pageSize = (Integer) paging.pageSize
-    if (arguments.cursor) { return continueLogSearch(arguments.cursor.toString(), pageSize, "timeline") }
+    int messageChars = (Integer) paging.messageChars
+    if (arguments.cursor) { return continueLogSearch(arguments.cursor.toString(), pageSize, "timeline", messageChars) }
     String since = arguments.since?.toString()
     String before = arguments.before?.toString()
     if (!isTimelineTimestamp(since) || !isTimelineTimestamp(before) || since >= before) {
@@ -1459,7 +1471,7 @@ Map diagnosticTimeline(Map arguments) {
         Map cache = getParsedLogSnapshot()
         List<Map> matches = selectTimelineEntries((List<Map>) cache.entries, ids, since, before)
         Map snapshot = createSearchSnapshot(matches, cache.fetchedAt as Long, cache.rawCount as Integer, cache.cacheHit as Boolean, "timeline")
-        return renderLogPage(snapshot, 0, pageSize, (Boolean) snapshot.cacheHit)
+        return renderLogPage(snapshot, 0, pageSize, (Boolean) snapshot.cacheHit, messageChars)
     } catch (Exception e) {
         logWarn("Diagnostic timeline failed: ${e.class.simpleName}")
         return mcpError("Could not load diagnostic timeline: ${e.message ?: e.class.simpleName}".toString())
@@ -1497,8 +1509,9 @@ Map searchLogs(Map arguments) {
     Map validation = validateLogFilters(arguments, true)
     if (validation.error) { return mcpError(validation.error.toString()) }
     int pageSize = (Integer) validation.pageSize
+    int messageChars = (Integer) validation.messageChars
     if (arguments.cursor) {
-        return continueLogSearch(arguments.cursor.toString(), pageSize)
+        return continueLogSearch(arguments.cursor.toString(), pageSize, "logs", messageChars)
     }
 
     Map snapshot
@@ -1511,7 +1524,7 @@ Map searchLogs(Map arguments) {
         logWarn("Historical log search failed: ${e.class.simpleName}")
         return mcpError("Could not load historical logs: ${e.message ?: e.class.simpleName}".toString())
     }
-    return renderLogPage(snapshot, 0, pageSize, (Boolean) snapshot.cacheHit)
+    return renderLogPage(snapshot, 0, pageSize, (Boolean) snapshot.cacheHit, messageChars)
 }
 
 Map summarizeLogs(Map arguments) {
@@ -1533,11 +1546,11 @@ Map summarizeLogs(Map arguments) {
             if (level == "ERROR" || level == "WARN") {
                 String message = entry.message?.toString() ?: ""
                 repeatedErrors.put(message, (repeatedErrors.get(message) ?: 0) + 1)
-                if (latestIssues.size() < 8) { latestIssues.add(entry) }
+                if (latestIssues.size() < 8) { latestIssues.add(limitEntryMessage(entry, DEFAULT_MESSAGE_CHARS)) }
             }
         }
         List<Map> repeated = repeatedErrors.entrySet().toList().sort { a, b -> b.value <=> a.value }.take(8).collect { Map.Entry item ->
-            [count: item.value, message: item.key]
+            limitEntryMessage([count: item.value, message: item.key], DEFAULT_MESSAGE_CHARS)
         }
         List<Map> sources = bySource.entrySet().toList().sort { a, b -> b.value <=> a.value }.take(8).collect { Map.Entry item ->
             [source: item.key, count: item.value]
@@ -1688,7 +1701,18 @@ Map validateLogFilters(Map arguments, boolean includePaging) {
         if (pageSize < 1 || pageSize > MAX_PAGE_SIZE) {
             return [error: "maxEntries must be between 1 and ${MAX_PAGE_SIZE}."]
         }
-        return [filters: filters, pageSize: pageSize]
+        int messageChars = DEFAULT_MESSAGE_CHARS
+        if (arguments.maxMessageChars != null) {
+            try {
+                messageChars = Integer.parseInt(arguments.maxMessageChars.toString())
+            } catch (NumberFormatException ignored) {
+                return [error: "maxMessageChars must be an integer from 1 to ${MAX_MESSAGE_CHARS}."]
+            }
+        }
+        if (messageChars < 1 || messageChars > MAX_MESSAGE_CHARS) {
+            return [error: "maxMessageChars must be between 1 and ${MAX_MESSAGE_CHARS}."]
+        }
+        return [filters: filters, pageSize: pageSize, messageChars: messageChars]
     }
     return [filters: filters]
 }
@@ -1734,7 +1758,7 @@ Map parseHistoricalLogRow(Object rawRow) {
     String raw = rawRow?.toString() ?: ""
     String[] columns = raw.split(/\t/, 3)
     if (columns.length < 3) {
-        return [timestamp: "", level: "UNKNOWN", sourceType: "", sourceId: "", sourceName: "", message: compactLogText(raw, 1400)]
+        return [timestamp: "", level: "UNKNOWN", sourceType: "", sourceId: "", sourceName: "", message: compactLogText(raw, MAX_MESSAGE_CHARS)]
     }
     String[] source = columns[2].split(/\|/, 4)
     String sourceType = source.length > 0 ? source[0].trim() : ""
@@ -1747,8 +1771,19 @@ Map parseHistoricalLogRow(Object rawRow) {
         sourceType: sourceType,
         sourceId: sourceId,
         sourceName: compactLogText(sourceName, 120),
-        message: compactLogText(message, 1400)
+        message: compactLogText(message, MAX_MESSAGE_CHARS)
     ]
+}
+
+/** Return the entry with its message cut to maxChars; a cut message is marked so a short page is never silent. */
+Map limitEntryMessage(Map entry, int maxChars) {
+    Object message = entry.message
+    if (!(message instanceof String) || ((String) message).length() <= maxChars) { return entry }
+    Map limited = new LinkedHashMap(entry)
+    limited.message = ((String) message).substring(0, maxChars)
+    limited.truncated = true
+    limited.messageLength = ((String) message).length()
+    return limited
 }
 
 String compactLogText(String value, int maxLength) {
@@ -1797,7 +1832,7 @@ void expireSearchSnapshots() {
     }
 }
 
-Map continueLogSearch(String cursor, int pageSize, String kind = "logs") {
+Map continueLogSearch(String cursor, int pageSize, String kind = "logs", int messageChars = DEFAULT_MESSAGE_CHARS) {
     int separator = cursor.lastIndexOf(":")
     if (separator < 1) { return mcpError("Invalid log cursor. Start a new search without a cursor.") }
     String snapshotId = cursor.substring(0, separator)
@@ -1814,14 +1849,14 @@ Map continueLogSearch(String cursor, int pageSize, String kind = "logs") {
     }
     if (snapshot == null) { return mcpError("This log cursor has expired. Start a new search.") }
     if ((snapshot.kind ?: "logs") != kind) { return mcpError("This cursor belongs to a different tool. Start a new search.") }
-    return renderLogPage(snapshot + [id: snapshotId], offset, pageSize, (Boolean) (snapshot.cacheHit ?: false))
+    return renderLogPage(snapshot + [id: snapshotId], offset, pageSize, (Boolean) (snapshot.cacheHit ?: false), messageChars)
 }
 
-Map renderLogPage(Map snapshot, int offset, int pageSize, boolean cacheHit) {
+Map renderLogPage(Map snapshot, int offset, int pageSize, boolean cacheHit, int messageChars = DEFAULT_MESSAGE_CHARS) {
     List<Map> entries = snapshot.entries as List<Map>
     if (offset < 0 || (offset >= entries.size() && !(offset == 0 && entries.isEmpty()))) { return mcpError("The log cursor points past the end of this result set.") }
     int end = Math.min(entries.size(), offset + pageSize)
-    List<Map> page = entries.subList(offset, end)
+    List<Map> page = entries.subList(offset, end).collect { Map entry -> limitEntryMessage(entry, messageChars) }
     String nextCursor = end < entries.size() ? "${snapshot.id}:${end}" : null
     Map data = [
         totalMatches: entries.size(),

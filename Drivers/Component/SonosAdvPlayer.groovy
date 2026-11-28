@@ -328,16 +328,10 @@ void logUpnpXmlAtTrace(String serviceType, String dni, String xmlBody) {
     logDebug("Received ${label} NOTIFY for ${dni}; XML body omitted; bodyLength=${xmlBody.length()}")
     return
   }
+  // Escaped so the Hubitat log page shows the XML instead of rendering it. Hubitat stores a long message whole,
+  // so the payload is one entry.
   String escapedXml = StringEscapeUtils.escapeHtml4(xmlBody ?: '')
-  Integer chunkSize = 900
-  Integer chunkCount = (Integer)Math.ceil(escapedXml.length() / (double)chunkSize)
-  String payloadHash = Integer.toHexString(xmlBody.hashCode())
-  for(Integer chunkIndex = 0; chunkIndex < chunkCount; chunkIndex++) {
-    Integer start = chunkIndex * chunkSize
-    Integer end = Math.min(start + chunkSize, escapedXml.length())
-    String chunk = escapedXml.substring(start, end)
-    logTrace("UPnP ${label} NOTIFY XML; dni=${dni}; chunk=${chunkIndex + 1}/${chunkCount}; totalLength=${xmlBody.length()}; hash=${payloadHash}; data=${chunk}")
-  }
+  logTrace("UPnP ${label} NOTIFY XML; dni=${dni}; length=${xmlBody.length()}; data=${escapedXml}")
 }
 
 void logWebSocketSubscriptionPayload(String json) {
@@ -1695,10 +1689,20 @@ void startupFullInit(String token) {
   }
   subscribeToAVTransport(token, 'full')
   wsConnect()
+  settleStartupWebSocketIfOpen(token)
   scheduleWebsocketHealthCheck()
   requestPlayerProfile(1, token)
   runtimeState[INITIALIZED_RUNTIME_KEY] = true
   syncDiagnosticState()
+}
+
+/**
+ * A socket that opened before the full phase began reported its open status while no phase was running, so that
+ * report counted for nothing, and wsConnect() returns early for an open socket. Count it here. A connect still in
+ * flight is settled by its own status callback, because the phase is running by then.
+ */
+void settleStartupWebSocketIfOpen(String token) {
+  if(isWebsocketConnected()) { settleStartupWork('full', token, 'websocket', false) }
 }
 
 /** Only the elected owner reads the notification service and refreshes shared catalogs. */
@@ -2203,6 +2207,15 @@ void registerRinconId() {
 
 
 
+/**
+ * True once this load has set the player up (the app's full startup phase or the local fallback). Read-only;
+ * the app also reads it to find players a topology report shows that have not been started.
+ */
+@CompileStatic
+Boolean playerSetUpThisLoad() {
+  return getRuntimeState().get(INITIALIZED_RUNTIME_KEY) == true
+}
+
 void scheduleWebsocketHealthCheck() {
   runIn(WS_HEALTH_CHECK_SECONDS, 'websocketHealthCheck', [overwrite: true])
 }
@@ -2210,6 +2223,15 @@ void scheduleWebsocketHealthCheck() {
 void websocketHealthCheck() {
   try {
     if(runtimeState[WS_SHUTDOWN_KEY] == true) { return }
+    if(!playerSetUpThisLoad()) {
+      // Schedules survive a reboot or code save, but this load has not set the player up yet. Connecting here
+      // would open the socket outside the app's startup sequence and report a not-yet-started player offline.
+      // After a reboot initialize() has already asked the app; after a code save this asks it once. A speaker
+      // that was unreachable is started by the app when a topology report lists it again.
+      logDebug('WebSocket health check skipped; the app has not started this player since it loaded')
+      scheduleInitializeAfterReloadOnce()
+      return
+    }
     if(runtimeState[WS_CONNECT_PENDING_STATE_KEY] == true) {
       // The connect watchdog normally handles this; this is the backstop if that job was lost.
       if(applyWebSocketStatus('closed', 'connecting')) {
@@ -6347,6 +6369,8 @@ void completeUpnpWithoutResponse(Map entry, Map request, String reason) {
     entry.active = null
     completed = true
   }
+  // A startup subscribe that found the subscription already valid has what its work item waits for.
+  if(completed && reason == 'already-valid') { completeStartupSubscription(request, true, true) }
   if(completed) { dispatchNextUpnpRequest(entry) }
 }
 void completeUpnpFailure(Map entry, Map request, String reason) {
@@ -6552,6 +6576,9 @@ void subscribeToAVTransport(String startupToken = null, String startupPhase = nu
 
 @CompileStatic
 void resubscribeToAVTransport() {
+  // A renewal scheduled before this load has no SID to renew and would become a fresh SUBSCRIBE outside the
+  // app's startup sequence. The full startup phase subscribes and schedules the next renewal itself.
+  if(!playerSetUpThisLoad()) { return }
   String resub = 'resubscribeToAVTransport'
   String subId = 'avTransport'
   String subPath = '/avt'
@@ -6600,6 +6627,7 @@ void subscribeToMrRcEvents(String startupToken = null, String startupPhase = nul
 
 @CompileStatic
 void resubscribeToMrRcEvents() {
+  if(!playerSetUpThisLoad()) { return }
   String resub = 'resubscribeToMrRcEvents'
   String subId = 'renderingControl'
   String subPath = '/mrc'
@@ -6645,6 +6673,7 @@ void subscribeToMrGrcEvents(String startupToken = null, String startupPhase = nu
 
 @CompileStatic
 void resubscribeToMrGrcEvents() {
+  if(!playerSetUpThisLoad()) { return }
   upnpResubscribeGeneric('resubscribeToMrGrcEvents', 'groupRenderingControl', '/mgrc', MRGRC_EVENTS_CALLBACK, MRGRC_EVENTS)
 }
 
@@ -6768,6 +6797,7 @@ void subscribeToHtControlEvents(String startupToken = null, String startupPhase 
 
 @CompileStatic
 void resubscribeToHtControlEvents() {
+  if(!playerSetUpThisLoad()) { return }
   upnpResubscribeGeneric('resubscribeToHtControlEvents', 'htControl', '/htcontrol',
       HTCONTROL_EVENTS_CALLBACK, HTCONTROL_EVENTS)
 }
@@ -7908,6 +7938,11 @@ Integer webSocketRetryIntervalSeconds(Long elapsedSeconds) {
 void retryWebSocketConnection() {
   runtimeState.remove(WS_RETRY_SCHEDULED_KEY)
   if(runtimeState[WS_SHUTDOWN_KEY] == true) { return }
+  if(!playerSetUpThisLoad()) {
+    // A retry queued before this load (or by a close during preparation) waits for the app's startup sequence.
+    logDebug('Skipping WebSocket reconnection; the app has not started this player since it loaded')
+    return
+  }
   logDebug("Attempting WebSocket reconnection...")
   wsConnect()
 }

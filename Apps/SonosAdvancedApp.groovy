@@ -1888,7 +1888,9 @@ void enqueuePlayerStartupRequest(String dni, String reason) {
       appMemory().put(PLAYER_STARTUP_SESSION_MEMORY_KEY, session)
     }
     Map<String, Map> registered = (Map<String, Map>)session.registered
-    if(!registered.containsKey(dni)) {
+    // A skipped player that is reachable again is queued again: in this session if its queue can still take it,
+    // otherwise Open hands it to a follow-up session.
+    if(!registered.containsKey(dni) || registered[dni]?.status == 'skipped') {
       registered[dni] = [reason: reason, status: 'queued', requestedAt: now(), registeredAt: now(), acks: [:]]
       startupAdmitLatePlayer(session, dni)
     }
@@ -8234,6 +8236,8 @@ void publishZgtPlayerAttributes() {
       sendChildAttributeEvents(player, changedChildAttributes(player, attributes))
     }
     if(!isPlayerStartupMode()) { publishZgtGroupAttributes(followers) }
+    // Every accepted topology delivery ends here, so this is where a returning speaker is noticed.
+    startupQueueUnstartedPlayers(coordinatorByPlayer.keySet())
   }
 }
 
@@ -8371,6 +8375,27 @@ void processUpnpTopologyNotification(Map notification) {
       playerTopologyEvents << [name: 'isGroupCoordinator', value: id == coordinatorId ? 'on' : 'off']
       deliverUpnpEventsToPlayer(id, playerTopologyEvents)
     }
+  }
+}
+
+/**
+ * A speaker that could not be reached when startup ran is skipped, and nothing retries it. When it comes back,
+ * Sonos sends the ZGT owner a new topology that lists it. Queue startup for every listed player that has not been
+ * set up since its driver loaded, unless the running session is already starting it. Runs from
+ * publishZgtPlayerAttributes, a scheduled callback, so it may call child devices; it holds no app lock while doing so.
+ */
+void startupQueueUnstartedPlayers(Collection<String> listedRincons) {
+  Set<String> rincons = new LinkedHashSet<String>((listedRincons ?: []).findAll { String id -> id })
+  rincons.each { String rincon ->
+    ChildDeviceWrapper player = findPlayerBySonosId(rincon)
+    String dni = player?.getDeviceNetworkId()?.toString()
+    if(!dni || playerStartupStatusBody(dni) in ['queued', 'active']) { return }
+    Boolean setUp = true
+    try { setUp = player.playerSetUpThisLoad() == true }
+    catch(Exception e) { logDebug("Could not read setup state for ${dni}: ${e.message}") }
+    if(setUp) { return }
+    logInfo("Queuing startup for ${dni}; it is in the Sonos topology but has not been set up since it loaded")
+    enqueuePlayerStartupRequest(dni, 'zgtArrival')
   }
 }
 
