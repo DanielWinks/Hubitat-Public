@@ -44,3 +44,6 @@ void configure() {}
 
 void on() { joinPlayersToCoordinator() }
 void off() { removePlayersFromCoordinator() }
+
+/** This device writes no logs; it accepts the parent's logging override so the push reaches every Sonos Advanced device. */
+void setLoggingOverride(Map override) { }

@@ -5336,6 +5336,12 @@ class SonosAdvPlayerSpec extends Specification {
     driver.logs.findAll { String entry -> entry.contains('first') || entry.contains('second') }.size() == 2
   }
 
+  def "every Sonos Advanced driver accepts the logging override"() {
+    expect: 'the app and players push it to every Sonos Advanced child; a missing method logs an error on that device'
+    new File('../Drivers/Component').listFiles().findAll { File f -> f.name.startsWith('SonosAdv') && f.name.endsWith('.groovy') }
+      .every { File f -> f.text.contains('void setLoggingOverride(Map override)') }
+  }
+
   def "the player passes the override to its own Sonos Advanced child devices"() {
     given:
     driver.LOGGING_OVERRIDE_BY_DNI.clear()

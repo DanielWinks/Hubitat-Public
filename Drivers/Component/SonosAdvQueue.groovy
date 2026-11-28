@@ -42,3 +42,6 @@ void setQueue(String html) { state.queue = html ?: '<p>The Sonos queue is empty.
 void removeCurrentlyPlayingItemFromQueue() { parent?.removeCurrentlyPlayingItemFromQueue() }
 void playQueuePosition(String position) { parent?.playQueuePosition(position) }
 void removeQueueItem(String objectId, String updateId) { parent?.removeQueueItem(objectId, updateId) }
+
+/** This device writes no logs; it accepts the parent's logging override so the push reaches every Sonos Advanced device. */
+void setLoggingOverride(Map override) { }

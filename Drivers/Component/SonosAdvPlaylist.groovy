@@ -131,3 +131,6 @@ void loadPlaylistAppendAndPlay(String playlistId) {
 void loadPlaylistShuffleNoRepeat(String playlistId) {
   parent?.loadPlaylistFull(playlistId, 'off', 'replace', 'on', 'true', 'on')
 }
+
+/** This device writes no logs; it accepts the parent's logging override so the push reaches every Sonos Advanced device. */
+void setLoggingOverride(Map override) { }
