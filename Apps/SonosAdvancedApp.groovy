@@ -39,7 +39,6 @@ import java.io.StringWriter
 import hubitat.scheduling.AsyncResponse
 import org.apache.commons.lang3.StringEscapeUtils
 import org.apache.commons.lang3.StringUtils
-import org.apache.commons.lang3.math.NumberUtils
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.Collections
@@ -60,7 +59,6 @@ import java.math.RoundingMode
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
-import java.security.MessageDigest
 import org.quartz.CronExpression
 
 // =============================================================================
@@ -377,6 +375,9 @@ preferences {
 @Field static final Long STARTUP_COLLECT_CAP_MS = 15000L
 @Field static final Long STARTUP_ZGT_QUIET_MS = 5000L
 @Field static final Long STARTUP_ZGT_TIMEOUT_MS = 20000L
+// Stages that advance only through one callback or driver call get a backstop (see startupStageWatchdog). The ZGT
+// stage allows several candidates at STARTUP_ZGT_TIMEOUT_MS each.
+@Field static final Map<String, Long> STARTUP_STAGE_WATCHDOG_MS = [elect: 30000L, zgt: 120000L].asImmutable()
 @Field static final Integer STARTUP_ZGT_MAX_ATTEMPTS = 2
 @Field static final Long STARTUP_PLAYER_ACK_TIMEOUT_MS = 30000L
 @Field static final Long STARTUP_PLAYER_BUSY_POLL_MS = 5000L
@@ -2154,11 +2155,13 @@ Boolean startupClaimOnce(String token, String flag) {
 }
 
 Boolean startupTransitionStage(String token, String nextStage) {
+  Long enteredAt = null
   synchronized(appLock('startup')) {
     Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
         ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
     if(session == null || session.status != 'running' || session.token?.toString() != token || session.stage == nextStage) { return false }
     Long nowMs = now()
+    enteredAt = nowMs
     String previous = session.stage?.toString()
     Map<String, Long> timings = session.stageTimings instanceof Map ? (Map<String, Long>)session.stageTimings : [:]
     if(previous && session.stageStartedAt != null) {
@@ -2177,8 +2180,35 @@ Boolean startupTransitionStage(String token, String nextStage) {
       session.collectQuietJobAt = null
       session.collectCapJobAt = null
     }
-    return true
   }
+  Long watchdogMs = STARTUP_STAGE_WATCHDOG_MS[nextStage]
+  if(watchdogMs != null) {
+    runInMillis(watchdogMs, 'startupStageWatchdog',
+        [data: [token: token, stage: nextStage, enteredAt: enteredAt], overwrite: false])
+  }
+  return true
+}
+
+/**
+ * Backstop for a stage that advances only through one callback or one driver call. Election runs once from the
+ * collectComplete callback, and the ZGT timeout is armed only after the candidate's subscribe call returns, so a
+ * lost callback or a call that never returns would otherwise leave the session in that stage for good, with every
+ * player waiting. A session still in the stage it entered when this was scheduled continues without ZGT.
+ */
+void startupStageWatchdog(Map data = [:]) {
+  String token = data?.token?.toString()
+  String stage = data?.stage?.toString()
+  Map session = playerStartupSessionSnapshot()
+  if(!token || !stage || session == null || session.status != 'running' || session.token?.toString() != token ||
+      session.stage != stage || session.stageStartedAt?.toString() != data?.enteredAt?.toString()) { return }
+  Map zgt = session.zgt instanceof Map ? (Map)session.zgt : [:]
+  logWarn("Deferred startup made no progress in stage ${stage} for ${STARTUP_STAGE_WATCHDOG_MS[stage]} ms; continuing")
+  synchronized(appLock('startup')) {
+    Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(current?.token?.toString() == token) { current.backstops = ((current.backstops ?: 0) as Integer) + 1 }
+  }
+  startupContinueWithoutZgt(token, zgt.candidateDni?.toString(), "stage ${stage} did not finish".toString())
 }
 
 void startupScheduleLagProbe(String token) {
@@ -2371,11 +2401,20 @@ void startupRunElection(String token) {
       ownerAlive = existingElection != null && zgtSubscriberAlive(existingElection, now())
     }
   }
+  if(ownerAlive && !zgtElectionMadeThisSession()) {
+    // App memory starts empty after a reboot or app code save, so this election predates the reload and its owner
+    // holds nothing this load. Asking that driver would block this callback while the player is busy starting
+    // (tens of seconds seen on a C-7), so elect again without the call.
+    logDebug("Persisted ZGT owner ${existingElection.dni} was elected before this app load; electing again")
+    ownerAlive = false
+  }
   if(ownerAlive) {
     String ownerDni = existingElection.dni?.toString()
     // The persisted election outlives a driver reload, which drops the owner flag and held SIDs. Reuse it only
     // when the driver still holds the role and a live lease; otherwise elect again.
-    if(startupDriverOwnsZgt(ownerDni)) {
+    Boolean ownsZgt = startupDriverOwnsZgt(ownerDni)
+    if(!startupStillInStage(token, 'elect')) { return }
+    if(ownsZgt) {
       startupReuseLiveZgtOwner(token, ownerDni, zgtElectionRevision(existingElection), existingElection)
       return
     }
@@ -2389,6 +2428,8 @@ void startupRunElection(String token) {
     if(dni) { playersByDni[dni] = player }
   }
   startupFillMissingBatteryData(participantDnis, playersByDni)
+  // The battery probes are synchronous; the stage watchdog may have moved the session on meanwhile.
+  if(!startupStillInStage(token, 'elect')) { return }
   Map registered = session.registered instanceof Map ? (Map)session.registered : [:]
   List<String> candidates = participantDnis.findAll { String dni ->
     ChildDeviceWrapper player = playersByDni[dni]
@@ -2407,6 +2448,18 @@ void startupRunElection(String token) {
     return
   }
   startupTryNextZgtCandidate(token, null)
+}
+
+/**
+ * True while the session is still running in this stage. A step that made a slow call re-checks before acting, so
+ * it cannot run alongside the path startupStageWatchdog took after giving up on the stage.
+ */
+Boolean startupStillInStage(String token, String stage) {
+  Map session = playerStartupSessionSnapshot()
+  Boolean current = session != null && session.status == 'running' && session.token?.toString() == token &&
+      session.stage == stage
+  if(!current) { logDebug("Startup stage ${stage} already moved on; dropping its late result") }
+  return current
 }
 
 /** Ask the persisted owner, from a callback with no lock held, whether it still holds the ZGT role. */
@@ -2543,12 +2596,23 @@ void startupCallZgtCandidate(String token, String dni, Long revision) {
   }
 }
 
+/**
+ * Release a displaced or failed owner from a callback of its own. A call into a player that is busy starting can block
+ * for tens of seconds (27 s measured on a C-7), and the startup sequence must not wait on it; the revision makes a
+ * late release harmless.
+ */
 void startupReleaseZgtOwner(String dni, Long revision) {
+  if(!dni) { return }
+  withMemoryMap(ZGT_GRANTED_MEMORY_KEY) { Map<String, Map> granted -> granted.remove(dni) }
+  runInMillis(1, 'startupReleaseZgtOwnerCallback', [overwrite: false, data: [dni: dni, revision: revision]])
+}
+
+void startupReleaseZgtOwnerCallback(Map data = [:]) {
+  String dni = data?.dni?.toString()
   ChildDeviceWrapper player = dni ? getChildDevice(dni) : null
   if(player == null) { return }
-  try { player.releaseZgtOwnership(revision) }
+  try { player.releaseZgtOwnership(data?.revision != null ? (data.revision as Long) : null) }
   catch(Exception e) { logWarn("Could not release the previous ZGT owner ${dni}: ${e.message}") }
-  withMemoryMap(ZGT_GRANTED_MEMORY_KEY) { Map<String, Map> granted -> granted.remove(dni) }
 }
 
 /** A valid ZGT report restarts this replaceable quiet timer after it is stored in app memory. */
@@ -3007,6 +3071,18 @@ void startupOpenSession(String token) {
     }
   }
   startupHandOffQueuedVolumeWork()
+  // A session that went on without ZGT (no candidate answered, or the stage watchdog gave up) leaves nobody
+  // subscribed to topology. Every player is set up and eligible now, so ask them to elect one.
+  Boolean electionExists = false
+  Long zgtWaitStart = now()
+  synchronized(appLock('zgt')) {
+    noteLockWait('zgt', zgtWaitStart)
+    electionExists = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], now()) != null
+  }
+  if(!electionExists) {
+    logInfo('Player startup finished without a ZGT subscriber; asking the players to elect one')
+    runInMillis(1000, 'requestZgtReelection', [overwrite: false, data: [:]])
+  }
   refreshPlayerAnnouncementPolicySnapshots(true)
   Boolean pendingGroupEvents = (Boolean)withMemoryMap(PENDING_GROUP_STATE_QUEUE_KEY) { Map<String, Map> pending -> !pending.isEmpty() }
   if(pendingGroupEvents) { runInMillis(1, 'drainGroupStateUpdates', [overwrite: true]) }
@@ -8037,6 +8113,15 @@ void setZgtPayload(Map<String, Object> payload) {
       if(groupId) { groupNamesById[groupId] = rawName?.toString() ?: groupId }
     }
     Map<String, Object> snapshot = [followersByCoordinator: followersByCoordinator, groupNamesById: groupNamesById]
+    if(payload.groupIdsByCoordinator instanceof Map) {
+      Map<String, String> groupIdsByCoordinator = [:]
+      ((Map)payload.groupIdsByCoordinator).each { Object rawCoordinator, Object rawGroupId ->
+        String coordinator = rawCoordinator?.toString()
+        String groupId = rawGroupId?.toString()
+        if(coordinator && groupId && groupNamesById.containsKey(groupId)) { groupIdsByCoordinator[coordinator] = groupId }
+      }
+      snapshot.groupIdsByCoordinator = groupIdsByCoordinator
+    }
     Boolean publish = false
     Boolean membershipChanged = false
     Long zgtWaitStart = now()
@@ -8159,7 +8244,21 @@ void recordZgtPayloadDelivery(String sourceDni) {
   }
 }
 
-/** Convert the two-map transport into the existing internal topology event shape. */
+/**
+ * The Sonos group a coordinator leads. Sonos keeps a group's ID when its coordinator changes, so the ID can start with
+ * another player's RINCON; the driver reports the pairing explicitly. A payload stored on a running hub before the
+ * driver reported it carries no pairing, so it falls back to the ID prefix until the next ZGT report replaces it.
+ */
+String zgtGroupIdForCoordinator(Map payload, String coordinator) {
+  if(!coordinator) { return null }
+  Map<String, String> paired = payload?.groupIdsByCoordinator instanceof Map
+      ? (Map<String, String>)payload.groupIdsByCoordinator : null
+  if(paired != null) { return paired[coordinator]?.toString() ?: null }
+  Map<String, String> names = payload?.groupNamesById instanceof Map ? (Map<String, String>)payload.groupNamesById : [:]
+  return names.keySet().find { String candidate -> candidate.startsWith("${coordinator}:") }
+}
+
+/** Convert the ZGT transport into the existing internal topology event shape. */
 Map<String, List<Map>> buildZgtEventProjection(Map<String, Object> payload, Boolean includeNames = true) {
   Map<String, List<String>> followers = payload?.followersByCoordinator instanceof Map
       ? (Map<String, List<String>>)payload.followersByCoordinator : [:]
@@ -8167,7 +8266,7 @@ Map<String, List<Map>> buildZgtEventProjection(Map<String, Object> payload, Bool
       ? (Map<String, String>)payload.groupNamesById : [:]
   Map<String, List<Map>> projection = [:]
   followers.each { String coordinator, List<String> ids ->
-    String groupId = names.keySet().find { String candidate -> candidate.startsWith("${coordinator}:") }
+    String groupId = zgtGroupIdForCoordinator(payload, coordinator)
     if(!groupId) { return }
     List<String> memberIds = [coordinator]
     memberIds.addAll(ids ?: [])
@@ -8207,7 +8306,7 @@ void publishZgtPlayerAttributes() {
     Map<String, String> coordinatorByPlayer = [:]
     Map<String, String> groupIdByCoordinator = [:]
     followers.each { String coordinator, List<String> ids ->
-      String groupId = groupNames.keySet().find { String candidate -> candidate.startsWith("${coordinator}:") }
+      String groupId = zgtGroupIdForCoordinator(payload, coordinator)
       if(!groupId) { return }
       groupIdByCoordinator[coordinator] = groupId
       coordinatorByPlayer[coordinator] = coordinator
@@ -9031,8 +9130,11 @@ void applyDirectGroupRendering(String sourceId, Map args) {
     if(groupDevice.getDataValue('groupCoordinatorId')?.toString() != sourceId) { return }
     List<String> configured = getAllPlayersForGroupDevice(groupDevice).unique()
     Map preferences = ((Map)context.preferences)[groupDevice.getDeviceNetworkId()] as Map
-    if(!configured.isEmpty() && selectGroupDevicePlayerIds(configured, preferences, coordinators, rosters) as Set == members as Set) {
+    List<String> selected = configured.isEmpty() ? [] : selectGroupDevicePlayerIds(configured, preferences, coordinators, rosters)
+    if(!configured.isEmpty() && selected as Set == members as Set) {
       queueGroupDeviceState(groupDevice.getDeviceNetworkId(), attributes)
+    } else {
+      logDebug("GroupRenderingControl from ${sourceId} not applied to ${groupDevice.getDeviceNetworkId()}: selected=${selected}, live=${members}")
     }
   }
 }
@@ -9961,7 +10063,11 @@ void queueGroupDeviceState(String groupDni, Map attributes) {
     pending[groupDni] = groupState
     return true
   }
-  if(!added || startupMode) { return }
+  if(!added) { return }
+  if(startupMode) {
+    logDebug("Holding group state for ${groupDni} until player startup opens")
+    return
+  }
   // Re-arm on every enqueue; the drain claims whatever is pending when it runs.
   runInMillis(1000, 'drainGroupStateUpdates', [overwrite: true])
 }
@@ -9971,7 +10077,10 @@ void queueGroupDeviceState(String groupDni, Map attributes) {
  * Each event is attempted once; event publication has no retry queue.
  */
 void drainGroupStateUpdates() {
-  if(isPlayerStartupMode()) { return }
+  if(isPlayerStartupMode()) {
+    logDebug('Group state drain deferred: player startup is running')
+    return
+  }
   timedExecution('drainGroupStateUpdates') {
     Map<String, Map<String, Object>> pending = (Map<String, Map<String, Object>>)withMemoryMap(PENDING_GROUP_STATE_QUEUE_KEY) { Map<String, Map> live ->
       Map<String, Map<String, Object>> claimed = new LinkedHashMap<String, Map<String, Object>>((Map<String, Map<String, Object>>)live)
@@ -9999,7 +10108,10 @@ void drainGroupStateUpdates() {
       GROUP_VOLUME_ATTRIBUTES.each { String name ->
         if(changed.containsKey(name) && groupDevice.currentValue(name)?.toString() == changed[name]?.toString()) { changed.remove(name) }
       }
-      if(changed.isEmpty()) { return }
+      if(changed.isEmpty()) {
+        logDebug("Group state for ${groupDni} already current: attributes=${attributes.keySet()}")
+        return
+      }
       logDebug("Delivering group state to ${groupDni}: attributes=${changed.keySet()}")
       deliverGroupAttributes(groupDevice, changed)
       logDebug("Attempted ${attributes.size()} group state event(s) for ${groupDni}")

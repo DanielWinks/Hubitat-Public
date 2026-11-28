@@ -47,12 +47,9 @@ import java.util.Collections
 import java.util.TreeSet
 import java.util.UUID
 import java.time.Clock
-import org.apache.commons.codec.binary.Base64
 import java.util.Random
 import java.util.concurrent.ConcurrentHashMap
 import java.time.Instant
-import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.AtomicInteger
 import org.apache.commons.lang3.StringEscapeUtils
 import org.apache.commons.lang3.StringUtils
 import org.apache.commons.lang3.math.NumberUtils
@@ -991,6 +988,8 @@ metadata {
 @Field static final String STARTUP_PREPARING_RUNTIME_KEY = 'startupPreparing'
 @Field static final String RETIRED_STARTUP_TOKENS_RUNTIME_KEY = 'retiredStartupTokens'
 @Field static final Long STARTUP_FALLBACK_SECONDS = 120L
+// The longest a player waits on an app session that still lists it as queued or active before setting up locally.
+@Field static final Long STARTUP_FALLBACK_MAX_WAIT_SECONDS = 600L
 // Set when an unplaced NOTIFY has scheduled the reload check-in, so a boot burst queues one job per load.
 @Field static final String RELOAD_INIT_SCHEDULED_RUNTIME_KEY = 'reloadInitScheduled'
 // NOTIFY counts go to the app only inside this window after a startup request or phase, never in steady state.
@@ -1441,21 +1440,26 @@ void requestPlayerStartup(String reason, Boolean firstSinceLoad) {
   }
 }
 
-/** A lost app session must not leave a player permanently uninitialized. */
+/**
+ * A lost or stalled app session must not leave a player permanently uninitialized. A player the app still lists as
+ * queued or active keeps waiting, but only up to STARTUP_FALLBACK_MAX_WAIT_SECONDS from its first check.
+ */
 void startupFallbackCheck(Map data = [:]) {
   String dni = data?.dni?.toString() ?: device?.getDeviceNetworkId()?.toString()
+  if(playerSetUpThisLoad()) { return }
+  Long waitingSince = data?.waitingSince instanceof Number ? ((Number)data.waitingSince).longValue() : now()
   String status = 'unknown'
   try {
     if(parent != null) { status = parent.playerStartupStatus(dni)?.toString() ?: 'unknown' }
   } catch(Exception e) {
     logWarn("Could not read parent startup status for ${dni}: ${e.message}")
   }
-  if(status in ['queued', 'active']) {
-    runIn(STARTUP_FALLBACK_SECONDS, 'startupFallbackCheck', [overwrite: true, data: [dni: dni]])
+  if(status in ['queued', 'active'] && now() - waitingSince < STARTUP_FALLBACK_MAX_WAIT_SECONDS * 1000L) {
+    runIn(STARTUP_FALLBACK_SECONDS, 'startupFallbackCheck', [overwrite: true, data: [dni: dni, waitingSince: waitingSince]])
     return
   }
   if(status == 'done') { return }
-  logWarn("Parent startup session is ${status} for ${dni}; falling back to direct player setup")
+  logWarn("Parent startup session is ${status} for ${dni} after ${(now() - waitingSince).intdiv(1000L)} s; falling back to direct player setup")
   performNetworkInitialization()
   reevaluateZgtElection()
 }
@@ -4734,6 +4738,8 @@ Map<String, Object> zgtPayloadFromGroups(List<Map> groups) {
   cacheZgtMemberHosts(groups)
   Map<String, List<String>> followersByCoordinator = [:]
   Map<String, String> groupNamesById = [:]
+  // Sonos keeps a group's ID when its coordinator changes, so the ID need not start with the coordinator's RINCON.
+  Map<String, String> groupIdsByCoordinator = [:]
   groups.each { Map group ->
     String coordinator = group?.coordinatorId?.toString()
     String groupId = group?.groupId?.toString()
@@ -4747,10 +4753,12 @@ Map<String, Object> zgtPayloadFromGroups(List<Map> groups) {
       }
     }
     followersByCoordinator[coordinator] = followers.unique()
+    groupIdsByCoordinator[coordinator] = groupId
     String groupName = group?.groupName?.toString() ?: group?.coordinatorName?.toString() ?: coordinator
     groupNamesById[groupId] = groupName
   }
-  return [followersByCoordinator: followersByCoordinator, groupNamesById: groupNamesById]
+  return [followersByCoordinator: followersByCoordinator, groupNamesById: groupNamesById,
+    groupIdsByCoordinator: groupIdsByCoordinator]
 }
 
 /** Send the parsed ZGT snapshot straight to the parent app. */

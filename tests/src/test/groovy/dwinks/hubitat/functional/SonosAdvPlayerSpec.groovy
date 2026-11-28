@@ -2094,8 +2094,49 @@ class SonosAdvPlayerSpec extends Specification {
     !driver.startupOwnsZgt()
   }
 
+  def "startup fallback stops waiting on a session that keeps a player queued past the maximum wait"() {
+    given:
+    driver.runtimeState.remove(driver.INITIALIZED_RUNTIME_KEY)
+    int setupCalls = 0
+    driver.metaClass.performNetworkInitialization = { -> setupCalls++ }
+    driver.metaClass.reevaluateZgtElection = { -> }
+    driver.metaClass.getParent = { -> new Expando(playerStartupStatus: { String dni -> 'queued' }) }
+
+    when: 'the first check records when the wait began'
+    driver.startupFallbackCheck([dni: 'SONOS-TEST-DNI'])
+    List job = driver.scheduled.find { List j -> j[1] == 'startupFallbackCheck' }
+
+    then:
+    setupCalls == 0
+    job[2].data.waitingSince instanceof Number
+
+    when: 'the session still lists the player as queued after the maximum wait'
+    driver.scheduled.clear()
+    driver.startupFallbackCheck([dni: 'SONOS-TEST-DNI',
+      waitingSince: (job[2].data.waitingSince as Long) - driver.STARTUP_FALLBACK_MAX_WAIT_SECONDS * 1000L])
+
+    then:
+    setupCalls == 1
+    !driver.scheduled.any { List j -> j[1] == 'startupFallbackCheck' }
+    driver.logs.any { String line -> line.startsWith('WARN') && line.contains('falling back') }
+  }
+
+  def "startup fallback does nothing for a player already set up this load"() {
+    given:
+    int statusReads = 0
+    driver.metaClass.getParent = { -> new Expando(playerStartupStatus: { String dni -> statusReads++; 'unknown' }) }
+
+    when:
+    driver.startupFallbackCheck([dni: 'SONOS-TEST-DNI'])
+
+    then:
+    statusReads == 0
+    !driver.scheduled.any { List j -> j[1] == 'startupFallbackCheck' }
+  }
+
   def "startup fallback rearms for queued or active players ignores done and sets up unknown players"() {
     given:
+    driver.runtimeState.remove(driver.INITIALIZED_RUNTIME_KEY)
     int setupCalls = 0
     int electionCalls = 0
     driver.metaClass.performNetworkInitialization = { -> setupCalls++ }
@@ -4714,6 +4755,27 @@ class SonosAdvPlayerSpec extends Specification {
     then:
     payload.groupNamesById == ['RINCON_KIDS:1': 'Kids Room', 'RINCON_KITCHEN:2': 'Kitchen']
     payload.followersByCoordinator == ['RINCON_KIDS': [], 'RINCON_KITCHEN': ['RINCON_CORA']]
+    payload.groupIdsByCoordinator == ['RINCON_KIDS': 'RINCON_KIDS:1', 'RINCON_KITCHEN': 'RINCON_KITCHEN:2']
+  }
+
+  def "the live ZGT payload pairs each coordinator with a group ID that names another player"() {
+    given: 'Sonos kept the group ID after the coordinator changed'
+    String zoneState = '<ZoneGroups>' +
+      '<ZoneGroup ID="RINCON_ARC:2727180043" Coordinator="RINCON_KIDS">' +
+      '<ZoneGroupMember UUID="RINCON_KIDS" ZoneName="Kids Room"/>' +
+      '</ZoneGroup>' +
+      '<ZoneGroup ID="RINCON_ARC:2727180045" Coordinator="RINCON_ARC">' +
+      '<ZoneGroupMember UUID="RINCON_ARC" ZoneName="Arc"/>' +
+      '</ZoneGroup>' +
+      '</ZoneGroups>'
+    String escapedState = zoneState.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
+    String xml = '<propertyset><property><ZoneGroupState>' + escapedState + '</ZoneGroupState></property></propertyset>'
+
+    when:
+    Map payload = driver.zgtParse(xml)
+
+    then:
+    payload.groupIdsByCoordinator == ['RINCON_KIDS': 'RINCON_ARC:2727180043', 'RINCON_ARC': 'RINCON_ARC:2727180045']
   }
 
   def "ZGT notification with unrelated service properties relays parsed topology"() {

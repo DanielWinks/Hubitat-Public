@@ -238,7 +238,7 @@ class SonosAdvancedAppSpec extends Specification {
     'processPlayerCommandRequest', 'processGroupCommandRequest', 'refreshPlayerPolicyCallback',
     'completePlayerAudioClipCallback', 'dispatchNextPlayerAudioClipsCallback',
     'startupSequencerCallback', 'startupLagProbe', 'startupZgtPayloadCallback', 'startupZgtTimeout',
-    'startupZgtQuietTimeout', 'startupPlayerAckTimeout', 'startupCatalogTimeout']
+    'startupZgtQuietTimeout', 'startupPlayerAckTimeout', 'startupCatalogTimeout', 'startupReleaseZgtOwnerCallback']
 
   /** Run the recorded runInMillis callbacks (and any they schedule) in submission order, as the hub would. */
   void runScheduledCallbacks(Collection<String> only = NEW_CALLBACKS) {
@@ -3836,6 +3836,30 @@ class SonosAdvancedAppSpec extends Specification {
     !childEventsFor('DNI-RINCON_EXTRA').any { Map e -> e.name == 'groupVolume' && e.value == 30 }
   }
 
+  def "a group device takes the coordinator's group volume when its players are grouped"() {
+    given: 'the coordinator plays alone at 15 and the group device is off'
+    publishPreferences(false, false)
+    putTopology(['RINCON_COORD': 'RINCON_COORD', 'RINCON_FOLLOW': 'RINCON_FOLLOW', 'RINCON_EXTRA': 'RINCON_EXTRA'])
+    runScheduledCallbacks()
+    reportGrc('RINCON_COORD', 15)
+    reportGrc('RINCON_FOLLOW', 30)
+    settle()
+    group.currentValues.volume = 15
+    group.currentValues.groupVolume = 15
+    group.events.clear()
+
+    when: 'Sonos groups the follower with the coordinator, then reports the group volume'
+    reportZgt(['RINCON_COORD': 'RINCON_COORD,RINCON_FOLLOW', 'RINCON_EXTRA': 'RINCON_EXTRA'])
+    reportGrc('RINCON_COORD', 22)
+    runScheduledCallbacks()
+    appScript.drainGroupStateUpdates()
+
+    then:
+    group.currentValues.switch == 'on'
+    group.currentValues.groupVolume == 22
+    group.currentValues.volume == 22
+  }
+
   def "only affected group devices are republished when an unrelated player reports"() {
     given:
     publishPreferences(true, false)
@@ -5246,6 +5270,34 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.logs.any { String line -> line.startsWith('INFO') && line.contains('Deferred startup summary') }
   }
 
+  def "a session that opens without a ZGT subscriber asks the players to elect one"() {
+    given:
+    installStartupClock()
+    clearZgtElection()
+    Map session = createStartupSession('no-zgt-token', 'opening', [coordinator.deviceNetworkId])
+    appScript.scheduled.clear()
+
+    when:
+    appScript.startupOpenSession('no-zgt-token')
+
+    then:
+    appScript.scheduled.any { List job -> job[1] == 'requestZgtReelection' }
+    appScript.logs.any { String line -> line.contains('finished without a ZGT subscriber') }
+  }
+
+  def "a session that opens with a ZGT subscriber does not ask for another election"() {
+    given:
+    installStartupClock()
+    Map session = createStartupSession('with-zgt-token', 'opening', [coordinator.deviceNetworkId])
+    appScript.scheduled.clear()
+
+    when:
+    appScript.startupOpenSession('with-zgt-token')
+
+    then:
+    !appScript.scheduled.any { List job -> job[1] == 'requestZgtReelection' }
+  }
+
   def "a player that checks in after Collect joins the running queue or a follow-up session"() {
     given:
     installStartupClock()
@@ -5385,6 +5437,48 @@ class SonosAdvancedAppSpec extends Specification {
   }
 
 
+  def "entering the election stage arms a watchdog that continues without ZGT when the election never runs"() {
+    given:
+    installStartupClock()
+    createStartupSession('stuck-token', 'collect', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    appScript.scheduled.clear()
+
+    when: 'collect completes but the election callback is lost'
+    appScript.startupTransitionStage('stuck-token', 'elect')
+    List watchdog = appScript.scheduled.find { List job -> job[1] == 'startupStageWatchdog' }
+
+    then:
+    watchdog[0] == appScript.STARTUP_STAGE_WATCHDOG_MS.elect
+    watchdog[2].data.stage == 'elect'
+
+    when:
+    appScript.scheduled.clear()
+    appScript.startupStageWatchdog(watchdog[2].data as Map)
+    Map session = (Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+
+    then:
+    session.stage != 'elect'
+    session.backstops >= 1
+    appScript.logs.any { String line -> line.startsWith('WARN') && line.contains('made no progress in stage elect') }
+  }
+
+  def "a stage watchdog does nothing once its stage has moved on"() {
+    given:
+    installStartupClock()
+    createStartupSession('moving-token', 'collect', [coordinator.deviceNetworkId])
+    appScript.startupTransitionStage('moving-token', 'elect')
+    Map data = (Map)appScript.scheduled.find { List job -> job[1] == 'startupStageWatchdog' }[2].data
+    appScript.startupTransitionStage('moving-token', 'zgt')
+    appScript.scheduled.clear()
+
+    when:
+    appScript.startupStageWatchdog(data)
+
+    then:
+    ((Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)).stage == 'zgt'
+    !appScript.logs.any { String line -> line.contains('made no progress') }
+  }
+
   def "a finished session reports done only for players it actually finished"() {
     given:
     installStartupClock()
@@ -5465,6 +5559,73 @@ class SonosAdvancedAppSpec extends Specification {
     (appScript.atomicState.readyForZgt.electedAt as Long) > previousRevision
     coordinator.startupCalls.last() == [phase: 'zgt', token: 'reload-owner-token']
     session.stage == 'zgt'
+  }
+
+  def "an election persisted from before this app load is replaced without asking its driver"() {
+    given: 'a reboot left the old election in atomicState and app memory empty'
+    installStartupClock()
+    appScript.atomicState.readyForZgt = [dni: coordinator.deviceNetworkId, electedAt: appScript.now(),
+      lastPayloadAt: appScript.now(), revision: appScript.now()]
+    appScript.appMemory().remove('zgtElectionSession')
+    follower.dataValues.hasBattery = 'true'
+    Integer ownershipAsks = 0
+    coordinator.metaClass.startupOwnsZgt = { -> ownershipAsks++; true }
+    Map session = createStartupSession('reboot-token', 'elect', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    session.kind = 'short'
+
+    when:
+    appScript.startupRunElection('reboot-token')
+
+    then:
+    ownershipAsks == 0
+    !session.zgt.skippedElection
+    session.stage == 'zgt'
+    coordinator.startupCalls.last() == [phase: 'zgt', token: 'reboot-token']
+  }
+
+  def "an election that returns after the stage watchdog moved the session on does nothing"() {
+    given: 'the ownership call is slow and the watchdog gives up on the election meanwhile'
+    installStartupClock()
+    appScript.atomicState.readyForZgt = [dni: coordinator.deviceNetworkId, electedAt: appScript.now(),
+      lastPayloadAt: appScript.now(), revision: appScript.now()]
+    appScript.appMemory().put('zgtElectionSession', true)
+    Map session = createStartupSession('slow-token', 'elect', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    session.kind = 'short'
+    coordinator.metaClass.startupOwnsZgt = { -> session.stage = 'playerLag'; false }
+
+    when:
+    appScript.startupRunElection('slow-token')
+
+    then:
+    session.stage == 'playerLag'
+    !coordinator.startupCalls.any { Map call -> call.phase == 'zgt' }
+    appScript.logs.any { String line -> line.contains('Startup stage elect already moved on') }
+  }
+
+  def "a startup election releases the displaced owner from its own callback, not inline"() {
+    given: 'the previous owner was elected earlier this app load and no longer holds the role'
+    installStartupClock()
+    appScript.atomicState.readyForZgt = [dni: follower.deviceNetworkId, electedAt: appScript.now(),
+      lastPayloadAt: appScript.now(), revision: appScript.now()]
+    appScript.appMemory().put('zgtElectionSession', true)
+    follower.startupOwnsZgtValue = false
+    follower.dataValues.hasBattery = 'true'
+    Map session = createStartupSession('release-token', 'elect', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    session.kind = 'short'
+
+    when:
+    appScript.startupRunElection('release-token')
+
+    then: 'the new owner was asked to subscribe without waiting on the displaced player'
+    coordinator.startupCalls.last() == [phase: 'zgt', token: 'release-token']
+    follower.zgtReleases == 0
+    appScript.scheduled.any { List job -> job[1] == 'startupReleaseZgtOwnerCallback' && job[2].data.dni == follower.deviceNetworkId }
+
+    when:
+    runScheduledCallbacks(['startupReleaseZgtOwnerCallback'])
+
+    then:
+    follower.zgtReleases == 1
   }
 
   def "election reads a missing battery value before choosing candidates"() {
@@ -6111,6 +6272,27 @@ class SonosAdvancedAppSpec extends Specification {
     coordinator.currentValues.groupName == 'Downstairs'
     extra.currentValues.groupName == 'Downstairs'
     follower.currentValues.groupName == 'Kitchen'
+  }
+
+  def "a coordinator whose group ID names another player is still placed in its group"() {
+    given: 'Sonos kept the group ID after the coordinator changed, so it starts with the other player\'s RINCON'
+    appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId,
+      followersByCoordinator: ['RINCON_FOLLOW': [], 'RINCON_COORD': ['RINCON_EXTRA']],
+      groupNamesById: ['RINCON_COORD:43': 'Kids Room', 'RINCON_COORD:45': 'Living Room'],
+      groupIdsByCoordinator: ['RINCON_FOLLOW': 'RINCON_COORD:43', 'RINCON_COORD': 'RINCON_COORD:45']])
+
+    when:
+    appScript.publishZgtPlayerAttributes()
+    Map<String, String> coordinators = appScript.buildPlayerCoordinatorMap(appScript.getStoredZgtEventsMap())
+
+    then:
+    follower.currentValues.groupId == 'RINCON_COORD:43'
+    follower.currentValues.groupName == 'Kids Room'
+    follower.currentValues.isGroupCoordinator == 'on'
+    coordinator.currentValues.groupId == 'RINCON_COORD:45'
+    extra.currentValues.groupCoordinatorId == 'RINCON_COORD'
+    coordinators['RINCON_FOLLOW'] == 'RINCON_FOLLOW'
+    coordinators['RINCON_EXTRA'] == 'RINCON_COORD'
   }
 
   def "ZGT group switch requires the configured coordinator and exact follower roster"() {
