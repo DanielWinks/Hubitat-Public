@@ -24,7 +24,7 @@
 metadata {
   definition(
     name: 'Sonos Advanced Snapshot',
-    version: '0.19.3',
+    version: '0.19.4',
     namespace: 'dwinks',
     author: 'Daniel Winks',
     component: true,

@@ -778,7 +778,7 @@ Map getSoapActionParams(String deviceIp, Map service, String action, Map control
 metadata {
   definition(
     name: 'Sonos Advanced Player',
-    version: '0.19.3',
+    version: '0.19.4',
     namespace: 'dwinks',
     author: 'Daniel Winks',
     singleThreaded: false,

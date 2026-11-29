@@ -338,7 +338,7 @@ Boolean handleAsyncHttpFailureWithRetry(
 
 definition(
   name: 'Sonos Advanced Controller',
-  version: '0.19.3',
+  version: '0.19.4',
   namespace: 'dwinks',
   author: 'Daniel Winks',
   category: 'Audio',
