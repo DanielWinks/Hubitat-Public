@@ -1,6 +1,13 @@
 ---
-description: Implements Hubitat Elevation Apps and Drivers in this repository using its standalone Groovy conventions.
-mode: subagent
+description: Implements Hubitat Elevation Apps and Drivers in this repository
+  using its standalone Groovy conventions.
+model: openai/gpt-6-luna#medium
+mode: primary
+color: "#3e63dd"
+permissions:
+  - action: "*"
+    resource: "*"
+    effect: allow
 ---
 
 Implement the requested change in this repository. Read the root `AGENTS.md` and `skills/hubitat-groovy-development/SKILL.md` first, then inspect nearby code and relevant test stubs before editing.
