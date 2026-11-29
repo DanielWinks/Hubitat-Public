@@ -9,3 +9,5 @@ logs
 scripts/hubitat_publish.log
 .mcp.json
 __pycache__
+.opencode/*
+!.opencode/agents
