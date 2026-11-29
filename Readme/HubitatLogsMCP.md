@@ -2,7 +2,7 @@
 
 This standalone Hubitat app exposes MCP tools for logs and device events,
 device diagnostics, hub details and health counters, device commands, and
-guarded hub actions (reboot, job deletion, thread dump). Historical entries
+guarded hub actions (reboot and job deletion). Historical entries
 come from the hub's internal equivalent of
 `http://192.168.1.4/logs/past/json`; the app fetches through
 `http://127.0.0.1:8080` so the hub does not route back to its LAN address.
@@ -126,12 +126,6 @@ The app exposes eighteen tools:
   requests it. Results are `accepted`, `unknown`, or an error; an unknown
   result means the deletion may have been applied, so check hub jobs before
   retrying.
-- `hubitat_dump_threads_to_log` writes current Java threads to the engineering
-  log through the fixed local `/hub/advanced/dumpThreadsToLog` route. It
-  requires `allowSensitive: true` and should only be called when the user
-  explicitly requests it. Follow up with `hubitat_get_logs` to read the dumped
-  threads. A timeout is reported as `unknown`; check the engineering log
-  before retrying.
 
 App and device IDs identify different source types even when their numeric IDs
 match. `appId` and `deviceId` cannot be combined; a `sourceType` filter must
@@ -146,4 +140,4 @@ to commands advertised by the selected device.
 
 The local endpoint uses HTTP. Keep it on a trusted LAN and do not share the OAuth
 URL: its access token grants access to device and app diagnostics, command
-execution, job deletion, thread dumping, and hub reboot.
+execution, job deletion, and hub reboot.

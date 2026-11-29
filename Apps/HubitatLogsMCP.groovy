@@ -53,8 +53,6 @@ import java.text.SimpleDateFormat
 @Field static final String DEVICE_CAPABILITY_URI = "http://127.0.0.1:8080/device/listJson?capability="
 @Field static final String DELETE_JOBS_TOOL_NAME = "hubitat_delete_app_jobs"
 @Field static final String DELETE_JOBS_URI = "http://127.0.0.1:8080/hub/advanced/deleteAppJobs/"
-@Field static final String DUMP_THREADS_TOOL_NAME = "hubitat_dump_threads_to_log"
-@Field static final String DUMP_THREADS_URI = "http://127.0.0.1:8080/hub/advanced/dumpThreadsToLog"
 @Field static final List<String> LOG_DIAGNOSTIC_SECTIONS = ["summary", "appStats", "deviceStats", "jobs", "runningJobs"]
 @Field static final List<String> HUB_HEALTH_SECTIONS = ["cpu", "memory", "memoryHistory", "memoryLast", "database", "temperature"]
 @Field static final List<String> DEVICE_TYPES_SECTIONS = ["drivers", "userDeviceTypes"]
@@ -151,7 +149,7 @@ Map mainPage() {
             } else {
                 paragraph("Save this app, then reopen it to view the OAuth-protected MCP URL.")
             }
-            paragraph("This server exposes logs and device events, runtime and app diagnostics, hub details and health counters, device inventory, device details, device commands, and guarded hub actions (reboot, job deletion, thread dump).")
+            paragraph("This server exposes logs and device events, runtime and app diagnostics, hub details and health counters, device inventory, device details, device commands, and guarded hub actions (reboot and job deletion).")
             paragraph("The MCP URL permits device commands and a hub reboot. Share it only with trusted clients.")
             paragraph("This reads the same logs route as ${LAN_LOGS_URI} through Hubitat's internal loopback address.")
         }
@@ -204,7 +202,7 @@ Map handleMcpPost() {
                 result = [:]
                 break
             case "tools/list":
-                result = [tools: [logsToolDefinition(), logSummaryToolDefinition(), liveLogsToolDefinition(), timelineToolDefinition(), deviceDetailsToolDefinition(), deviceCommandToolDefinition(), hubRebootToolDefinition(), deviceInventoryToolDefinition(), appInventoryToolDefinition(), runtimeDiagnosticsToolDefinition(), appDiagnosticsToolDefinition(), deviceEventsToolDefinition(), hubInfoToolDefinition(), hubHealthToolDefinition(), eventRetentionToolDefinition(), roomsToolDefinition(), deviceTypesToolDefinition(), deleteJobsToolDefinition(), dumpThreadsToolDefinition()]]
+                result = [tools: [logsToolDefinition(), logSummaryToolDefinition(), liveLogsToolDefinition(), timelineToolDefinition(), deviceDetailsToolDefinition(), deviceCommandToolDefinition(), hubRebootToolDefinition(), deviceInventoryToolDefinition(), appInventoryToolDefinition(), runtimeDiagnosticsToolDefinition(), appDiagnosticsToolDefinition(), deviceEventsToolDefinition(), hubInfoToolDefinition(), hubHealthToolDefinition(), eventRetentionToolDefinition(), roomsToolDefinition(), deviceTypesToolDefinition(), deleteJobsToolDefinition()]]
                 break
             case "tools/call":
                 result = dispatchTool(message.params)
@@ -230,7 +228,7 @@ Map initializeResult(Map message) {
         protocolVersion: version,
         capabilities: [tools: [listChanged: false]],
         serverInfo: [name: "hubitat-logs-mcp", version: "1.3.0"],
-        instructions: "Use ${MCP_TOOL_NAME} for filtered historical log pages, ${SUMMARY_TOOL_NAME} for compact counts and recurring issues, ${LOG_DIAGNOSTICS_TOOL_NAME} for Hubitat performance counters and jobs, ${APP_STATUS_TOOL_NAME} for app subscriptions and scheduled jobs, ${TIMELINE_TOOL_NAME} for a chronological log timeline, ${LIVE_TOOL_NAME} for the live stream, ${DEVICE_LIST_TOOL_NAME} to find devices, ${APP_LIST_TOOL_NAME} to find apps, and ${DEVICE_DETAILS_TOOL_NAME} for device diagnostics. ${EVENTS_TOOL_NAME} returns device and location events newest first to correlate with logs. ${HUB_INFO_TOOL_NAME} returns hub identity and firmware. ${HUB_HEALTH_TOOL_NAME} returns CPU, memory, database size, and temperature counters. ${RETENTION_TOOL_NAME} returns event and state retention settings. ${ROOMS_TOOL_NAME} lists rooms. ${DEVICE_TYPES_TOOL_NAME} lists driver and user device types. ${DEVICE_COMMAND_TOOL_NAME} changes device state; invoke it only when the user explicitly requests the command. ${HUB_REBOOT_TOOL_NAME} immediately reboots the hub; invoke it only when the user explicitly requests a reboot and pass allowSensitive=true. ${DELETE_JOBS_TOOL_NAME} deletes pending jobs for one app or device; invoke it only when the user explicitly requests it and pass allowSensitive=true. ${DUMP_THREADS_TOOL_NAME} writes current Java threads to the engineering log; follow up with ${MCP_TOOL_NAME} to read them."
+        instructions: "Use ${MCP_TOOL_NAME} for filtered historical log pages, ${SUMMARY_TOOL_NAME} for compact counts and recurring issues, ${LOG_DIAGNOSTICS_TOOL_NAME} for Hubitat performance counters and jobs, ${APP_STATUS_TOOL_NAME} for app subscriptions and scheduled jobs, ${TIMELINE_TOOL_NAME} for a chronological log timeline, ${LIVE_TOOL_NAME} for the live stream, ${DEVICE_LIST_TOOL_NAME} to find devices, ${APP_LIST_TOOL_NAME} to find apps, and ${DEVICE_DETAILS_TOOL_NAME} for device diagnostics. ${EVENTS_TOOL_NAME} returns device and location events newest first to correlate with logs. ${HUB_INFO_TOOL_NAME} returns hub identity and firmware. ${HUB_HEALTH_TOOL_NAME} returns CPU, memory, database size, and temperature counters. ${RETENTION_TOOL_NAME} returns event and state retention settings. ${ROOMS_TOOL_NAME} lists rooms. ${DEVICE_TYPES_TOOL_NAME} lists driver and user device types. ${DEVICE_COMMAND_TOOL_NAME} changes device state; invoke it only when the user explicitly requests the command. ${HUB_REBOOT_TOOL_NAME} immediately reboots the hub; invoke it only when the user explicitly requests a reboot and pass allowSensitive=true. ${DELETE_JOBS_TOOL_NAME} deletes pending jobs for one app or device; invoke it only when the user explicitly requests it and pass allowSensitive=true."
     ]
 }
 
@@ -461,15 +459,6 @@ Map deleteJobsToolDefinition() {
         ], required: ["targetId", "allowSensitive"], additionalProperties: false]]
 }
 
-Map dumpThreadsToolDefinition() {
-    return [name: DUMP_THREADS_TOOL_NAME,
-        description: "Write current Java threads to the engineering log for deadlock and hang diagnosis. Follow up with hubitat_get_logs to read the dumped threads. Invoke only when the user explicitly requests it and pass allowSensitive=true.",
-        annotations: [readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false],
-        inputSchema: [type: "object", properties: [
-            allowSensitive: [type: "boolean", const: true, description: "Required authorization flag. Set true only after the user explicitly requests a thread dump."]
-        ], required: ["allowSensitive"], additionalProperties: false]]
-}
-
 Map dispatchTool(Object rawParams) {
     Map params = rawParams instanceof Map ? (Map) rawParams : [:]
     Map arguments = params.arguments instanceof Map ? (Map) params.arguments : [:]
@@ -510,8 +499,6 @@ Map dispatchTool(Object rawParams) {
             return getDeviceTypes(arguments)
         case DELETE_JOBS_TOOL_NAME:
             return deleteAppJobs(arguments)
-        case DUMP_THREADS_TOOL_NAME:
-            return dumpThreadsToLog(arguments)
         default:
             return mcpError("Unknown tool: ${params.name ?: "(missing)"}".toString())
     }
@@ -795,19 +782,21 @@ Map getHubHealth(Map arguments) {
         Map all = [section: "all"]
         List<String> failures = []
         HUB_HEALTH_SECTIONS.each { String name ->
+            String uri = ""
             try {
                 if (name in ["memoryHistory", "memoryLast"]) {
-                    String uri = name == "memoryHistory" ? FREE_MEM_HISTORY_URI : FREE_MEM_LAST_URI
+                    uri = name == "memoryHistory" ? FREE_MEM_HISTORY_URI : FREE_MEM_LAST_URI
                     String text = fetchHubText(uri, 15)
                     List<Map> rows = parseMemoryCsv(text)
                     all.put(name, [present: true, totalRows: rows.size(), rows: rows])
                 } else {
-                    String uri = hubHealthUri(name)
+                    uri = hubHealthUri(name)
                     String text = fetchHubText(uri, 15)
                     Map entry = normalizeHubHealthText(name, text)
                     all.put(name, entry)
                 }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                logWarn("Hub health section ${name} lookup failed at ${uri}: ${e.class.simpleName}: ${e.message}")
                 all.put(name, [present: false])
                 failures.add(name)
             }
@@ -819,7 +808,7 @@ Map getHubHealth(Map arguments) {
         }
         return mcpJsonResult(all)
     } catch (Exception e) {
-        logWarn("Hub health lookup failed: ${e.class.simpleName}")
+        logWarn("Hub health lookup failed: ${e.class.simpleName}: ${e.message}")
         return mcpError("Could not load hub health counters from the hub's local endpoints.")
     }
 }
@@ -836,7 +825,7 @@ Map getEventRetention(Map arguments) {
         entries.add(fetchRetentionEntry("maxEventAgeDays", MAX_EVENT_AGE_URI, false))
         return mcpJsonResult([totalEntries: entries.size(), entries: entries])
     } catch (Exception e) {
-        logWarn("Retention lookup failed: ${e.class.simpleName}")
+        logWarn("Retention lookup failed: ${e.class.simpleName}: ${e.message}")
         return mcpError("Could not load retention settings from the hub's local endpoints.")
     }
 }
@@ -854,6 +843,7 @@ Map fetchRetentionEntry(String key, String uri, boolean extractBracketNumber) {
         }
         return [key: key, present: true, value: value, raw: trimmed]
     } catch (Exception e) {
+        logWarn("Retention endpoint ${uri} lookup failed: ${e.class.simpleName}: ${e.message}")
         return [key: key, present: false]
     }
 }
@@ -947,12 +937,12 @@ String hubHealthUri(String section) {
 
 String fetchHubText(String uri, int timeoutSeconds) {
     Object responseData
-    httpGet([uri: uri, timeout: timeoutSeconds, contentType: "application/json"]) { response ->
-        if (response.status < 200 || response.status >= 300) { throw new RuntimeException("Hub endpoint returned an error.") }
+    httpGet([uri: uri, timeout: timeoutSeconds, contentType: "text/plain"]) { response ->
+        if (response.status < 200 || response.status >= 300) { throw new RuntimeException("Hub endpoint returned HTTP ${response.status}.") }
         responseData = response.data
     }
     if (responseData == null) { return "" }
-    if (responseData instanceof String) { return (String) responseData }
+    if (responseData instanceof CharSequence) { return responseData.toString() }
     return responseData.toString()
 }
 
@@ -1274,37 +1264,16 @@ Map deleteAppJobs(Map arguments) {
     if (!targetId || !(targetId ==~ /[1-9]\d*/) || targetId.length() > 18) { return mcpError("targetId must be a positive integer.") }
     try {
         String responseText = ""
-        httpGet([uri: "${DELETE_JOBS_URI}${targetId}".toString(), timeout: 15, contentType: "application/json"]) { response ->
+        httpGet([uri: "${DELETE_JOBS_URI}${targetId}".toString(), timeout: 15, contentType: "text/plain"]) { response ->
             if (response.status < 200 || response.status >= 300) { throw new RuntimeException("Job deletion endpoint returned an error.") }
             Object data = response.data
             responseText = data == null ? "" : data.toString()
         }
         return mcpJsonResult([targetId: targetId, success: true, outcome: "accepted", message: compactLogText(responseText, 500)])
     } catch (Exception e) {
-        logWarn("Job deletion failed for target ${targetId}: ${e.class.simpleName}")
+        logWarn("Job deletion failed for target ${targetId} at ${DELETE_JOBS_URI}${targetId}: ${e.class.simpleName}: ${e.message}")
         return mcpJsonResult([targetId: targetId, success: false, outcome: "unknown", retryable: false,
             message: "The job deletion request failed or timed out. The deletion may have been applied; check hub jobs before retrying."])
-    }
-}
-
-// Guarded engineering thread dump from the fixed local diagnostics route.
-Map dumpThreadsToLog(Map arguments) {
-    if (arguments.allowSensitive != true) {
-        return mcpError("Thread dump requires allowSensitive=true and an explicit user request.")
-    }
-    try {
-        String responseText = ""
-        httpGet([uri: DUMP_THREADS_URI, timeout: 15, contentType: "application/json"]) { response ->
-            if (response.status < 200 || response.status >= 300) { throw new RuntimeException("Thread dump endpoint returned an error.") }
-            Object data = response.data
-            responseText = data == null ? "" : data.toString()
-        }
-        return mcpJsonResult([success: true, outcome: "accepted", message: compactLogText(responseText, 500),
-            followUp: "Read the engineering log with hubitat_get_logs to view the dumped threads."])
-    } catch (Exception e) {
-        logWarn("Thread dump failed: ${e.class.simpleName}")
-        return mcpJsonResult([success: false, outcome: "unknown", retryable: false,
-            message: "The thread dump request failed or timed out. Check the engineering log before retrying."])
     }
 }
 

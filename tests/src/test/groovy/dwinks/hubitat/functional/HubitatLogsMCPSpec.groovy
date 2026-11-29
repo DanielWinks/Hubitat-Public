@@ -556,7 +556,9 @@ class HubitatLogsMCPSpec extends Specification {
 
   def "hub health parses scalar counters and memory CSV rows"() {
     given:
+    List<Map> requests = []
     app.metaClass.httpGet = { Map params, Closure callback ->
+      requests.add(params)
       if (params.uri.contains('cpuInfo')) {
         callback.call([status: 200, data: 'Processors 4\nLoad Average 0.19\n'])
       } else if (params.uri.contains('freeOSMemoryHistory')) {
@@ -588,6 +590,7 @@ class HubitatLogsMCPSpec extends Specification {
     history.nextCursor != null
     all.cpu.present
     all.database.present
+    requests.every { it.contentType == 'text/plain' }
     app.getHubHealth([section: 'notASection']).isError
 
     cleanup:
@@ -618,7 +621,9 @@ class HubitatLogsMCPSpec extends Specification {
 
   def "retention readbacks parse values and tolerate unsupported endpoints"() {
     given:
+    List<Map> requests = []
     app.metaClass.httpGet = { Map params, Closure callback ->
+      requests.add(params)
       if (params.uri.contains('event/limit')) {
         callback.call([status: 200, data: 'Maximum event count: [11]'])
       } else if (params.uri.contains('deviceStateHistorySize')) {
@@ -642,6 +647,24 @@ class HubitatLogsMCPSpec extends Specification {
     !entries.deviceStateHistorySize.present
     entries.maxDeviceStateAgeDays.value == 7
     entries.maxEventAgeDays.value == 31
+    requests.every { it.contentType == 'text/plain' }
+
+    cleanup:
+    app.metaClass = null
+  }
+
+  def "plain text endpoint fetch preserves bodies and treats empty bodies as empty text"() {
+    given:
+    List<Map> requests = []
+    app.metaClass.httpGet = { Map params, Closure callback ->
+      requests.add(params)
+      callback.call([status: 200, data: params.uri.endsWith('/empty') ? null : 'Processors 4\nLoad Average 0.07\n'])
+    }
+
+    expect:
+    app.fetchHubText('http://127.0.0.1:8080/hub/cpuInfo', 15) == 'Processors 4\nLoad Average 0.07\n'
+    app.fetchHubText('http://127.0.0.1:8080/empty', 15) == ''
+    requests.every { it.contentType == 'text/plain' }
 
     cleanup:
     app.metaClass = null
@@ -678,7 +701,7 @@ class HubitatLogsMCPSpec extends Specification {
     app.metaClass = null
   }
 
-  def "job deletion and thread dump require explicit authorization"() {
+  def "job deletion requires explicit authorization and reads its text response"() {
     given:
     List<Map> requests = []
     app.metaClass.httpGet = { Map params, Closure callback ->
@@ -688,28 +711,22 @@ class HubitatLogsMCPSpec extends Specification {
 
     when:
     Map deleteDef = app.deleteJobsToolDefinition()
-    Map dumpDef = app.dumpThreadsToolDefinition()
     Map rejectedDelete = app.deleteAppJobs([targetId: 530])
-    Map rejectedDump = app.dumpThreadsToLog([:])
 
     then:
     deleteDef.annotations.destructiveHint == true
     deleteDef.inputSchema.required == ['targetId', 'allowSensitive']
-    dumpDef.inputSchema.required == ['allowSensitive']
     rejectedDelete.isError
-    rejectedDump.isError
     requests.empty
 
     when:
     Map deleted = (Map) new JsonSlurper().parseText(app.deleteAppJobs([targetId: 530, allowSensitive: true]).content[0].text)
-    Map dumped = (Map) new JsonSlurper().parseText(app.dumpThreadsToLog([allowSensitive: true]).content[0].text)
 
     then:
     deleted.success
     deleted.outcome == 'accepted'
-    dumped.success
-    dumped.outcome == 'accepted'
-    requests*.uri == ['http://127.0.0.1:8080/hub/advanced/deleteAppJobs/530', 'http://127.0.0.1:8080/hub/advanced/dumpThreadsToLog']
+    requests*.uri == ['http://127.0.0.1:8080/hub/advanced/deleteAppJobs/530']
+    requests[0].contentType == 'text/plain'
 
     cleanup:
     app.metaClass = null
