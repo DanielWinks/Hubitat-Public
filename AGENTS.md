@@ -182,6 +182,15 @@ favorite/playlist loads, announcements) are never dropped and keep arrival order
 pick up driver code automatically, but apps must be re-saved (or rebooted) for `configure()`/`updated()` re-arming.
 Never assume a code publish alone starts new schedules.
 
+**Code revision migrations (Sonos Advanced).** `CODE_REVISION` at the top of `SonosAdvancedApp.groovy` is an integer.
+Bump it when a change needs one-time work on installed hubs (pruning, reinitialising children, rewriting stored data) and
+add a guarded `if(applied < N) { ... }` step to `runCodeRevisionMigration()`. The hot child entry points (`putAvtEvents`,
+`putRcEvents`, `setZgtPayload`, `playerAppRequest`, `groupAppRequest`) call `checkCodeRevision()` first. App memory is empty
+after a code save or hub start, so the first call of a code load claims a memory marker, compares `CODE_REVISION` with
+`state.codeRevisionApplied`, and schedules `runCodeRevisionMigration` once with `runInMillis(1, ...)`; every later call is
+one map read. The callback runs in its own execution, so it may call children (`applyCodeRevisionMigration()` on player and
+group drivers) or `configure(false)`. A step that throws leaves the revision unrecorded, so the next code load retries it.
+
 Community patterns this follows: `HubitatPublic` `componentSwitch` / `genericComponentParentDemo` (a short,
 non-reentrant `parent.componentX(device)` call; parent pushes state by `child.parse`/`sendEvent`), CoCoHue
 `bridgeAsyncPutV2` and VeSync `sendBypassRequest` (production integrations that queue through the app instead of

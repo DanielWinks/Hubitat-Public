@@ -45,7 +45,7 @@ class SonosAdvPlayerSpec extends Specification {
   void seedGroupTopology(String coordinatorId, Map<String, String> hostByPlayer) {
     driver.zgtMemberHostByPlayerId.clear()
     hostByPlayer.each { String playerId, String host -> driver.zgtMemberHostByPlayerId[playerId] = "${host}:1400" }
-    driver.device.dataValues.groupCoordinatorId = coordinatorId
+    driver.device.currentValues.groupCoordinatorId = coordinatorId
   }
 
   def "local SOAP helpers build requests without mutating service defaults"() {
@@ -1755,9 +1755,9 @@ class SonosAdvPlayerSpec extends Specification {
     driver.upnpRequestQueues.clear()
     driver.eventTimestamps.clear()
     driver.subscriptionExpiryEpochs.clear()
-    driver.device.dataValues.groupId = 'GROUP_TEST'
+    driver.device.currentValues.groupId = 'GROUP_TEST'
     driver.runtimeState.websocketStatus = 'open'
-    driver.device.dataValues.groupCoordinatorId = 'RINCON_TEST'
+    driver.device.currentValues.groupCoordinatorId = 'RINCON_TEST'
     driver.device.currentValues.isGroupCoordinator = 'on'
     driver.metaClass.getParent = { -> new Expando(
       playerAttributeUpdate: { Map payload -> applyMockAppPlayerAttributes(payload) },
@@ -1838,7 +1838,7 @@ class SonosAdvPlayerSpec extends Specification {
   def "player initialization starts subscriptions and websocket locally"() {
     given:
     driver.device.dataValues.deviceIp = '192.168.1.50'
-    driver.device.dataValues.groupCoordinatorId = 'RINCON_OTHER'
+    driver.device.currentValues.groupCoordinatorId = 'RINCON_OTHER'
     driver.device.currentValues.isGroupCoordinator = 'off'
 
     when:
@@ -4629,7 +4629,7 @@ class SonosAdvPlayerSpec extends Specification {
   def "player reads app-published coordinator role without deriving it from topology IDs"() {
     given:
     driver.device.dataValues.id = 'RINCON_TEST'
-    driver.device.dataValues.groupCoordinatorId = 'RINCON_TEST'
+    driver.device.currentValues.groupCoordinatorId = 'RINCON_TEST'
 
     when:
     driver.device.currentValues.isGroupCoordinator = 'off'
@@ -5105,7 +5105,7 @@ class SonosAdvPlayerSpec extends Specification {
   def "group membership retries after refreshing topology when a sibling host is not cached"() {
     given:
     driver.device.dataValues.deviceIp = '192.168.1.50'
-    driver.device.dataValues.groupCoordinatorId = 'RINCON_TEST'
+    driver.device.currentValues.groupCoordinatorId = 'RINCON_TEST'
     driver.device.dataValues.id = 'RINCON_TEST'
     driver.zgtMemberHostByPlayerId.clear()
 
@@ -5121,7 +5121,7 @@ class SonosAdvPlayerSpec extends Specification {
   def "group creation adds members with UPnP SetAVTransportURI"() {
     given:
     driver.device.dataValues.deviceIp = '192.168.1.50'
-    driver.device.dataValues.groupPlayerIds = 'RINCON_TEST'
+    driver.device.currentValues.groupPlayerIds = 'RINCON_TEST'
     seedGroupTopology('RINCON_TEST', [RINCON_TEST: '192.168.1.50', RINCON_B: '192.168.1.51'])
 
     when:
@@ -5137,8 +5137,8 @@ class SonosAdvPlayerSpec extends Specification {
   def "group removal makes a follower a standalone coordinator over UPnP"() {
     given:
     driver.device.dataValues.deviceIp = '192.168.1.50'
-    driver.device.dataValues.groupPlayerIds = 'RINCON_TEST,RINCON_B'
-    driver.device.dataValues.groupCoordinatorId = 'RINCON_TEST'
+    driver.device.currentValues.groupPlayerIds = 'RINCON_TEST,RINCON_B'
+    driver.device.currentValues.groupCoordinatorId = 'RINCON_TEST'
     seedGroupTopology('RINCON_TEST', [RINCON_TEST: '192.168.1.50', RINCON_B: '192.168.1.51'])
 
     when:
@@ -5173,9 +5173,9 @@ class SonosAdvPlayerSpec extends Specification {
   def "groups websocket messages do not update topology state"() {
     given:
     driver.device.dataValues.id = 'RINCON_ARC'
-    driver.device.dataValues.groupId = 'GROUP_ARC'
-    driver.device.dataValues.groupCoordinatorId = 'RINCON_ARC'
-    driver.device.dataValues.groupPlayerIds = 'RINCON_ARC'
+    driver.device.currentValues.groupId = 'GROUP_ARC'
+    driver.device.currentValues.groupCoordinatorId = 'RINCON_ARC'
+    driver.device.currentValues.groupPlayerIds = 'RINCON_ARC'
     String message = JsonOutput.toJson([
       [type: 'groups', name: 'groups'],
       [groups: [[id: 'GROUP_ARC', name: 'Arc', coordinatorId: 'RINCON_ARC',
@@ -5187,8 +5187,7 @@ class SonosAdvPlayerSpec extends Specification {
     driver.processWebsocketMessage(message)
 
     then:
-    driver.device.dataValues.groupPlayerIds == 'RINCON_ARC'
-    driver.device.currentValues.groupPlayerIds == null
+    driver.device.currentValues.groupPlayerIds == 'RINCON_ARC'
     !playerStateMessages().any { Map event -> event.kind == 'topology' }
   }
 
@@ -5755,7 +5754,7 @@ class SonosAdvPlayerSpec extends Specification {
 
   def "follower group volume forwarding calls the parent directly"() {
     given:
-    driver.device.dataValues.groupCoordinatorId = 'RINCON_COORD'
+    driver.device.currentValues.groupCoordinatorId = 'RINCON_COORD'
     driver.device.currentValues.isGrouped = 'on'
     driver.device.currentValues.isGroupCoordinator = 'off'
 
@@ -5806,7 +5805,7 @@ class SonosAdvPlayerSpec extends Specification {
     given:
     driver.device.dataValues.deviceIp = '192.168.1.50'
     driver.device.currentValues.isGrouped = 'on'
-    driver.device.dataValues.groupPlayerIds = 'RINCON_FIRST,RINCON_TEST,RINCON_THIRD'
+    driver.device.currentValues.groupPlayerIds = 'RINCON_FIRST,RINCON_TEST,RINCON_THIRD'
 
     when:
     driver.setLevel(40G)

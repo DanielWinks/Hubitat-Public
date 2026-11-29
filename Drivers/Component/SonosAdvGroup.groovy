@@ -358,6 +358,11 @@ Boolean getResetAttributesWhenInactiveSetting() { return settings.resetAttribute
 // =============================================================================
 // Migration-Prune Helpers — whitelist-driven for-each removal
 // =============================================================================
+/** Called by the parent app once per code revision (app and drivers always ship together). */
+void applyCodeRevisionMigration() {
+  pruneOrphanedGroupPersistence()
+}
+
 Map<String, Object> pruneOrphanedGroupPersistence() {
   Map<String, Object> result = [
     stateRemoved: pruneOrphanStateKeys(state as Map, ACTIVE_GROUP_STATE_KEYS),

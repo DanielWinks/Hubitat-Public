@@ -119,6 +119,86 @@ class WhitelistMigrationSpec extends Specification {
     !app.atomicState.containsKey('legacyAtomicOrphan')
   }
 
+  def "saving preferences keeps the ZGT election and topology when state and atomicState share storage"() {
+    given: 'one persisted store seen through both state and atomicState, as on the hub'
+    Map<String, Object> shared = [:]
+    app.state = shared
+    app.atomicState = shared
+    Map election = [dni: '48A6B805F0AF', electedAt: 1000L, deviceIp: '192.168.1.35', lastPayloadAt: 2000L]
+    shared['readyForZgt'] = election
+    shared['lastProcessedTopologyByDni'] = [groups: ['g']]
+    shared['userGroups'] = [:]
+
+    when:
+    app.migrateSharedDataToAtomicState()
+    app.pruneOrphanedAppPersistence()
+
+    then:
+    shared['readyForZgt'] == election
+    shared['lastProcessedTopologyByDni'] == [groups: ['g']]
+    shared.containsKey('userGroups')
+
+    cleanup:
+    app.state = [:]
+    app.atomicState = [:]
+  }
+
+  def "prune keeps state-only keys that the atomic whitelist alone would have removed"() {
+    given:
+    app.state['logLevel'] = 'trace'
+    app.state['zgtLastReport'] = [at: 1L]
+
+    when:
+    app.pruneOrphanedAppPersistence()
+
+    then:
+    app.state.logLevel == 'trace'
+    app.state.zgtLastReport == [at: 1L]
+  }
+
+  def "every change to the ZGT election is logged with its writer"() {
+    given:
+    app.settings.logLevel = 'info'
+
+    when:
+    app.mutateAppData('readyForZgt', 'testWriter') { Object current -> [dni: 'A', electedAt: 5L, lastPayloadAt: null] }
+    app.mutateAppData('readyForZgt', 'testEvict') { Object current -> null }
+
+    then:
+    app.atomicState['readyForZgt'] == null
+    app.logs.any { it.toString().contains('readyForZgt changed: none -> election(dni=A') && it.toString().contains('testWriter') }
+    app.logs.any { it.toString().contains('-> none (testEvict)') }
+  }
+
+  def "app data values are described without reflection the Hubitat sandbox rejects"() {
+    expect:
+    app.describeAppDataValue(null) == 'none'
+    app.describeAppDataValue(['DNI-A']) == "List([DNI-A])"
+    app.describeAppDataValue(42) == 'Number(42)'
+    app.describeAppDataValue('x' * 80) == "String(${'x' * 60}...)"
+    app.describeAppDataValue([a: 1]) == 'Map(1 keys)'
+  }
+
+  def "a payload dropped for lack of an election is warned about with the stored value"() {
+    given:
+    app.settings.logLevel = 'info'
+
+    when:
+    Boolean accepted = app.acceptZgtSource('48A6B805F0AF')
+
+    then:
+    !accepted
+    app.logs.any { it.toString().contains('no election is stored') && it.toString().contains('stored=none') }
+  }
+
+  def "a save with no stored election asks the players to elect a subscriber"() {
+    when:
+    app.ensureZgtElectionAfterSave()
+
+    then:
+    app.logs.any { it.toString().contains('No ZGT election is stored after the save') }
+  }
+
   def "app prunes orphan settings keys"() {
     given:
     app.settings['logLevel'] = 'info'
@@ -234,6 +314,43 @@ class WhitelistMigrationSpec extends Specification {
     !playerDriver.device.dataValues.containsKey('websocketUrl')
     !playerDriver.device.dataValues.containsKey('WS-audioClip')
     !playerDriver.device.dataValues.containsKey('orphanData')
+  }
+
+  def "player prunes the legacy group topology data values that older versions stored"() {
+    given:
+    playerDriver.device.dataValues['id'] = 'RINCON_123'
+    playerDriver.device.dataValues['groupId'] = 'RINCON_X:1'
+    playerDriver.device.dataValues['groupCoordinatorId'] = 'RINCON_X'
+    playerDriver.device.dataValues['groupPlayerIds'] = 'RINCON_X,RINCON_123'
+
+    when:
+    playerDriver.pruneOrphanedDriverPersistence()
+
+    then:
+    playerDriver.device.dataValues.containsKey('id')
+    !playerDriver.device.dataValues.containsKey('groupId')
+    !playerDriver.device.dataValues.containsKey('groupCoordinatorId')
+    !playerDriver.device.dataValues.containsKey('groupPlayerIds')
+  }
+
+  def "player and group drivers prune when the app applies a code revision migration"() {
+    given:
+    playerDriver.device.dataValues['id'] = 'RINCON_123'
+    playerDriver.device.dataValues['groupCoordinatorId'] = 'RINCON_X'
+    playerDriver.state['orphanState'] = 'x'
+    groupDriver.device.dataValues['groupCoordinatorId'] = 'RINCON_COORD'
+    groupDriver.device.dataValues['orphanData'] = 'x'
+
+    when:
+    playerDriver.applyCodeRevisionMigration()
+    groupDriver.applyCodeRevisionMigration()
+
+    then:
+    !playerDriver.device.dataValues.containsKey('groupCoordinatorId')
+    !playerDriver.state.containsKey('orphanState')
+    playerDriver.device.dataValues.containsKey('id')
+    groupDriver.device.dataValues.containsKey('groupCoordinatorId')
+    !groupDriver.device.dataValues.containsKey('orphanData')
   }
 
   def "player prunes orphan current states"() {

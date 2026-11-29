@@ -1218,9 +1218,6 @@ metadata {
   'zoneKind',
   'eventTransport',
   'hasBattery',
-  'groupCoordinatorId',
-  'groupId',
-  'groupPlayerIds',
   'deviceIp',
   'secondaryIds',
   'secondaryDeviceIps',
@@ -1335,6 +1332,11 @@ metadata {
 // =============================================================================
 // Migration-Prune Helpers — whitelist-driven for-each removal
 // =============================================================================
+/** Called by the parent app once per code revision (app and drivers always ship together). */
+void applyCodeRevisionMigration() {
+  pruneOrphanedDriverPersistence()
+}
+
 Map<String, Object> pruneOrphanedDriverPersistence() {
   Map<String, Object> result = [
     stateRemoved: pruneOrphanStateKeys(state as Map, ACTIVE_PLAYER_STATE_KEYS),
@@ -7288,7 +7290,7 @@ Boolean getIsGrouped() {
 }
 
 String getGroupCoordinatorId() {
-  return this.device.currentValue('groupCoordinatorId', true)?.toString() ?: getDeviceDataValue('groupCoordinatorId')
+  return this.device.currentValue('groupCoordinatorId', true)?.toString()
 }
 
 Boolean getIsGroupCoordinator() {
@@ -7305,7 +7307,7 @@ Boolean isGroupedAndNotCoordinator() {
 
 List<String> getGroupPlayerIds() {
   String currentIds = this.device.currentValue('groupPlayerIds', true)?.toString()
-  return splitTokens(currentIds ?: getDeviceDataValue('groupPlayerIds')?.toString(), ',')
+  return splitTokens(currentIds, ',')
 }
 
 List<String> getGroupFollowerRincons() {

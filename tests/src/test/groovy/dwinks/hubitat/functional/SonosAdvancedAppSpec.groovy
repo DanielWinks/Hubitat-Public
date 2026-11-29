@@ -39,6 +39,8 @@ class SonosAppPlayerDouble extends ChildDeviceWrapper {
   void reevaluateZgtElection() { zgtReelectionRequests++ }
   Integer avtSnapshotResends = 0
   void resendAvtSnapshot() { avtSnapshotResends++ }
+  Integer codeRevisionMigrations = 0
+  void applyCodeRevisionMigration() { codeRevisionMigrations++ }
 
   Object getSetting(String name) { reads << "getSetting:${name}".toString(); return settings[name] }
   Object currentValue(String n, boolean skipCache = false) { reads << "currentValue:${n}".toString(); return currentValues[n] }
@@ -182,6 +184,8 @@ class SonosAppGroupDouble extends ChildDeviceWrapper {
   List<String> refreshedPlaybackUpdates = []
   List<Map> voiceUpdates = []
   List<String> acknowledgedGroupRequests = []
+  Integer codeRevisionMigrations = 0
+  void applyCodeRevisionMigration() { codeRevisionMigrations++ }
 
   Map<String, Object> emittedAttributes() {
     return events.findAll { Map event -> event?.name != null }.collectEntries { Map event ->
@@ -266,6 +270,8 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.pageHrefs.clear()
     appScript.state.clear()
     appScript.resetAppRuntimeMemory()
+    // Existing specs run against an installation whose current code revision is already migrated.
+    appScript.state.codeRevisionApplied = appScript.CODE_REVISION
     topologyObservationSequence = 0L
     rcObservationSequence = 0L
     SonosAppPlayerDouble.zgtCallOrder.clear()
@@ -990,9 +996,9 @@ class SonosAdvancedAppSpec extends Specification {
     player.dataValues.id = id
     player.dataValues.modelName = 'Sonos One'
     player.dataValues.name = id
-    player.dataValues.groupId = groupId
-    player.dataValues.groupCoordinatorId = coordinatorId
-    player.dataValues.groupPlayerIds = playerIds
+    player.currentValues.groupId = groupId
+    player.currentValues.groupCoordinatorId = coordinatorId
+    player.currentValues.groupPlayerIds = playerIds
     player.dataValues.deviceIp = id == 'RINCON_COORD' ? '192.0.2.10' : '192.0.2.11'
     player.dataValues.hasBattery = 'false'
     player.currentValues.transportStatus = 'stopped'
@@ -1042,14 +1048,14 @@ class SonosAdvancedAppSpec extends Specification {
   }
 
   void makeAnnouncementRosterExact() {
-    coordinator.dataValues.groupPlayerIds = 'RINCON_COORD,RINCON_FOLLOW'
-    follower.dataValues.groupPlayerIds = 'RINCON_COORD,RINCON_FOLLOW'
+    coordinator.currentValues.groupPlayerIds = 'RINCON_COORD,RINCON_FOLLOW'
+    follower.currentValues.groupPlayerIds = 'RINCON_COORD,RINCON_FOLLOW'
   }
 
 
   def "initialization purge removes only the selected child's deferred commands and announcements"() {
     given:
-    extra.dataValues.groupId = 'GROUP-OTHER'
+    extra.currentValues.groupId = 'GROUP-OTHER'
     appScript.atomicState.deferredGroupPlayerCommands = [
       [playerDni: follower.deviceNetworkId, command: 'play'],
       [playerDni: extra.deviceNetworkId, command: 'pause']
@@ -1370,9 +1376,9 @@ class SonosAdvancedAppSpec extends Specification {
 
   void makeTopology(String groupId, String coordinatorId, String playerIds) {
     [coordinator, follower, extra].each { SonosAppPlayerDouble player ->
-      player.dataValues.groupId = groupId
-      player.dataValues.groupCoordinatorId = coordinatorId
-      player.dataValues.groupPlayerIds = playerIds
+      player.currentValues.groupId = groupId
+      player.currentValues.groupCoordinatorId = coordinatorId
+      player.currentValues.groupPlayerIds = playerIds
     }
   }
 
@@ -1488,9 +1494,9 @@ class SonosAdvancedAppSpec extends Specification {
 
   def "unlisted-player eviction reads live membership from the configured coordinator"() {
     given:
-    coordinator.dataValues.groupId = 'GROUP-1'
-    coordinator.dataValues.groupCoordinatorId = 'RINCON_COORD'
-    coordinator.dataValues.groupPlayerIds = 'RINCON_COORD,RINCON_EXTRA,RINCON_FOLLOW'
+    coordinator.currentValues.groupId = 'GROUP-1'
+    coordinator.currentValues.groupCoordinatorId = 'RINCON_COORD'
+    coordinator.currentValues.groupPlayerIds = 'RINCON_COORD,RINCON_EXTRA,RINCON_FOLLOW'
     Map operation = [
       configuredCoordinatorId: 'RINCON_COORD', requiredPlayerIds: ['RINCON_COORD', 'RINCON_FOLLOW']
     ]
@@ -1538,6 +1544,166 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.getActiveGroupOperation().configuredCoordinatorId == 'RINCON_COORD'
     appScript.getActiveGroupOperation().requiredPlayerIds == ['RINCON_COORD', 'RINCON_FOLLOW']
     appScript.getActiveGroupOperation().evictUnlistedOnly == true
+  }
+
+  def "on() detaches a follower from its live old group, then schedules the assembly callback with a counted retry"() {
+    given:
+    group.dataValues.groupCoordinatorId = 'RINCON_COORD'
+    group.dataValues.playerIds = 'RINCON_FOLLOW'
+    coordinator.currentValues.groupId = 'GROUP-C'
+    coordinator.currentValues.groupCoordinatorId = 'RINCON_COORD'
+    coordinator.currentValues.groupPlayerIds = 'RINCON_COORD'
+    [follower, extra].each { SonosAppPlayerDouble player ->
+      player.currentValues.groupId = 'GROUP-OLD'
+      player.currentValues.groupCoordinatorId = 'RINCON_EXTRA'
+      player.currentValues.groupPlayerIds = 'RINCON_EXTRA,RINCON_FOLLOW'
+    }
+    appScript.scheduled.clear()
+    extra.commands.clear()
+
+    when:
+    appScript.processGroupCommandRequest([request: request('on')])
+
+    then: 'the follower is detached from the group it is really in'
+    extra.commands.find { it.name == 'playerModifyGroupMembers' }?.remove == ['RINCON_FOLLOW']
+
+    and: 'the assembly callback is scheduled with the retry advanced and the command does not fail'
+    appScript.scheduled.find { List job -> job[1] == 'onAssemblyAfterDetach' }[2].data.retry == 1
+    appScript.logs.every { !it.toString().contains('Group command on failed') }
+  }
+
+  def "the on() assembly callback carries its retry count forward"() {
+    given:
+    group.dataValues.groupCoordinatorId = 'RINCON_COORD'
+    group.dataValues.playerIds = 'RINCON_FOLLOW'
+    coordinator.currentValues.groupId = 'GROUP-C'
+    coordinator.currentValues.groupCoordinatorId = 'RINCON_COORD'
+    coordinator.currentValues.groupPlayerIds = 'RINCON_COORD'
+    [follower, extra].each { SonosAppPlayerDouble player ->
+      player.currentValues.groupId = 'GROUP-OLD'
+      player.currentValues.groupCoordinatorId = 'RINCON_EXTRA'
+      player.currentValues.groupPlayerIds = 'RINCON_EXTRA,RINCON_FOLLOW'
+    }
+    appScript.scheduled.clear()
+
+    when:
+    appScript.onAssemblyAfterDetach([groupDni: group.deviceNetworkId, retry: 3])
+
+    then:
+    appScript.scheduled.find { List job -> job[1] == 'onAssemblyAfterDetach' }[2].data.retry == 4
+  }
+
+  def "the on() assembly forces an exact create once the detach retries are used up"() {
+    given:
+    group.dataValues.groupCoordinatorId = 'RINCON_COORD'
+    group.dataValues.playerIds = 'RINCON_FOLLOW'
+    coordinator.commands.clear()
+    appScript.scheduled.clear()
+
+    when:
+    appScript.onAssemblyAfterDetach([groupDni: group.deviceNetworkId, retry: 11])
+
+    then:
+    coordinator.commands.any { it.name == 'playerCreateGroup' }
+    appScript.scheduled.every { List job -> job[1] != 'onAssemblyAfterDetach' }
+  }
+
+  def "grouping decisions ignore stale group device data on a player and use its live attributes"() {
+    given: 'Kids-room style leftovers: data says the follower is in the extra player\'s group, attributes say it is solo'
+    group.dataValues.groupCoordinatorId = 'RINCON_COORD'
+    group.dataValues.playerIds = 'RINCON_FOLLOW'
+    follower.dataValues.groupId = 'GROUP-OLD'
+    follower.dataValues.groupCoordinatorId = 'RINCON_EXTRA'
+    follower.dataValues.groupPlayerIds = 'RINCON_EXTRA,RINCON_FOLLOW'
+    coordinator.currentValues.groupId = 'GROUP-C'
+    coordinator.currentValues.groupCoordinatorId = 'RINCON_COORD'
+    coordinator.currentValues.groupPlayerIds = 'RINCON_COORD'
+    follower.currentValues.groupId = 'GROUP-F'
+    follower.currentValues.groupCoordinatorId = 'RINCON_FOLLOW'
+    follower.currentValues.groupPlayerIds = 'RINCON_FOLLOW'
+    appScript.scheduled.clear()
+    extra.commands.clear()
+    coordinator.commands.clear()
+
+    when:
+    appScript.processGroupCommandRequest([request: request('on')])
+
+    then: 'no detach from the stale group; the group is created directly'
+    extra.commands.every { it.name != 'playerModifyGroupMembers' }
+    appScript.scheduled.every { List job -> job[1] != 'onAssemblyAfterDetach' }
+    coordinator.commands.any { it.name == 'playerCreateGroup' }
+  }
+
+  def "the first inbound child call after a code load schedules the revision migration exactly once"() {
+    given:
+    appScript.state.remove('codeRevisionApplied')
+    appScript.resetAppRuntimeMemory()
+    appScript.scheduled.clear()
+
+    when: 'the first hot entry point of the code load runs, then more of them'
+    appScript.setZgtPayload([:])
+    appScript.putAvtEvents('DNI-X', [], 1, 1)
+    appScript.groupAppRequest([channel: 'other'])
+    appScript.checkCodeRevision()
+
+    then:
+    appScript.scheduled.count { List job -> job[1] == 'runCodeRevisionMigration' } == 1
+  }
+
+  def "no revision migration is scheduled when the applied revision is current"() {
+    given:
+    appScript.state.codeRevisionApplied = appScript.CODE_REVISION
+    appScript.resetAppRuntimeMemory()
+    appScript.scheduled.clear()
+
+    when:
+    appScript.checkCodeRevision()
+
+    then:
+    appScript.scheduled.every { List job -> job[1] != 'runCodeRevisionMigration' }
+  }
+
+  def "a code load after the migration was applied does not schedule it again"() {
+    given:
+    appScript.state.remove('codeRevisionApplied')
+    appScript.resetAppRuntimeMemory()
+    appScript.runCodeRevisionMigration()
+    appScript.resetAppRuntimeMemory()
+    appScript.scheduled.clear()
+
+    when:
+    appScript.checkCodeRevision()
+
+    then:
+    appScript.state.codeRevisionApplied == appScript.CODE_REVISION
+    appScript.scheduled.every { List job -> job[1] != 'runCodeRevisionMigration' }
+  }
+
+  def "the revision migration asks every player and group to migrate, records the revision, and runs once"() {
+    given:
+    appScript.state.remove('codeRevisionApplied')
+
+    when:
+    appScript.runCodeRevisionMigration()
+    appScript.runCodeRevisionMigration()
+
+    then:
+    [coordinator, follower, extra].every { SonosAppPlayerDouble player -> player.codeRevisionMigrations == 1 }
+    group.codeRevisionMigrations == 1
+    appScript.state.codeRevisionApplied == appScript.CODE_REVISION
+  }
+
+  def "a failed child migration leaves the revision unrecorded so the next code load retries it"() {
+    given:
+    appScript.state.remove('codeRevisionApplied')
+    extra.metaClass.applyCodeRevisionMigration = { -> throw new IllegalStateException('boom') }
+
+    when:
+    appScript.runCodeRevisionMigration()
+
+    then:
+    thrown(IllegalStateException)
+    appScript.state.codeRevisionApplied == null
   }
 
   def "explicit grouping evicts extras without using the additive join operation"() {
@@ -1793,12 +1959,12 @@ class SonosAdvancedAppSpec extends Specification {
 
   def "additive grouping transfers coordination to the configured coordinator and preserves extras"() {
     given:
-    coordinator.dataValues.groupId = 'GROUP-2'
-    coordinator.dataValues.groupCoordinatorId = 'RINCON_FOLLOW'
-    coordinator.dataValues.groupPlayerIds = 'RINCON_COORD,RINCON_FOLLOW,RINCON_EXTRA'
-    follower.dataValues.groupId = 'GROUP-2'
-    follower.dataValues.groupCoordinatorId = 'RINCON_FOLLOW'
-    follower.dataValues.groupPlayerIds = 'RINCON_COORD,RINCON_FOLLOW,RINCON_EXTRA'
+    coordinator.currentValues.groupId = 'GROUP-2'
+    coordinator.currentValues.groupCoordinatorId = 'RINCON_FOLLOW'
+    coordinator.currentValues.groupPlayerIds = 'RINCON_COORD,RINCON_FOLLOW,RINCON_EXTRA'
+    follower.currentValues.groupId = 'GROUP-2'
+    follower.currentValues.groupCoordinatorId = 'RINCON_FOLLOW'
+    follower.currentValues.groupPlayerIds = 'RINCON_COORD,RINCON_FOLLOW,RINCON_EXTRA'
     coordinator.commands.clear()
     follower.commands.clear()
 
@@ -1823,9 +1989,9 @@ class SonosAdvancedAppSpec extends Specification {
     given:
     group.dataValues.playerIds = 'RINCON_FOLLOW,RINCON_EXTRA'
     group.dataValues.groupCoordinatorId = 'RINCON_COORD'
-    coordinator.dataValues.groupId = 'GROUP-COORD'
-    coordinator.dataValues.groupCoordinatorId = 'RINCON_COORD'
-    coordinator.dataValues.groupPlayerIds = 'RINCON_COORD'
+    coordinator.currentValues.groupId = 'GROUP-COORD'
+    coordinator.currentValues.groupCoordinatorId = 'RINCON_COORD'
+    coordinator.currentValues.groupPlayerIds = 'RINCON_COORD'
     coordinator.commands.clear()
     follower.commands.clear()
     extra.commands.clear()
@@ -1840,12 +2006,12 @@ class SonosAdvancedAppSpec extends Specification {
 
   def "additive grouping sends the join when fresh topology responses are unavailable"() {
     given:
-    coordinator.dataValues.groupId = 'GROUP-COORD'
-    coordinator.dataValues.groupCoordinatorId = 'RINCON_COORD'
-    coordinator.dataValues.groupPlayerIds = 'RINCON_COORD'
-    follower.dataValues.groupId = 'GROUP-FOLLOW'
-    follower.dataValues.groupCoordinatorId = 'RINCON_FOLLOW'
-    follower.dataValues.groupPlayerIds = 'RINCON_FOLLOW'
+    coordinator.currentValues.groupId = 'GROUP-COORD'
+    coordinator.currentValues.groupCoordinatorId = 'RINCON_COORD'
+    coordinator.currentValues.groupPlayerIds = 'RINCON_COORD'
+    follower.currentValues.groupId = 'GROUP-FOLLOW'
+    follower.currentValues.groupCoordinatorId = 'RINCON_FOLLOW'
+    follower.currentValues.groupPlayerIds = 'RINCON_FOLLOW'
 
     when:
     appScript.processGroupCommandRequest([request: request('joinPlayersToCoordinator')])
@@ -1862,9 +2028,9 @@ class SonosAdvancedAppSpec extends Specification {
     extra.dataValues.name = 'Bedroom'
     extra.dataValues.deviceIp = '192.168.1.33'
     extra.deviceNetworkId = 'AABBCCDDEEFF'
-    extra.dataValues.groupId = 'GROUP-EXTRA'
-    extra.dataValues.groupCoordinatorId = 'RINCON_EXTRA'
-    extra.dataValues.groupPlayerIds = 'RINCON_EXTRA'
+    extra.currentValues.groupId = 'GROUP-EXTRA'
+    extra.currentValues.groupCoordinatorId = 'RINCON_EXTRA'
+    extra.currentValues.groupPlayerIds = 'RINCON_EXTRA'
     appScript.processGroupCommandRequest([request: request('addPlayerToGroup', [playerIdentifier: 'bedroom'])])
 
     expect:
@@ -1878,9 +2044,9 @@ class SonosAdvancedAppSpec extends Specification {
 
   def "inactive group add targets only the requested player on its coordinator"() {
     given:
-    extra.dataValues.groupId = 'GROUP-EXTRA'
-    extra.dataValues.groupCoordinatorId = 'RINCON_EXTRA'
-    extra.dataValues.groupPlayerIds = 'RINCON_EXTRA'
+    extra.currentValues.groupId = 'GROUP-EXTRA'
+    extra.currentValues.groupCoordinatorId = 'RINCON_EXTRA'
+    extra.currentValues.groupPlayerIds = 'RINCON_EXTRA'
     group.dataValues.groupCoordinatorId = 'RINCON_COORD'
     group.dataValues.playerIds = 'RINCON_FOLLOW,RINCON_EXTRA'
     group.currentValues.switch = 'off'
@@ -1897,9 +2063,9 @@ class SonosAdvancedAppSpec extends Specification {
 
   def "player add request from a follower is dispatched through its current coordinator"() {
     given:
-    extra.dataValues.groupId = 'GROUP-EXTRA'
-    extra.dataValues.groupCoordinatorId = 'RINCON_EXTRA'
-    extra.dataValues.groupPlayerIds = 'RINCON_EXTRA'
+    extra.currentValues.groupId = 'GROUP-EXTRA'
+    extra.currentValues.groupCoordinatorId = 'RINCON_EXTRA'
+    extra.currentValues.groupPlayerIds = 'RINCON_EXTRA'
 
     when:
     appScript.processPlayerCommandRequest([request: [
@@ -1913,9 +2079,9 @@ class SonosAdvancedAppSpec extends Specification {
 
   def "player parent requests are acknowledged by the return value and processed from a new execution"() {
     given:
-    extra.dataValues.groupId = 'GROUP-OTHER'
-    extra.dataValues.groupCoordinatorId = 'RINCON_EXTRA'
-    extra.dataValues.groupPlayerIds = 'RINCON_EXTRA'
+    extra.currentValues.groupId = 'GROUP-OTHER'
+    extra.currentValues.groupCoordinatorId = 'RINCON_EXTRA'
+    extra.currentValues.groupPlayerIds = 'RINCON_EXTRA'
     Map playerRequest = [playerDni: follower.deviceNetworkId, requestId: "${follower.deviceNetworkId}-1",
       command: 'addPlayerToGroup', args: ['RINCON_EXTRA']]
 
@@ -2030,10 +2196,10 @@ class SonosAdvancedAppSpec extends Specification {
 
   def "standalone coordinator creates a group with itself first when group ID is unavailable"() {
     given:
-    coordinator.dataValues.groupId = ''
-    coordinator.dataValues.groupPlayerIds = 'RINCON_COORD'
+    coordinator.currentValues.groupId = ''
+    coordinator.currentValues.groupPlayerIds = 'RINCON_COORD'
     coordinator.currentValues.isGrouped = 'off'
-    extra.dataValues.groupId = 'GROUP-EXTRA'
+    extra.currentValues.groupId = 'GROUP-EXTRA'
 
     when:
     appScript.processGroupCommandRequest([request: request('addPlayerToGroup', [playerIdentifier: 'RINCON_EXTRA'])])
@@ -2213,12 +2379,12 @@ class SonosAdvancedAppSpec extends Specification {
 
   def "queued group requests preserve order while Favorite loads stay one-shot"() {
     given:
-    coordinator.dataValues.groupId = 'GROUP-COORD'
-    coordinator.dataValues.groupCoordinatorId = 'RINCON_COORD'
-    coordinator.dataValues.groupPlayerIds = 'RINCON_COORD'
-    follower.dataValues.groupId = 'GROUP-FOLLOW'
-    follower.dataValues.groupCoordinatorId = 'RINCON_FOLLOW'
-    follower.dataValues.groupPlayerIds = 'RINCON_FOLLOW'
+    coordinator.currentValues.groupId = 'GROUP-COORD'
+    coordinator.currentValues.groupCoordinatorId = 'RINCON_COORD'
+    coordinator.currentValues.groupPlayerIds = 'RINCON_COORD'
+    follower.currentValues.groupId = 'GROUP-FOLLOW'
+    follower.currentValues.groupCoordinatorId = 'RINCON_FOLLOW'
+    follower.currentValues.groupPlayerIds = 'RINCON_FOLLOW'
 
     when:
     appScript.acceptGroupCommandRequest(request('loadFavorite', [favoriteId: '42'], 2))
@@ -2988,9 +3154,9 @@ class SonosAdvancedAppSpec extends Specification {
     coordinator.currentValues.status = 'playing'
     coordinator.currentValues.transportStatus = 'playing'
     coordinator.currentValues.audioSource = 'x-sonos-http:active-track'
-    follower.dataValues.groupId = 'OTHER-GROUP'
-    follower.dataValues.groupCoordinatorId = 'RINCON_FOLLOW'
-    follower.dataValues.groupPlayerIds = 'RINCON_FOLLOW'
+    follower.currentValues.groupId = 'OTHER-GROUP'
+    follower.currentValues.groupCoordinatorId = 'RINCON_FOLLOW'
+    follower.currentValues.groupPlayerIds = 'RINCON_FOLLOW'
     Map item = [correlationId: 'no-regroup-auto', command: 'playAudioClip',
       uri: 'http://example.test/tts.mp3', volume: '10', duration: 20,
       coordinatorId: 'RINCON_COORD', playerIds: ['RINCON_COORD', 'RINCON_FOLLOW']]
@@ -3013,9 +3179,9 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.settings.groupAnnouncementMode = 'alwaysCoordinatorStream'
     coordinator.currentValues.status = 'stopped'
     coordinator.currentValues.transportStatus = 'stopped'
-    follower.dataValues.groupId = 'OTHER-GROUP'
-    follower.dataValues.groupCoordinatorId = 'RINCON_FOLLOW'
-    follower.dataValues.groupPlayerIds = 'RINCON_FOLLOW'
+    follower.currentValues.groupId = 'OTHER-GROUP'
+    follower.currentValues.groupCoordinatorId = 'RINCON_FOLLOW'
+    follower.currentValues.groupPlayerIds = 'RINCON_FOLLOW'
     Map item = [correlationId: 'no-regroup-standard', command: 'playAudioClip',
       uri: 'http://example.test/tts.mp3', volume: '10', duration: 20,
       coordinatorId: 'RINCON_COORD', playerIds: ['RINCON_COORD', 'RINCON_FOLLOW']]
@@ -3488,6 +3654,73 @@ class SonosAdvancedAppSpec extends Specification {
 
     then:
     appScript.scheduled.any { List job -> job[1] == 'drainGroupStateUpdates' }
+  }
+
+  private void storeZgtTopology(Map<String, List<String>> followersByCoordinator) {
+    appScript.atomicState.zgtPayload = [
+      followersByCoordinator: followersByCoordinator,
+      groupNamesById: followersByCoordinator.keySet().collectEntries { String id -> ["${id}:1".toString(), id] },
+      groupIdsByCoordinator: followersByCoordinator.keySet().collectEntries { String id -> [id, "${id}:1".toString()] }
+    ]
+  }
+
+  def "a refreshed group device takes switch and currentlyJoinedPlayers from the stored topology"() {
+    given:
+    coordinator.dataValues.name = 'Arc'
+    follower.dataValues.name = "Kids' Room"
+    storeZgtTopology(['RINCON_COORD': ['RINCON_FOLLOW']])
+
+    when:
+    appScript.refreshGroupDeviceState(group, coordinator, [coordinator, follower], [:])
+
+    then: 'seeding schedules the shared ZGT publication instead of writing from a captured snapshot'
+    appScript.scheduled.any { List job -> job[1] == 'publishZgtPlayerAttributes' }
+
+    when:
+    appScript.publishZgtPlayerAttributes()
+
+    then:
+    group.emittedAttributes().switch == 'on'
+    group.emittedAttributes().currentlyJoinedPlayers == "Arc, Kids' Room"
+  }
+
+  def "a refreshed group device is off when the stored topology is not its configured group"() {
+    given:
+    coordinator.dataValues.name = 'Arc'
+    storeZgtTopology(['RINCON_COORD': []])
+
+    when:
+    appScript.refreshGroupDeviceState(group, coordinator, [coordinator, follower], [:])
+    appScript.publishZgtPlayerAttributes()
+
+    then:
+    group.emittedAttributes().switch == 'off'
+    group.emittedAttributes().currentlyJoinedPlayers == 'Arc'
+  }
+
+  def "a refreshed group device publishes no membership before any topology is stored"() {
+    given:
+    appScript.atomicState.remove('zgtPayload')
+
+    when:
+    appScript.refreshGroupDeviceState(group, coordinator, [coordinator, follower], [:])
+
+    then:
+    !group.emittedAttributes().containsKey('switch')
+    !group.emittedAttributes().containsKey('currentlyJoinedPlayers')
+  }
+
+  def "group membership seeding waits while player startup is running"() {
+    given:
+    storeZgtTopology(['RINCON_COORD': ['RINCON_FOLLOW']])
+    appScript.appMemory()[appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY] = [status: 'running', stage: 'zgt']
+
+    when:
+    appScript.seedGroupDeviceMembership(group)
+
+    then:
+    !group.emittedAttributes().containsKey('switch')
+    appScript.scheduled.every { List job -> job[1] != 'publishZgtPlayerAttributes' }
   }
 
   def "ungrouped group refresh reflects only the coordinator when individual control is disabled"() {
@@ -4526,6 +4759,9 @@ class SonosAdvancedAppSpec extends Specification {
     coordinator.updateDataValue('name', 'Living Room')
     follower.updateDataValue('name', 'Kitchen')
     extra.updateDataValue('name', 'Office')
+    [coordinator, follower, extra].each { SonosAppPlayerDouble player ->
+      ['groupId', 'groupCoordinatorId', 'groupPlayerIds'].each { String name -> player.currentValues.remove(name) }
+    }
 
     when:
     appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId, 
@@ -5199,7 +5435,7 @@ class SonosAdvancedAppSpec extends Specification {
   def "players are sequenced owner then coordinators then followers and absent ZGT members are skipped"() {
     given:
     installStartupClock()
-    extra.dataValues.groupCoordinatorId = 'RINCON_EXTRA'
+    extra.currentValues.groupCoordinatorId = 'RINCON_EXTRA'
     Map session = createStartupSession('order-token', 'zgt', [coordinator.deviceNetworkId, follower.deviceNetworkId, extra.deviceNetworkId])
     session.ownerDni = coordinator.deviceNetworkId
     session.zgt.available = true
