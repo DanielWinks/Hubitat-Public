@@ -1693,6 +1693,24 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.state.codeRevisionApplied == appScript.CODE_REVISION
   }
 
+  def "the revision migration unschedules retired handlers without requiring the app to be re-saved"() {
+    given:
+    appScript.state.codeRevisionApplied = 1
+    appScript.unschedules.clear()
+
+    when:
+    appScript.runCodeRevisionMigration()
+
+    then:
+    appScript.unschedules.containsAll([
+      'refreshStaticDriverActivePlayerRoster',
+      'drainAnnouncementPolicyRefreshQueue',
+      'appGetFavoritesLocal',
+      'refreshFavoritesAndPlaylists'
+    ])
+    appScript.state.codeRevisionApplied == appScript.CODE_REVISION
+  }
+
   def "a failed child migration leaves the revision unrecorded so the next code load retries it"() {
     given:
     appScript.state.remove('codeRevisionApplied')

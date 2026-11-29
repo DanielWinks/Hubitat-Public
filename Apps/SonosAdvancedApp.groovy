@@ -391,7 +391,14 @@ preferences {
 // hubs (pruning, reinitialising children, rewriting stored data) and add a step to runCodeRevisionMigration().
 // updated() does not run when code is saved, so the first inbound child call after a code load notices the newer
 // revision (see checkCodeRevision) and schedules the migration once; the applied revision is kept in state.
-@Field static final Integer CODE_REVISION = 1
+@Field static final Integer CODE_REVISION = 2
+// Handlers of schedules registered by older versions; the methods no longer exist (see migrateCodeRevision2).
+@Field static final List<String> RETIRED_SCHEDULE_HANDLERS = [
+  'refreshStaticDriverActivePlayerRoster',
+  'drainAnnouncementPolicyRefreshQueue',
+  'appGetFavoritesLocal',
+  'refreshFavoritesAndPlaylists'
+].asImmutable()
 @Field static final String CODE_REVISION_STATE_KEY = 'codeRevisionApplied'
 @Field static final String CODE_REVISION_CHECKED_MEMORY_KEY = 'codeRevisionChecked'
 // A newly elected subscriber must deliver its first setZgtPayload within this window or it is evicted.
@@ -931,6 +938,15 @@ String describeAppDataValue(Object value) {
   return "${type}(${text.length() > 60 ? text.substring(0, 60) + '...' : text})".toString()
 }
 
+/**
+ * Revision 2: remove schedules whose handler methods no longer exist. A code save does not run updated(), so the
+ * unschedule calls in configure() never reached hubs that did not re-save the app, and the orphaned jobs kept firing
+ * MissingMethodException errors.
+ */
+void migrateCodeRevision2() {
+  RETIRED_SCHEDULE_HANDLERS.each { String handler -> unschedule(handler) }
+}
+
 // =============================================================================
 // Code revision migration — runs once after a code save or hub start when CODE_REVISION is newer
 // =============================================================================
@@ -957,6 +973,7 @@ void runCodeRevisionMigration() {
   logInfo("Code revision ${CODE_REVISION} is newer than the applied revision ${applied}; running the one-time migration")
   // Add one guarded step per revision. A step may call configure(false), initialize(), or a child method.
   if(applied < 1) { migrateCodeRevision1() }
+  if(applied < 2) { migrateCodeRevision2() }
   state[CODE_REVISION_STATE_KEY] = CODE_REVISION
   logInfo("Code revision ${CODE_REVISION} migration complete")
 }
