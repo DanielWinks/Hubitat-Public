@@ -249,6 +249,11 @@ Map mainPage() {
     // -------------------------------------------------------------------------
     // Logging Configuration
     // -------------------------------------------------------------------------
+    section("Statistics", hideable: true, hidden: true) {
+      paragraph 'Clears every calculated humidity statistic, including the learned baseline.'
+      input "resetStatisticsButton", "button", title: "Reset humidity statistics"
+    }
+
     section("Logging", hideable: true, hidden: false) {
       input "logEnable", "bool", title: "Enable Logging", required: false, defaultValue: true
 
@@ -274,10 +279,10 @@ Map mainPage() {
 @Field static final String DECLINE_SAMPLE_COUNT = 'declineSampleCount'
 @Field static final String REARM_REQUIRED = 'rearmRequired'
 @Field static final String PEAK_HUMIDITY = 'peakHumidity'
-@Field static final String LAST_SHORT_TERM_RATE = 'lastShortTermRate'
-@Field static final String LAST_RATE_ACCELERATION = 'lastRateAcceleration'
-@Field static final String LAST_MEASUREMENT_GAP = 'lastMeasurementGap'
-@Field static final String CONTROL_BASELINE_ATTRIBUTE = 'slowRollingAverage'
+@Field static final String FAN_START_BASELINE = 'fanStartBaseline'
+@Field static final String HOUSEHOLD_WINDOW_START = 'householdWindowStart'
+@Field static final String HOUSEHOLD_WINDOW_SUM = 'householdWindowSum'
+@Field static final String HOUSEHOLD_WINDOW_COUNT = 'householdWindowCount'
 @Field static final String CONTROL_BASELINE = 'controlBaseline'
 @Field static final String CONTROL_BASELINE_AT = 'controlBaselineAt'
 
@@ -291,10 +296,19 @@ Map mainPage() {
 @Field static final BigDecimal MIN_RISE_ACCELERATION = new BigDecimal('0.05')
 @Field static final BigDecimal MIN_FALL_RATE = new BigDecimal('0.05')
 @Field static final BigDecimal HIGH_CERTAINTY_MULTIPLIER = new BigDecimal('1.5')
-@Field static final BigDecimal REARM_DELTA = new BigDecimal('10.0')
-@Field static final BigDecimal PEAK_DROP_TO_STOP = new BigDecimal('2.0')
+// Re-arm is measured as the fraction of the run's excursion (peak minus the
+// pre-shower baseline captured at fan start) that humidity has recovered.
+// Automatic starts re-arm once at least REARM_RELEASE_RECOVERY has recovered.
+@Field static final BigDecimal REARM_RELEASE_RECOVERY = new BigDecimal('0.60')
+// An automatic run that ends having recovered less than this fraction of its
+// excursion did not actually dry the room, so it must not lock out the next
+// automatic start (for example a shower that continues after an early stop).
+@Field static final BigDecimal REARM_MIN_RECOVERY_AT_STOP = new BigDecimal('0.20')
 @Field static final Integer RISE_CONFIRMATION_SAMPLES = 2
 @Field static final Integer DECLINE_CONFIRMATION_SAMPLES = 2
+// The household sensor flaps by a point or two every few seconds, so only the
+// average of each window is used as the external reference.
+@Field static final Long HOUSEHOLD_WINDOW_MILLISECONDS = 10L * 60L * 1000L
 @Field static final Long HOUSEHOLD_FRESHNESS_MILLISECONDS = 6L * 60L * 60L * 1000L
 @Field static final Long CONTROL_BASELINE_TAU_MILLISECONDS = 360L * 60L * 1000L
 @Field static final double CONTROL_BASELINE_MAX_ALPHA = 0.25d
@@ -338,10 +352,10 @@ void configure() {
     return
   }
 
-  initializeApp(child)
+  initializeApp()
 }
 
-void initializeApp(ChildDeviceWrapper child) {
+void initializeApp() {
   humiditySensors.each { sensor ->
     subscribe(sensor, "humidity", humidityEvent)
   }
@@ -361,12 +375,12 @@ void initializeApp(ChildDeviceWrapper child) {
   subscribe(location, "mode", modeChangeEvent)
 
   String fanState = fanSwitch.currentValue('switch') as String
-  child.setBaselineFreeze(fanState == 'on' ? 'true' : 'false')
+  setBaselineFrozen(fanState == 'on')
 
   // Seed the app-owned control baseline from existing statistics and the most
   // recent household reading. This avoids waiting for a new bathroom event
   // after an app update before the external humidity reference is used.
-  updateControlBaseline(child.currentValue(CONTROL_BASELINE_ATTRIBUTE) as BigDecimal, getCurrentTime())
+  updateControlBaseline(getSlowRollingAverage(), getCurrentTime())
 }
 
 // =============================================================================
@@ -399,33 +413,111 @@ ChildDeviceWrapper getOrCreateChildDevices(String childDNI) {
 }
 
 // =============================================================================
+// STATISTICS DEVICE EVENTS
+// =============================================================================
+
+/**
+ * Publishes an attribute on the humidity statistics child directly with the
+ * app-level sendEvent(dni, ...). The child device only stores attributes; all
+ * calculation happens in this app.
+ */
+void sendStatEvent(String name, Object value) {
+  sendEvent(getHumidityStatSensor(), [name: name, value: value])
+}
+
+/** Freezes (fan running) or unfreezes the rolling-average baselines. */
+void setBaselineFrozen(Boolean frozen) {
+  String value = frozen ? 'true' : 'false'
+  setStateVar(BASELINE_FROZEN_KEY, value)
+  sendStatEvent('baselineFrozen', value)
+}
+
+/** Writes a state key only when its value changed, avoiding needless commits. */
+void setStateVarIfChanged(String key, Object value) {
+  Object stored = getStateVar(key)
+  String newValue = value == null ? null : value.toString()
+  if (stored == null ? newValue != null : stored.toString() != newValue) {
+    setStateVar(key, newValue)
+  }
+}
+
+// =============================================================================
 // HELPER METHODS
 // =============================================================================
 
 /**
- * Stores household humidity from the optional household sensor and uses it as
- * the external reference for the fan-control baseline. The raw reading remains
- * available on the statistics child for diagnostics.
+ * Averages the household sensor over fixed 10 minute windows. Each completed
+ * window's average becomes the external humidity reference; individual
+ * readings (which flap by a point or two every few seconds) never do. The
+ * very first reading is used immediately so a reference exists at once.
  */
 void householdHumidityEvent(Event event) {
   logDebug("Received household humidity event: ${event.value}")
-  BigDecimal humidity
-  try {
-    humidity = new BigDecimal(event.value as String)
-  } catch (Exception e) {
+  BigDecimal humidity = normalizeHumidityState(event.value)
+  if (humidity == null || humidity <= BigDecimal.ZERO || humidity >= 100G) {
     logWarn("Ignoring invalid household humidity value: ${event.value}")
     return
   }
 
   Long currentTime = getCurrentTime()
-  setStateVar(HOUSEHOLD_HUMIDITY, humidity.toString())
+  Long windowStart = normalizeLongState(getStateVar(HOUSEHOLD_WINDOW_START))
+  BigDecimal windowSum = normalizeHumidityState(getStateVar(HOUSEHOLD_WINDOW_SUM)) ?: BigDecimal.ZERO
+  Integer windowCount = (getStateVar(HOUSEHOLD_WINDOW_COUNT) ?: 0) as Integer
+
+  if (windowStart == null || windowStart > currentTime) {
+    windowStart = currentTime
+    windowSum = BigDecimal.ZERO
+    windowCount = 0
+  }
+  windowSum += humidity
+  windowCount += 1
+
+  Boolean firstReading = getStateVar(HOUSEHOLD_HUMIDITY) == null
+  if (firstReading || isHouseholdWindowComplete(windowStart, currentTime)) {
+    BigDecimal average = calculateWindowAverage(windowSum, windowCount)
+    removeStateVar(HOUSEHOLD_WINDOW_START)
+    removeStateVar(HOUSEHOLD_WINDOW_SUM)
+    removeStateVar(HOUSEHOLD_WINDOW_COUNT)
+    commitHouseholdHumidity(average, currentTime)
+  } else {
+    setStateVar(HOUSEHOLD_WINDOW_START, windowStart.toString())
+    setStateVar(HOUSEHOLD_WINDOW_SUM, windowSum.toString())
+    setStateVar(HOUSEHOLD_WINDOW_COUNT, windowCount)
+  }
+}
+
+@CompileStatic
+Boolean isHouseholdWindowComplete(Long windowStart, Long currentTime) {
+  return windowStart != null && currentTime - windowStart >= HOUSEHOLD_WINDOW_MILLISECONDS
+}
+
+@CompileStatic
+BigDecimal calculateWindowAverage(BigDecimal sum, Integer count) {
+  if (sum == null || count == null || count <= 0) {
+    return null
+  }
+  return sum.divide(new BigDecimal(count), 1, BigDecimal.ROUND_HALF_UP)
+}
+
+/**
+ * Stores a windowed household average, publishes it (and the bathroom
+ * differential) on the statistics device, and refreshes the control baseline.
+ */
+void commitHouseholdHumidity(BigDecimal average, Long currentTime) {
+  if (average == null) {
+    return
+  }
+  setStateVar(HOUSEHOLD_HUMIDITY, average.toString())
   setStateVar(HOUSEHOLD_HUMIDITY_AT, currentTime.toString())
 
-  // Forward to the child device so it can expose bathroomDifferential.
   ChildDeviceWrapper child = getOrCreateChildDevices(getHumidityStatSensor())
   if (child != null) {
-    child.setHouseholdHumidity(humidity)
-    updateControlBaseline(child.currentValue(CONTROL_BASELINE_ATTRIBUTE) as BigDecimal, currentTime)
+    sendStatEvent('householdHumidity', average)
+    BigDecimal bathroom = normalizeHumidityState(getStateVar('currentHumidity'))
+    if (bathroom != null) {
+      sendStatEvent('bathroomDifferential', (bathroom - average).setScale(1, BigDecimal.ROUND_HALF_UP))
+    }
+    updateControlBaseline(getSlowRollingAverage(), currentTime)
   } else {
     updateControlBaseline(null, currentTime)
   }
@@ -513,6 +605,472 @@ void setFanSpeed(BigDecimal currentHumidity, BigDecimal baseline) {
 
   logDebug("Setting fan speed to ${level}% (delta: ${delta}, threshold: ${threshold})")
   dimmer.setLevel(level)
+}
+
+// =============================================================================
+// HUMIDITY STATISTICS ENGINE
+// =============================================================================
+// All statistics are calculated here. The "Humidity Statistics" child device
+// only stores the resulting attributes (published with sendEvent(dni, ...)).
+// The working copy of every published value lives in atomicState under
+// HUMIDITY_STATS, so calculations never read from the child.
+
+@Field static final Object STATS_LOCK = new Object()
+@Field static final String HUMIDITY_STATS = 'humidityStats'
+@Field static final String BASELINE_FROZEN_KEY = 'baselineFrozen'
+@Field static final Long RATE_WINDOW_MILLISECONDS = 300000L
+@Field static final Long GAP_THRESHOLD_MILLISECONDS = 900000L
+@Field static final Long REPORTING_GAP_WARNING_MILLISECONDS = 4500000L
+@Field static final Integer MAX_RATE_HISTORY_ENTRIES = 32
+@Field static final Long TAU_FAST_MILLISECONDS = 1800000L
+@Field static final Long TAU_SLOW_MILLISECONDS = 7200000L
+@Field static final Long TAU_RATE_MILLISECONDS = 300000L
+@Field static final BigDecimal HUMIDITY_THRESHOLD = new BigDecimal('60')
+@Field static final BigDecimal MILLISECONDS_PER_MINUTE = new BigDecimal('60000')
+@Field static final Integer DIVISION_SCALE = 10
+
+// Attributes the engine publishes; deleted on a statistics reset.
+@Field static final List<String> STATISTIC_ATTRIBUTES = [
+  'timeWeightedAverage', 'slowRollingAverage', 'fastRollingAverage',
+  'totalElapsedTime', 'elapsedTimeSinceLastUpdate', 'totalTimeWeightedHumidity',
+  'unixTimeFirst', 'unixTimePrevious', 'unixTimeCurrent',
+  'humidityPrevious', 'humidityCurrent',
+  'dailyTimeWeightedAverage', 'weeklyTimeWeightedAverage',
+  'dailyTimeWeightedAverageStartTime', 'weeklyTimeWeightedAverageStartTime',
+  'isIncreasing', 'rateOfChange', 'shortTermRateOfChange', 'measurementGap', 'measurementGapMinutes',
+  'smoothedRateOfChange', 'humidityStdDev', 'emaVariance',
+  'dailyMinHumidity', 'dailyMaxHumidity', 'rateOfChangeAcceleration', 'dailyMinutesAboveThreshold'
+]
+
+// Attributes copied from an existing child device the first time the engine
+// runs, so installed hubs keep their learned baseline.
+@Field static final List<String> STATISTIC_SEED_ATTRIBUTES = [
+  'unixTimeCurrent', 'unixTimeFirst', 'humidityCurrent', 'totalTimeWeightedHumidity',
+  'fastRollingAverage', 'slowRollingAverage', 'smoothedRateOfChange', 'emaVariance',
+  'shortTermRateOfChange', 'rateOfChangeAcceleration', 'measurementGap',
+  'dailyMinHumidity', 'dailyMaxHumidity', 'dailyMinutesAboveThreshold'
+]
+
+@CompileStatic
+Long getDayStartMillis(Long timestamp) {
+  Calendar calendar = Calendar.getInstance()
+  calendar.setTimeInMillis(timestamp)
+  calendar.set(Calendar.HOUR_OF_DAY, 0)
+  calendar.set(Calendar.MINUTE, 0)
+  calendar.set(Calendar.SECOND, 0)
+  calendar.set(Calendar.MILLISECOND, 0)
+  return calendar.getTimeInMillis()
+}
+
+@CompileStatic
+Long getWeekStartMillis(Long timestamp) {
+  Calendar calendar = Calendar.getInstance()
+  calendar.setTimeInMillis(timestamp)
+  calendar.set(Calendar.HOUR_OF_DAY, 0)
+  calendar.set(Calendar.MINUTE, 0)
+  calendar.set(Calendar.SECOND, 0)
+  calendar.set(Calendar.MILLISECOND, 0)
+  calendar.add(Calendar.DATE, -(calendar.get(Calendar.DAY_OF_WEEK) - Calendar.SUNDAY))
+  return calendar.getTimeInMillis()
+}
+
+/** Smoothing factor for a time-weighted exponential moving average. */
+@CompileStatic
+BigDecimal calculateTimeAlpha(Long elapsedMilliseconds, Long tauMilliseconds) {
+  return BigDecimal.valueOf(1.0d - Math.exp(-elapsedMilliseconds.doubleValue() / tauMilliseconds.doubleValue()))
+}
+
+@CompileStatic
+BigDecimal blendAverage(BigDecimal previous, BigDecimal current, BigDecimal alpha) {
+  return previous.multiply(BigDecimal.ONE.subtract(alpha)).add(current.multiply(alpha))
+}
+
+/** Records a calculated attribute both in the working stats and the event list. */
+@CompileStatic
+void putStat(Map<String, Object> stats, Map<String, Object> events, String name, Object value) {
+  events.put(name, value)
+  stats.put(name, value instanceof BigDecimal ? ((BigDecimal) value).toString() : value)
+}
+
+/**
+ * Returns the time-weighted derivative over the short control window.
+ *
+ * Each adjacent pair of readings contributes its slope multiplied by the
+ * amount of that interval that overlaps the window. This makes the result
+ * independent of sensor reporting frequency while still reacting quickly
+ * when the sensor begins reporting frequently during a shower. A sleeping
+ * interval (longer than the gap threshold) is excluded so it cannot dilute
+ * the first local derivative once frequent readings resume.
+ */
+@CompileStatic
+BigDecimal calculateShortTermRate(List<Map<String, Object>> history, Long currentTime) {
+  if (history == null || history.size() < 2) {
+    return null
+  }
+
+  Long windowStart = currentTime - RATE_WINDOW_MILLISECONDS
+  BigDecimal weightedRate = BigDecimal.ZERO
+  Long weightedMilliseconds = 0L
+
+  for (Integer index = 1; index < history.size(); index += 1) {
+    Map<String, Object> previous = history.get(index - 1)
+    Map<String, Object> current = history.get(index)
+    Long previousTime = normalizeLongState(previous.get('time'))
+    Long readingTime = normalizeLongState(current.get('time'))
+    BigDecimal previousHumidity = normalizeHumidityState(previous.get('humidity'))
+    BigDecimal currentHumidity = normalizeHumidityState(current.get('humidity'))
+    if (previousTime == null || readingTime == null || previousHumidity == null || currentHumidity == null) {
+      continue
+    }
+    if (readingTime <= previousTime || readingTime - previousTime > GAP_THRESHOLD_MILLISECONDS) {
+      continue
+    }
+
+    Long overlapStart = Math.max(previousTime, windowStart)
+    Long overlapEnd = Math.min(readingTime, currentTime)
+    if (overlapEnd <= overlapStart) {
+      continue
+    }
+
+    BigDecimal elapsedMinutes = new BigDecimal(readingTime - previousTime).divide(MILLISECONDS_PER_MINUTE, DIVISION_SCALE, BigDecimal.ROUND_HALF_UP)
+    BigDecimal intervalRate = (currentHumidity - previousHumidity).divide(elapsedMinutes, DIVISION_SCALE, BigDecimal.ROUND_HALF_UP)
+    Long overlapMilliseconds = overlapEnd - overlapStart
+    weightedRate = weightedRate.add(intervalRate.multiply(new BigDecimal(overlapMilliseconds)))
+    weightedMilliseconds += overlapMilliseconds
+  }
+
+  if (weightedMilliseconds <= 0L) {
+    return null
+  }
+  return weightedRate.divide(new BigDecimal(weightedMilliseconds), DIVISION_SCALE, BigDecimal.ROUND_HALF_UP)
+}
+
+/**
+ * Maintains the daily and weekly time-weighted averages. Periods roll over
+ * lazily on the first reading after midnight (or Sunday midnight), and only
+ * the part of each interval inside the current period is counted.
+ */
+@CompileStatic
+void updatePeriodicStatistics(
+  Map<String, Object> stats,
+  Map<String, Object> events,
+  List<String> removals,
+  Long previousTime,
+  Long now,
+  BigDecimal humidityPrevious
+) {
+  Long currentDayStart = getDayStartMillis(now)
+  Long currentWeekStart = getWeekStartMillis(now)
+
+  Long storedDayStart = normalizeLongState(stats.get('dailyPeriodStart'))
+  if (storedDayStart == null || storedDayStart.longValue() != currentDayStart.longValue()) {
+    stats.put('dailyPeriodStart', currentDayStart)
+    stats.put('dailyTimeWeightedHumidity', '0')
+    stats.put('dailyElapsedTime', 0L)
+    for (String name : ['dailyMinHumidity', 'dailyMaxHumidity', 'dailyMinutesAboveThreshold']) {
+      stats.remove(name)
+      removals.add(name)
+    }
+    events.put('dailyTimeWeightedAverageStartTime', currentDayStart)
+  }
+
+  Long storedWeekStart = normalizeLongState(stats.get('weeklyPeriodStart'))
+  if (storedWeekStart == null || storedWeekStart.longValue() != currentWeekStart.longValue()) {
+    stats.put('weeklyPeriodStart', currentWeekStart)
+    stats.put('weeklyTimeWeightedHumidity', '0')
+    stats.put('weeklyElapsedTime', 0L)
+    events.put('weeklyTimeWeightedAverageStartTime', currentWeekStart)
+  }
+
+  Long intervalStart = Math.min(previousTime, now)
+  Long intervalEnd = Math.max(previousTime, now)
+  if (intervalEnd > intervalStart) {
+    Long dayOverlap = intervalEnd - Math.max(intervalStart, currentDayStart)
+    if (dayOverlap > 0L) {
+      BigDecimal dailyHumidity = normalizeHumidityState(stats.get('dailyTimeWeightedHumidity')) ?: BigDecimal.ZERO
+      Long dailyElapsed = normalizeLongState(stats.get('dailyElapsedTime')) ?: 0L
+      stats.put('dailyTimeWeightedHumidity', dailyHumidity.add(humidityPrevious.multiply(new BigDecimal(dayOverlap))).toString())
+      stats.put('dailyElapsedTime', dailyElapsed + dayOverlap)
+    }
+
+    Long weekOverlap = intervalEnd - Math.max(intervalStart, currentWeekStart)
+    if (weekOverlap > 0L) {
+      BigDecimal weeklyHumidity = normalizeHumidityState(stats.get('weeklyTimeWeightedHumidity')) ?: BigDecimal.ZERO
+      Long weeklyElapsed = normalizeLongState(stats.get('weeklyElapsedTime')) ?: 0L
+      stats.put('weeklyTimeWeightedHumidity', weeklyHumidity.add(humidityPrevious.multiply(new BigDecimal(weekOverlap))).toString())
+      stats.put('weeklyElapsedTime', weeklyElapsed + weekOverlap)
+    }
+  }
+
+  BigDecimal dailyNumerator = normalizeHumidityState(stats.get('dailyTimeWeightedHumidity')) ?: BigDecimal.ZERO
+  Long dailyDuration = normalizeLongState(stats.get('dailyElapsedTime')) ?: 0L
+  BigDecimal dailyAverage = dailyDuration > 0L ?
+    dailyNumerator.divide(new BigDecimal(dailyDuration), DIVISION_SCALE, BigDecimal.ROUND_HALF_UP) : humidityPrevious
+  putStat(stats, events, 'dailyTimeWeightedAverage', dailyAverage.setScale(1, BigDecimal.ROUND_HALF_UP))
+
+  BigDecimal weeklyNumerator = normalizeHumidityState(stats.get('weeklyTimeWeightedHumidity')) ?: BigDecimal.ZERO
+  Long weeklyDuration = normalizeLongState(stats.get('weeklyElapsedTime')) ?: 0L
+  BigDecimal weeklyAverage = weeklyDuration > 0L ?
+    weeklyNumerator.divide(new BigDecimal(weeklyDuration), DIVISION_SCALE, BigDecimal.ROUND_HALF_UP) : humidityPrevious
+  putStat(stats, events, 'weeklyTimeWeightedAverage', weeklyAverage.setScale(1, BigDecimal.ROUND_HALF_UP))
+}
+
+/**
+ * Pure calculation of every humidity statistic for one reading.
+ *
+ * The stats map holds the last published value of each attribute (decimals as
+ * strings) plus a few working values. Returns a map with:
+ *   stats    - the updated working copy to persist
+ *   events   - attribute name to value, to publish on the child device
+ *   removals - attributes to delete from the child device
+ *
+ * @param previous The persisted stats from the previous reading
+ * @param humidity The new aggregate bathroom humidity (0-100)
+ * @param now The reading time in epoch milliseconds
+ * @param baselineFrozen True while the fan runs, so spikes do not move baselines
+ */
+@CompileStatic
+Map<String, Object> calculateHumidityStatistics(
+  Map<String, Object> previous,
+  BigDecimal humidity,
+  Long now,
+  Boolean baselineFrozen
+) {
+  Map<String, Object> stats = new LinkedHashMap<String, Object>(previous)
+  Map<String, Object> events = new LinkedHashMap<String, Object>()
+  List<String> removals = new ArrayList<String>()
+
+  // --- Time tracking ---
+  Long previousTime = normalizeLongState(previous.get('unixTimeCurrent'))
+  if (previousTime == null) {
+    previousTime = now
+  }
+  Long firstTime = normalizeLongState(previous.get('unixTimeFirst'))
+  if (firstTime == null) {
+    firstTime = now
+  }
+  Long totalElapsed = now - firstTime
+  Long elapsed = now - previousTime
+  Boolean gap = elapsed > GAP_THRESHOLD_MILLISECONDS
+  BigDecimal elapsedMinutes = new BigDecimal(elapsed).divide(MILLISECONDS_PER_MINUTE, DIVISION_SCALE, BigDecimal.ROUND_HALF_UP)
+
+  BigDecimal humidityPrevious = normalizeHumidityState(previous.get('humidityCurrent'))
+  if (humidityPrevious == null) {
+    humidityPrevious = humidity
+  }
+
+  putStat(stats, events, 'unixTimePrevious', previousTime)
+  putStat(stats, events, 'unixTimeCurrent', now)
+  putStat(stats, events, 'unixTimeFirst', firstTime)
+  putStat(stats, events, 'totalElapsedTime', totalElapsed)
+  putStat(stats, events, 'elapsedTimeSinceLastUpdate', elapsed)
+  putStat(stats, events, 'measurementGap', gap ? 'true' : 'false')
+  putStat(stats, events, 'measurementGapMinutes', elapsedMinutes.setScale(1, BigDecimal.ROUND_HALF_UP))
+  putStat(stats, events, 'humidityPrevious', humidityPrevious)
+  putStat(stats, events, 'humidityCurrent', humidity)
+
+  // --- Time-weighted average (the elapsed interval had the previous humidity) ---
+  BigDecimal intervalWeighted = elapsed != 0L ? new BigDecimal(elapsed).multiply(humidityPrevious) : BigDecimal.ZERO
+  BigDecimal totalWeighted = normalizeHumidityState(previous.get('totalTimeWeightedHumidity'))
+  totalWeighted = totalWeighted == null ? intervalWeighted : totalWeighted.add(intervalWeighted)
+  putStat(stats, events, 'totalTimeWeightedHumidity', totalWeighted)
+  BigDecimal timeWeightedAverage = totalElapsed != 0L ?
+    totalWeighted.divide(new BigDecimal(totalElapsed), DIVISION_SCALE, BigDecimal.ROUND_HALF_UP) : humidity
+  putStat(stats, events, 'timeWeightedAverage', timeWeightedAverage.setScale(1, BigDecimal.ROUND_HALF_UP))
+
+  updatePeriodicStatistics(stats, events, removals, previousTime, now, humidityPrevious)
+
+  // --- Exponential moving averages (frozen while the fan runs) ---
+  BigDecimal preUpdateSlow = normalizeHumidityState(previous.get('slowRollingAverage'))
+  if (!baselineFrozen && elapsed > 0L) {
+    BigDecimal fast = normalizeHumidityState(previous.get('fastRollingAverage'))
+    fast = fast == null ? humidity : blendAverage(fast, humidity, calculateTimeAlpha(elapsed, TAU_FAST_MILLISECONDS))
+    putStat(stats, events, 'fastRollingAverage', fast.setScale(1, BigDecimal.ROUND_HALF_UP))
+
+    // A long reporting gap is not evidence that humidity was at the new value
+    // for the whole interval, so it cannot move the control baseline.
+    BigDecimal slow = normalizeHumidityState(previous.get('slowRollingAverage'))
+    if (slow == null) {
+      slow = humidity
+    } else if (!gap) {
+      slow = blendAverage(slow, humidity, calculateTimeAlpha(elapsed, TAU_SLOW_MILLISECONDS))
+    }
+    putStat(stats, events, 'slowRollingAverage', slow.setScale(1, BigDecimal.ROUND_HALF_UP))
+  } else if (previous.get('slowRollingAverage') == null) {
+    putStat(stats, events, 'fastRollingAverage', humidity.setScale(1, BigDecimal.ROUND_HALF_UP))
+    putStat(stats, events, 'slowRollingAverage', humidity.setScale(1, BigDecimal.ROUND_HALF_UP))
+  }
+
+  // --- Rate of change and trend ---
+  if (elapsed > 0L) {
+    BigDecimal currentRate = (humidity - humidityPrevious).divide(elapsedMinutes, DIVISION_SCALE, BigDecimal.ROUND_HALF_UP)
+    putStat(stats, events, 'rateOfChange', currentRate.setScale(2, BigDecimal.ROUND_HALF_UP))
+  }
+  putStat(stats, events, 'isIncreasing', humidity > humidityPrevious ? 'true' : 'false')
+
+  // --- Time-weighted local derivative over a short timestamped history ---
+  List<Map<String, Object>> history = new ArrayList<Map<String, Object>>()
+  Object storedHistory = previous.get('rocHistory')
+  if (storedHistory instanceof List) {
+    for (Object entry : (List) storedHistory) {
+      if (entry instanceof Map) {
+        history.add(new LinkedHashMap<String, Object>((Map) entry))
+      }
+    }
+  }
+  Map<String, Object> newEntry = new LinkedHashMap<String, Object>()
+  newEntry.put('time', now)
+  newEntry.put('humidity', humidity.toString())
+  history.add(newEntry)
+  while (history.size() > MAX_RATE_HISTORY_ENTRIES) {
+    history.remove(0)
+  }
+  stats.put('rocHistory', history)
+
+  BigDecimal shortTermRate = calculateShortTermRate(history, now)
+  if (shortTermRate != null) {
+    BigDecimal roundedShortTermRate = shortTermRate.setScale(2, BigDecimal.ROUND_HALF_UP)
+    putStat(stats, events, 'shortTermRateOfChange', roundedShortTermRate)
+
+    // Smoothed derivative and acceleration. The smoother restarts across a gap
+    // so an overnight interval cannot suppress the first real shower slope.
+    BigDecimal previousShortTermRate = normalizeHumidityState(previous.get('previousShortTermRate'))
+    BigDecimal smoothedRate = normalizeHumidityState(previous.get('smoothedRateOfChange'))
+    if (gap || smoothedRate == null) {
+      smoothedRate = shortTermRate
+    } else {
+      smoothedRate = blendAverage(smoothedRate, shortTermRate, calculateTimeAlpha(elapsed, TAU_RATE_MILLISECONDS))
+    }
+    putStat(stats, events, 'smoothedRateOfChange', smoothedRate.setScale(2, BigDecimal.ROUND_HALF_UP))
+
+    if (!gap && previousShortTermRate != null && elapsed > 0L) {
+      BigDecimal acceleration = (shortTermRate - previousShortTermRate).divide(elapsedMinutes, DIVISION_SCALE, BigDecimal.ROUND_HALF_UP)
+      putStat(stats, events, 'rateOfChangeAcceleration', acceleration.setScale(3, BigDecimal.ROUND_HALF_UP))
+    }
+
+    if (gap) {
+      stats.remove('previousShortTermRate')
+    } else {
+      stats.put('previousShortTermRate', shortTermRate.toString())
+    }
+  }
+  if (gap) {
+    for (String name : ['shortTermRateOfChange', 'rateOfChangeAcceleration']) {
+      stats.remove(name)
+      events.remove(name)
+      removals.add(name)
+    }
+    stats.remove('previousShortTermRate')
+  }
+
+  // --- Running standard deviation (EMA variance around the slow average) ---
+  if (!baselineFrozen && elapsed > 0L && preUpdateSlow != null) {
+    BigDecimal difference = humidity - preUpdateSlow
+    BigDecimal squared = difference.multiply(difference)
+    BigDecimal variance = normalizeHumidityState(previous.get('emaVariance'))
+    variance = variance == null ? squared : blendAverage(variance, squared, calculateTimeAlpha(elapsed, TAU_SLOW_MILLISECONDS))
+    putStat(stats, events, 'emaVariance', variance.setScale(2, BigDecimal.ROUND_HALF_UP))
+    putStat(stats, events, 'humidityStdDev', BigDecimal.valueOf(Math.sqrt(variance.doubleValue())).setScale(2, BigDecimal.ROUND_HALF_UP))
+  }
+
+  // --- Daily minimum and maximum (cleared at the daily rollover above) ---
+  BigDecimal dailyMin = normalizeHumidityState(stats.get('dailyMinHumidity'))
+  BigDecimal dailyMax = normalizeHumidityState(stats.get('dailyMaxHumidity'))
+  if (dailyMin == null || humidity < dailyMin) {
+    putStat(stats, events, 'dailyMinHumidity', humidity)
+  }
+  if (dailyMax == null || humidity > dailyMax) {
+    putStat(stats, events, 'dailyMaxHumidity', humidity)
+  }
+
+  // --- Minutes above the humidity threshold today (previous reading's value) ---
+  if (HUMIDITY_THRESHOLD > BigDecimal.ZERO && elapsed > 0L && humidityPrevious >= HUMIDITY_THRESHOLD) {
+    Long dailyMilliseconds = now - Math.max(previousTime, getDayStartMillis(now))
+    if (dailyMilliseconds > 0L) {
+      BigDecimal minutesAbove = normalizeHumidityState(stats.get('dailyMinutesAboveThreshold')) ?: BigDecimal.ZERO
+      minutesAbove = minutesAbove.add(new BigDecimal(dailyMilliseconds).divide(MILLISECONDS_PER_MINUTE, DIVISION_SCALE, BigDecimal.ROUND_HALF_UP))
+      putStat(stats, events, 'dailyMinutesAboveThreshold', minutesAbove.setScale(1, BigDecimal.ROUND_HALF_UP))
+    }
+  }
+
+  Map<String, Object> result = new LinkedHashMap<String, Object>()
+  result.put('stats', stats)
+  result.put('events', events)
+  result.put('removals', removals)
+  return result
+}
+
+Map<String, Object> loadHumidityStats() {
+  Object stored = atomicState.humidityStats
+  return stored instanceof Map ? new LinkedHashMap<String, Object>((Map) stored) : new LinkedHashMap<String, Object>()
+}
+
+BigDecimal getSlowRollingAverage() {
+  return normalizeHumidityState(loadHumidityStats().get('slowRollingAverage'))
+}
+
+/**
+ * Calculates and persists the statistics for one bathroom reading, then
+ * publishes the results on the child device. Returns the updated stats.
+ */
+Map<String, Object> recordHumidityReading(BigDecimal humidity, Long now) {
+  Map<String, Object> result
+  synchronized (STATS_LOCK) {
+    Map<String, Object> previous = loadHumidityStats()
+    if (previous.isEmpty()) {
+      previous = seedHumidityStats()
+    }
+    Boolean frozen = getStateVar(BASELINE_FROZEN_KEY) == 'true'
+    result = calculateHumidityStatistics(previous, humidity, now, frozen)
+    atomicState.humidityStats = result.get('stats')
+  }
+
+  Map<String, Object> events = result.get('events') as Map<String, Object>
+  List<String> removals = result.get('removals') as List<String>
+  Object reportingGap = events.get('elapsedTimeSinceLastUpdate')
+  if (reportingGap instanceof Long && (Long) reportingGap > REPORTING_GAP_WARNING_MILLISECONDS) {
+    logWarn("Humidity reporting gap detected: ${((Long) reportingGap) / 60000} minutes")
+  }
+
+  ChildDeviceWrapper child = getAppChildDevice(getHumidityStatSensor()) as ChildDeviceWrapper
+  if (child != null) {
+    removals.each { String name -> child.deleteCurrentState(name) }
+  }
+  events.each { String name, Object value -> sendStatEvent(name, value) }
+  return result.get('stats') as Map<String, Object>
+}
+
+/** Copies learned values from an existing child device (one-time upgrade path). */
+Map<String, Object> seedHumidityStats() {
+  Map<String, Object> seeded = new LinkedHashMap<String, Object>()
+  ChildDeviceWrapper child = getAppChildDevice(getHumidityStatSensor()) as ChildDeviceWrapper
+  if (child != null) {
+    STATISTIC_SEED_ATTRIBUTES.each { String name ->
+      Object value = child.currentValue(name)
+      if (value != null) {
+        seeded.put(name, value.toString())
+      }
+    }
+  }
+  return seeded
+}
+
+/** Clears all calculated statistics and the attributes published for them. */
+void resetStatistics() {
+  synchronized (STATS_LOCK) {
+    atomicState.remove(HUMIDITY_STATS)
+  }
+  ChildDeviceWrapper child = getAppChildDevice(getHumidityStatSensor()) as ChildDeviceWrapper
+  if (child != null) {
+    STATISTIC_ATTRIBUTES.each { String name -> child.deleteCurrentState(name) }
+  }
+  logInfo('Humidity statistics reset')
+}
+
+void appButtonHandler(String buttonName) {
+  if (buttonName == 'resetStatisticsButton') {
+    resetStatistics()
+  }
 }
 
 // =============================================================================
@@ -747,25 +1305,27 @@ void humidityEvent(Event event) {
       return
     }
 
-    // Capture the stable baseline before recording this reading. The driver
+    // Capture the stable baseline before recording this reading. The engine
     // protects it from a single long-gap reading and freezes it during a run.
-    BigDecimal baseline = child.currentValue(CONTROL_BASELINE_ATTRIBUTE) as BigDecimal
-    child.logHumidityEvent(aggregate)
+    BigDecimal baseline = getSlowRollingAverage()
+    Map<String, Object> stats = recordHumidityReading(aggregate, currentTime)
 
     if (baseline == null) {
       // The first reading establishes the baseline; it cannot also be a
       // reliable shower trigger.
-      baseline = child.currentValue(CONTROL_BASELINE_ATTRIBUTE) as BigDecimal
+      baseline = normalizeHumidityState(stats.get('slowRollingAverage'))
     }
 
-    BigDecimal shortTermRate = child.currentValue('shortTermRateOfChange') as BigDecimal
-    BigDecimal acceleration = child.currentValue('rateOfChangeAcceleration') as BigDecimal
-    Boolean measurementGap = (child.currentValue('measurementGap') as String) == 'true'
-    setStateVar('currentHumidity', aggregate.toString())
+    BigDecimal shortTermRate = normalizeHumidityState(stats.get('shortTermRateOfChange'))
+    BigDecimal acceleration = normalizeHumidityState(stats.get('rateOfChangeAcceleration'))
+    Boolean measurementGap = stats.get('measurementGap') == 'true'
+    setStateVarIfChanged('currentHumidity', aggregate)
     setStateVar(LAST_HUMIDITY_AT, currentTime.toString())
-    setStateVar(LAST_SHORT_TERM_RATE, shortTermRate?.toString())
-    setStateVar(LAST_RATE_ACCELERATION, acceleration?.toString())
-    setStateVar(LAST_MEASUREMENT_GAP, measurementGap ? 'true' : 'false')
+
+    BigDecimal household = normalizeHumidityState(getStateVar(HOUSEHOLD_HUMIDITY))
+    if (household != null) {
+      sendStatEvent('bathroomDifferential', (aggregate - household).setScale(1, BigDecimal.ROUND_HALF_UP))
+    }
 
     BigDecimal controlBaseline = updateControlBaseline(baseline, currentTime)
     if (controlBaseline != null) {
@@ -774,6 +1334,77 @@ void humidityEvent(Event event) {
       setStateVar('lastHumidity', aggregate.toString())
     }
   }
+}
+
+@CompileStatic
+Long normalizeLongState(Object value) {
+  if (value == null) {
+    return null
+  }
+  try {
+    return Long.valueOf(value.toString())
+  } catch (Exception ignored) {
+    try {
+      return new BigDecimal(value.toString()).longValue()
+    } catch (Exception alsoIgnored) {
+      return null
+    }
+  }
+}
+
+@CompileStatic
+BigDecimal normalizeHumidityState(Object value) {
+  if (value == null) {
+    return null
+  }
+  try {
+    return new BigDecimal(value.toString())
+  } catch (Exception ignored) {
+    return null
+  }
+}
+
+/**
+ * Fraction (0 to 1) of the run's excursion that humidity has recovered:
+ * 0 at the peak, 1 at or below the pre-shower baseline. Returns null when
+ * any input is missing.
+ */
+@CompileStatic
+BigDecimal calculateRecoveryFraction(BigDecimal peakHumidity, BigDecimal currentHumidity, BigDecimal preShowerBaseline) {
+  if (peakHumidity == null || currentHumidity == null || preShowerBaseline == null) {
+    return null
+  }
+  BigDecimal excursion = peakHumidity - preShowerBaseline
+  if (excursion <= BigDecimal.ZERO) {
+    return BigDecimal.ONE
+  }
+  BigDecimal fraction = (peakHumidity - currentHumidity).divide(excursion, 4, BigDecimal.ROUND_HALF_UP)
+  if (fraction < BigDecimal.ZERO) {
+    return BigDecimal.ZERO
+  }
+  return fraction > BigDecimal.ONE ? BigDecimal.ONE : fraction
+}
+
+/**
+ * Returns true when an automatic run that just ended should lock out further
+ * automatic starts. Missing data keeps the lockout (the conservative choice);
+ * a run that stopped before humidity had meaningfully recovered does not.
+ */
+@CompileStatic
+Boolean shouldRequireRearm(BigDecimal peakHumidity, BigDecimal endHumidity, BigDecimal preShowerBaseline) {
+  BigDecimal recovered = calculateRecoveryFraction(peakHumidity, endHumidity, preShowerBaseline)
+  return recovered == null || recovered >= REARM_MIN_RECOVERY_AT_STOP
+}
+
+/**
+ * Returns true once enough of the run's excursion has recovered to re-arm
+ * automatic starts. Missing data releases the lockout; the re-arm timeout is
+ * the other backstop.
+ */
+@CompileStatic
+Boolean isRearmRecovered(BigDecimal peakHumidity, BigDecimal currentHumidity, BigDecimal preShowerBaseline) {
+  BigDecimal recovered = calculateRecoveryFraction(peakHumidity, currentHumidity, preShowerBaseline)
+  return recovered == null || recovered >= REARM_RELEASE_RECOVERY
 }
 
 /**
@@ -856,6 +1487,13 @@ void evaluateFanDecision(
   // another automatic start. A 10-point allowance avoids keeping the fan
   // disarmed through a later shower when the room has not fully dried.
   Boolean rearmRequired = getStateVar(REARM_REQUIRED) == 'true'
+  // A strong, qualified rise is a new shower, so it bypasses the lockout.
+  Boolean strongRiseBypass = riseCandidate && strongRiseQualified
+  if (fanState != 'on' && rearmRequired && !ceilingReached && strongRiseBypass) {
+    removeStateVar(REARM_REQUIRED)
+    rearmRequired = false
+    logInfo("Strong humidity rise at ${shortTermRate}%/min bypasses the re-arm lockout; automatic fan starts are re-armed")
+  }
   if (fanState != 'on' && rearmRequired && !ceilingReached) {
     String fanOffSinceString = getStateVar(FAN_OFF_SINCE) as String
     Long fanOffSince = null
@@ -869,12 +1507,18 @@ void evaluateFanDecision(
     Long rearmTimeoutMilliseconds = rearmTimeoutMinutes > 0 ? rearmTimeoutMinutes * 60000L : 0L
     Boolean rearmTimedOut = rearmTimeoutMilliseconds > 0L && fanOffSince != null &&
       (getCurrentTime() - fanOffSince) >= rearmTimeoutMilliseconds
-    if (currentHumidity <= baseline + REARM_DELTA || rearmTimedOut) {
+    BigDecimal rearmPeak = normalizeHumidityState(getStateVar(PEAK_HUMIDITY))
+    BigDecimal rearmBaseline = normalizeHumidityState(getStateVar(FAN_START_BASELINE)) ?: baseline
+    Boolean rearmRecovered = isRearmRecovered(rearmPeak, currentHumidity, rearmBaseline)
+    if (rearmRecovered || rearmTimedOut) {
       removeStateVar(REARM_REQUIRED)
       rearmRequired = false
-      String rearmReason = rearmTimedOut ? 're-arm timeout elapsed' : "humidity returned within ${REARM_DELTA}% of baseline"
+      String rearmReason = rearmTimedOut ? 're-arm timeout elapsed' : "humidity recovered at least ${REARM_RELEASE_RECOVERY * 100}% of the way to the pre-shower level"
       logDebug("${rearmReason}; automatic fan starts are re-armed")
     } else {
+      if (shouldTurnOn) {
+        logDebug("Fan trigger withheld: re-arm lockout active (humidity ${currentHumidity}%, baseline ${baseline}%, rate ${shortTermRate}%/min)")
+      }
       shouldTurnOn = false
       setStateVar(RISE_CANDIDATE_COUNT, 0)
     }
@@ -901,24 +1545,21 @@ void evaluateFanDecision(
     String triggerReason = ceilingReached ?
       "absolute ceiling ${ceiling}% reached" :
       "humidity rose ${triggerDelta}% above baseline at ${shortTermRate?.setScale(2, BigDecimal.ROUND_HALF_UP)}%/min"
-    logDebug("${triggerReason}; turning on fan")
+    logInfo("${triggerReason}; turning on fan")
     setStateVar(TRIGGERED_BY_APP, 'true')  // Feature 3: track auto-trigger
     setStateVar(FAN_START_HUMIDITY, currentHumidity.toString())  // Feature 8: track start humidity
     setStateVar(PEAK_HUMIDITY, currentHumidity.toString())
+    setStateVar(FAN_START_BASELINE, baseline.toString())
     setStateVar(RISE_CANDIDATE_COUNT, 0)
     fanSwitchDevice.on()
 
     // Feature 5: Set fan speed
     setFanSpeed(currentHumidity, baseline)
 
-    // Feature 8: Record fan start on child device
-    ChildDeviceWrapper child = getOrCreateChildDevices(getHumidityStatSensor())
-    if (child != null) {
-      child.recordFanStart(currentHumidity)
-
-      // Improvement B: Freeze baseline
-      child.setBaselineFreeze('true')
-    }
+    // Feature 8: record fan start; Improvement B: freeze baseline
+    sendStatEvent('lastFanStartHumidity', currentHumidity)
+    sendStatEvent('currentSpikePeak', currentHumidity)
+    setBaselineFrozen(true)
 
     // Feature 6: Notification
     String displayName = fanSwitchDevice.displayName as String
@@ -937,21 +1578,19 @@ void evaluateFanDecision(
     if (currentHumidity > peakHumidity) {
       peakHumidity = currentHumidity
       setStateVar(PEAK_HUMIDITY, peakHumidity.toString())
+      sendStatEvent('currentSpikePeak', peakHumidity)
     }
 
     // Use hysteresis so the fan can turn off earlier than the start point
-    // without immediately bouncing back on at the same humidity. A sharp
-    // drop from the run peak is allowed on its first reading; a small,
-    // gradual decline still needs consecutive samples.
+    // without immediately bouncing back on at the same humidity. A decline
+    // needs two consecutive falling samples; there is no single-sample
+    // shortcut, which a noisy whole-percent sensor can trigger by accident.
     Boolean humidityNormal = currentHumidity <= baseline + STOP_DELTA
-    Boolean sharpDecline = !measurementGap &&
-      peakHumidity - currentHumidity >= PEAK_DROP_TO_STOP &&
-      shortTermRate != null && shortTermRate <= -MIN_FALL_RATE
     Boolean sustainedDecline = humidityDecreasing &&
       declineSampleCount >= DECLINE_CONFIRMATION_SAMPLES &&
       !measurementGap && shortTermRate != null && shortTermRate <= -MIN_FALL_RATE
 
-    if (humidityNormal || sharpDecline || sustainedDecline) {
+    if (humidityNormal || sustainedDecline) {
       // Feature 1: Check minimum runtime
       Integer minRuntimeValue = getSetting('minRuntime') as Integer
       if (minRuntimeValue != null && minRuntimeValue > 0) {
@@ -968,9 +1607,8 @@ void evaluateFanDecision(
         }
       }
 
-      String reason = humidityNormal ? "humidity returned to normal" :
-        (sharpDecline ? "humidity dropped sharply after the peak" : "humidity is declining steadily")
-      logDebug("Turning off fan: ${reason} (humidity ${currentHumidity}%, baseline ${baseline}%)")
+      String reason = humidityNormal ? "humidity returned to normal" : "humidity is declining steadily"
+      logInfo("Turning off fan: ${reason} (humidity ${currentHumidity}%, baseline ${baseline}%)")
       fanSwitchDevice.off()
 
       // Feature 6: Notification
@@ -979,7 +1617,7 @@ void evaluateFanDecision(
     }
   }
 
-  setStateVar('lastHumidity', currentHumidity.toString())
+  setStateVarIfChanged('lastHumidity', currentHumidity)
 }
 
 // =============================================================================
@@ -1002,30 +1640,38 @@ void switchEvent(Event event) {
       Long durationMs = (getCurrentTime() as Long) - fanOnSince
       BigDecimal durationMinutes = new BigDecimal(durationMs) / 60000
 
-      String currentHumStr = getStateVar('currentHumidity') as String
-      if (currentHumStr != null) {
-        ChildDeviceWrapper child = getOrCreateChildDevices(getHumidityStatSensor())
-        if (child != null) {
-          child.recordFanStop(new BigDecimal(currentHumStr), durationMinutes)
+      BigDecimal endHumidity = normalizeHumidityState(getStateVar('currentHumidity'))
+      if (endHumidity != null) {
+        BigDecimal startHumidity = normalizeHumidityState(getStateVar(FAN_START_HUMIDITY))
+        sendStatEvent('lastFanEndHumidity', endHumidity)
+        sendStatEvent('lastFanRunDurationMinutes', durationMinutes)
+        if (startHumidity != null) {
+          sendStatEvent('lastFanHumidityDrop', startHumidity - endHumidity)
         }
       }
     }
 
     // Improvement B: Unfreeze baseline
-    ChildDeviceWrapper child = getOrCreateChildDevices(getHumidityStatSensor())
-    if (child != null) {
-      child.setBaselineFreeze('false')
-    }
+    setBaselineFrozen(false)
 
     // Clean up state
     removeStateVar(FAN_ON_SINCE)
     removeStateVar(TRIGGERED_BY_APP)
     removeStateVar(FAN_START_HUMIDITY)
     if (wasAutoTriggered) {
-      setStateVar(REARM_REQUIRED, 'true')
+      BigDecimal peakAtStop = normalizeHumidityState(getStateVar(PEAK_HUMIDITY))
+      BigDecimal endAtStop = normalizeHumidityState(getStateVar('currentHumidity'))
+      BigDecimal baselineAtStart = normalizeHumidityState(getStateVar(FAN_START_BASELINE))
+      if (shouldRequireRearm(peakAtStop, endAtStop, baselineAtStart)) {
+        setStateVar(REARM_REQUIRED, 'true')
+      } else {
+        removeStateVar(REARM_REQUIRED)
+        logInfo("Automatic run ended before humidity recovered (peak ${peakAtStop}%, now ${endAtStop}%, pre-shower ${baselineAtStart}%); re-arm lockout not applied")
+      }
     } else {
       removeStateVar(REARM_REQUIRED)
       removeStateVar(PEAK_HUMIDITY)
+      removeStateVar(FAN_START_BASELINE)
     }
     setStateVar(RISE_CANDIDATE_COUNT, 0)
     setStateVar(DECLINE_SAMPLE_COUNT, 0)
@@ -1081,7 +1727,7 @@ void contactEvent(Event event) {
 }
 
 /**
- * Reads the latest humidity from state and baseline from the child device,
+ * Reads the latest humidity and baseline from state,
  * then invokes evaluateFanDecision. Used when an external trigger (e.g. the
  * door opening) should cause an immediate re-evaluation rather than waiting
  * for the next periodic humidity event.
@@ -1092,17 +1738,12 @@ void evaluateOffFromCurrentState() {
   if (currentHumStr == null) { return }
   BigDecimal currentHumidity = new BigDecimal(currentHumStr)
 
-  ChildDeviceWrapper child = getOrCreateChildDevices(getHumidityStatSensor())
-  if (child == null) {
-    return
-  }
-
-  BigDecimal baseline = child.currentValue(CONTROL_BASELINE_ATTRIBUTE) as BigDecimal
-  baseline = updateControlBaseline(baseline, getCurrentTime())
+  Map<String, Object> stats = loadHumidityStats()
+  BigDecimal baseline = updateControlBaseline(normalizeHumidityState(stats.get('slowRollingAverage')), getCurrentTime())
   if (baseline != null) {
-    BigDecimal shortTermRate = getStateVar(LAST_SHORT_TERM_RATE) as BigDecimal
-    BigDecimal acceleration = getStateVar(LAST_RATE_ACCELERATION) as BigDecimal
-    Boolean measurementGap = getStateVar(LAST_MEASUREMENT_GAP) == 'true'
+    BigDecimal shortTermRate = normalizeHumidityState(stats.get('shortTermRateOfChange'))
+    BigDecimal acceleration = normalizeHumidityState(stats.get('rateOfChangeAcceleration'))
+    Boolean measurementGap = stats.get('measurementGap') == 'true'
     evaluateFanDecision(currentHumidity, baseline, shortTermRate, acceleration, measurementGap)
   }
 }

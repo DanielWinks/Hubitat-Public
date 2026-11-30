@@ -49,6 +49,20 @@
       "path": "Drivers/Component/SonosAdvGroup.groovy",
       "namespace": "dwinks",
       "name": "Sonos Advanced Group"
+    },
+    {
+      "key": "app-apps-bathroomfancontroller-bathroomfancontroller-72f4fddb",
+      "kind": "app",
+      "path": "Apps/BathroomFanController/BathroomFanControllerChild.groovy",
+      "namespace": "dwinks",
+      "name": "Bathroom Fan Controller Child"
+    },
+    {
+      "key": "driver-drivers-component-humiditystatistics-groovy-47411bb9",
+      "kind": "driver",
+      "path": "Drivers/Component/HumidityStatistics.groovy",
+      "namespace": "dwinks",
+      "name": "Humidity Statistics"
     }
   ]
 }
