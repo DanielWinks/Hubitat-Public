@@ -184,6 +184,7 @@ void setLoggingOverride(Map override) {
   'chimeBeforeStandardPriorityTTS',
   'chimeBeforeHighPriorityTTS',
   'controlUngroupedIndividually',
+  'stopCoordinatorOnOff',
   'useProportionalVolume',
   'enableTrackPositionUpdates',
   'disableAlbumArtEvents',
@@ -306,6 +307,12 @@ metadata {
       input 'chimeBeforeStandardPriorityTTS', 'bool', title: 'Play chime before standard priority non-interrupting (audioClip) TTS messages', required: false, defaultValue: false
       input 'chimeBeforeHighPriorityTTS', 'bool', title: 'Play chime before high priority non-interrupting (audioClip) TTS messages', required: false, defaultValue: false
     }
+    section('Group Off Settings') {
+      input 'stopCoordinatorOnOff', 'bool',
+        title: 'Stop coordinator when group is turned off',
+        description: 'When enabled, calling off() on this device also stops playback on the coordinator. Groups that break up because another group was turned on, or because grouping changed outside Hubitat, never stop playback.',
+        required: false, defaultValue: false
+    }
     section('Volume Control Settings') {
       input 'controlUngroupedIndividually', 'bool',
         title: 'Control ungrouped speakers individually',
@@ -348,6 +355,7 @@ Boolean getChimeBeforeStandardPriorityTTSSetting() {
   return settings.chimeBeforeTTS != null ? settings.chimeBeforeTTS : false
 }
 Boolean getChimeBeforeHighPriorityTTSSetting() { return settings.chimeBeforeHighPriorityTTS != null ? settings.chimeBeforeHighPriorityTTS : false }
+Boolean getStopCoordinatorOnOffSetting() { return settings.stopCoordinatorOnOff != null ? settings.stopCoordinatorOnOff : false }
 Boolean getControlUngroupedIndividuallySetting() { return settings.controlUngroupedIndividually != null ? settings.controlUngroupedIndividually : false }
 Boolean getUseProportionalVolumeSetting() { return settings.useProportionalVolume != null ? settings.useProportionalVolume : true }
 Boolean getEnableTrackPositionUpdates() { return settings.enableTrackPositionUpdates != null ? settings.enableTrackPositionUpdates : false }
@@ -577,7 +585,7 @@ void clearPendingCommandsForInitialization() {
   lastGroupDeviceVolumeFadeCallTime.remove(dni)
   unschedule('purgeParentGroupCommandsAfterInitialization')
   purgeParentGroupCommandsAfterInitialization(dni)
-  logInfo("Cleared pending group commands for initialization (${dni})")
+  logDebug("Cleared pending group commands for initialization (${dni})")
 }
 
 /** Tell the parent to drop this group's pending work; the app clears it and returns. */
@@ -669,7 +677,11 @@ void on() {
   args.groupingMode = GROUPING_MODE_EXPLICIT
   requestGroupCommand('on', args)
 }
-void off() { requestGroupCommand('off', getGroupCommandSettings()) }
+void off() {
+  Map args = getGroupCommandSettings()
+  args.stopCoordinatorOnOff = getStopCoordinatorOnOffSetting()
+  requestGroupCommand('off', args)
+}
 void setState(String stateName, String stateValue) {
   if(stateValue == null) { runtimeState.remove(stateName) }
   else { runtimeState[stateName] = stateValue }
@@ -978,7 +990,7 @@ void setVolume(BigDecimal level, BigDecimal duration = null) {
       generation: generation
     ]
     groupDeviceVolumeFadeState.put(deviceId, fadeState)
-    logInfo("Starting volume fade from ${currentVolume} to ${targetVolume} over ${durationSeconds}s (${steps} steps, ${intervalMs}ms interval)")
+    logDebug("Starting volume fade from ${currentVolume} to ${targetVolume} over ${durationSeconds}s (${steps} steps, ${intervalMs}ms interval)")
     runInMillis(intervalMs, 'groupDeviceVolumeFadeStep', [overwrite: true, data: [generation: generation]])
   }
 }
@@ -1010,7 +1022,7 @@ void groupDeviceVolumeFadeStep(Map data = [:]) {
       groupDeviceVolumeFadeState.remove(deviceId)
       lastGroupDeviceVolumeFadeCallTime.remove(deviceId)
       setVolumeImmediate(targetVolume)
-      logInfo("Volume fade complete: volume set to ${targetVolume}")
+      logDebug("Volume fade complete: volume set to ${targetVolume}")
       return
     }
     Integer startVolume = fadeState.startVolume as Integer

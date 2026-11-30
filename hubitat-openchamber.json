@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "artifacts": [
+    {
+      "key": "sac-parent",
+      "kind": "app",
+      "path": "Apps/SonosAdvancedApp.groovy",
+      "namespace": "dwinks",
+      "name": "Sonos Advanced Controller"
+    },
+    {
+      "key": "sac-discovery",
+      "kind": "app",
+      "path": "Apps/SonosAdvancedDiscoveryApp.groovy",
+      "namespace": "dwinks",
+      "name": "Sonos Advanced Controller - Discovery & Management"
+    },
+    {
+      "key": "sac-favorites",
+      "kind": "app",
+      "path": "Apps/SonosAdvancedFavoritesApp.groovy",
+      "namespace": "dwinks",
+      "name": "Sonos Advanced Controller - Favorites"
+    },
+    {
+      "key": "sac-playlists",
+      "kind": "app",
+      "path": "Apps/SonosAdvancedPlaylistsApp.groovy",
+      "namespace": "dwinks",
+      "name": "Sonos Advanced Controller - Playlists"
+    },
+    {
+      "key": "hubitat-logs-mcp",
+      "kind": "app",
+      "path": "Apps/HubitatLogsMCP.groovy",
+      "namespace": "dwinks",
+      "name": "Hubitat Logs MCP Server"
+    },
+    {
+      "key": "sac-player",
+      "kind": "driver",
+      "path": "Drivers/Component/SonosAdvPlayer.groovy",
+      "namespace": "dwinks",
+      "name": "Sonos Advanced Player"
+    },
+    {
+      "key": "sac-group",
+      "kind": "driver",
+      "path": "Drivers/Component/SonosAdvGroup.groovy",
+      "namespace": "dwinks",
+      "name": "Sonos Advanced Group"
+    }
+  ]
+}

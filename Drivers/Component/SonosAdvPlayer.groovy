@@ -1636,10 +1636,13 @@ void retryPlayerProfile(Map data) {
   requestPlayerProfile((data?.attempt ?: 1) as Integer, data?.initToken?.toString())
 }
 
-/** Only mains-powered players may own the household ZGT subscription. */
+/**
+ * Any player whose power source is known may ask for the household ZGT subscription. The app grants it to a battery
+ * player only when no mains-powered player is available.
+ */
 Boolean isZgtElectionEligible() {
   String hasBattery = device.getDataValue(HAS_BATTERY_DEVICE_KEY)
-  return hasBattery != null && hasBattery.equalsIgnoreCase('false')
+  return hasBattery != null && (hasBattery.equalsIgnoreCase('false') || hasBattery.equalsIgnoreCase('true'))
 }
 
 void handleSettingsUpdate() {
@@ -2163,7 +2166,7 @@ void unsubscribeOrphanedSid(String sidKey, String sid) {
   if(previous != null && nowMillis - previous < ORPHAN_UNSUBSCRIBE_SUPPRESS_MILLIS) { return }
   if(seen.size() >= 64) { seen.clear() }
   seen.put(sid, nowMillis)
-  logInfo("Releasing an orphaned ${sidKey} subscription (${sid}) left on the speaker by an earlier player")
+  logDebug("Releasing an orphaned ${sidKey} subscription (${sid}) left on the speaker by an earlier player")
   enqueueUpnpRequest('unsubscribe', null, null, sidKey, null, null, upnpEventUrlForSidKey(sidKey), [orphanSid: sid])
 }
 
@@ -2209,7 +2212,7 @@ void clearPendingCommandsForInitialization() {
   unschedule('retryUnconfirmedTransportCommand')
   unschedule('transportCommandDeadline')
   // clearPlayerSubscriptionsForInitialization(), which preparation runs next, invalidates the UPnP queue.
-  logInfo("Cleared pending player commands for initialization (${dni})")
+  logDebug("Cleared pending player commands for initialization (${dni})")
 }
 
 
@@ -2366,7 +2369,7 @@ void websocketHealthCheck() {
     }
 
     if(!isWebsocketConnected()) {
-      logInfo('WebSocket health check found the connection closed; reconnecting.')
+      logDebug('WebSocket health check found the connection closed; reconnecting.')
       // Let the parent drop this player as ZGT subscriber so another eligible player takes over.
       runtimeState[ZGT_OFFLINE_REPORTED_RUNTIME_KEY] = true
       sendParentAppRequest('reportPlayerOffline')
@@ -2840,7 +2843,7 @@ void releaseZgtOwnershipTimed(Long revision) {
   runtimeState[CATALOG_REFRESH_OWNER_RUNTIME_KEY] = false
   cancelZgtOwnedSubscriptionWork()
   if(getSid('zgt')) {
-    logInfo('Releasing the ZoneGroupTopology subscription; this player is not the elected subscriber')
+    logDebug('Releasing the ZoneGroupTopology subscription; this player is not the elected subscriber')
     unsubscribeFromZgtEvents()
   }
   if(getSid('alarmClock')) { unsubscribeFromAlarmClockEvents() }
@@ -2955,7 +2958,7 @@ void cancelAudioClip(String sonosClipId, String correlationId = null) {
   String json = JsonOutput.toJson([command, [id: sonosClipId]])
   try {
     interfaces.webSocket.sendMessage(json)
-    logInfo("Requested cancelAudioClip for announcement ${correlationId ?: sonosClipId}")
+    logDebug("Requested cancelAudioClip for announcement ${correlationId ?: sonosClipId}")
   } catch(Exception e) {
     logWarn("Could not cancel audioClip ${sonosClipId}: ${e.message}")
   }
@@ -3077,11 +3080,11 @@ void playerPlayGroupAnnouncementStream(String uri, BigDecimal volume, String cor
         announcementVolume: targetVolume]
   }
   if(captured != null) {
-    logInfo("Captured pre-announcement transport for ${correlationId}: uri=${captured.currentUri}, metadataLength=${captured.currentUriMetaData?.toString()?.length() ?: 0}, trackUri=${captured.trackUri}, track=${captured.track}, positionMillis=${captured.positionMillis}, playMode=${captured.playMode}, transportState=${captured.transportState}, observedAt=${captured.observedAt}")
+    logDebug("Captured pre-announcement transport for ${correlationId}: uri=${captured.currentUri}, metadataLength=${captured.currentUriMetaData?.toString()?.length() ?: 0}, trackUri=${captured.trackUri}, track=${captured.track}, positionMillis=${captured.positionMillis}, playMode=${captured.playMode}, transportState=${captured.transportState}, observedAt=${captured.observedAt}")
   } else {
     logWarn("No AVTransport snapshot is available to restore after announcement ${correlationId}")
   }
-  logInfo("Starting group announcement stream ${correlationId} on coordinator ${getId()} at volume=${targetVolume}")
+  logDebug("Starting group announcement stream ${correlationId} on coordinator ${getId()} at volume=${targetVolume}")
   componentSetGroupLevelLocal(new BigDecimal(targetVolume))
   setAVTransportURIAndPlay(uri, null, [groupAnnouncementCorrelationId: correlationId])
 }
@@ -3147,7 +3150,7 @@ void restoreTemporaryAnnouncementVolume(String correlationId, Integer previousVo
     logDebug("Skipping volume restore for ${correlationId}; volume changed to ${currentVolume} during the announcement")
     return
   }
-  logInfo("Restoring group volume after announcement ${correlationId} to ${previousVolume}")
+  logDebug("Restoring group volume after announcement ${correlationId} to ${previousVolume}")
   componentSetGroupLevelLocal(new BigDecimal(previousVolume))
 }
 
@@ -3462,7 +3465,7 @@ private void setLevelLocked(BigDecimal level, BigDecimal duration) {
     generation: generation
   ]
   volumeFadeState.put(deviceId, fadeState)
-  logInfo("Starting volume fade from ${currentVolume} to ${targetVolume} over ${durationSeconds}s (${steps} steps, ${intervalMs}ms interval)")
+  logDebug("Starting volume fade from ${currentVolume} to ${targetVolume} over ${durationSeconds}s (${steps} steps, ${intervalMs}ms interval)")
   runInMillis(intervalMs, 'volumeFadeStep', [overwrite: true, data: [generation: generation]])
 }
 
@@ -3482,7 +3485,7 @@ void volumeFadeStep(Map data = [:]) {
       // Final step: set exact target volume and clean up
       volumeFadeState.remove(deviceId)
       dispatchPlayerVolume(targetVolume)
-      logInfo("Volume fade complete: volume set to ${targetVolume}")
+      logDebug("Volume fade complete: volume set to ${targetVolume}")
       return
     }
     Integer startVolume = fadeState.startVolume as Integer
@@ -3610,7 +3613,7 @@ void selectLineInRincon(String rinconId) {
     return
   }
   String lineInURI = "x-rincon-stream:${rinconId}"
-  logInfo("Switching to Line-In source: ${lineInURI}")
+  logDebug("Switching to Line-In source: ${lineInURI}")
   String ip = getLocalUpnpHost()
   Map controlValues = [CurrentURI: lineInURI]
   Map params = getSoapActionParams(ip, AVTransport, 'SetAVTransportURI', controlValues)
@@ -3627,7 +3630,7 @@ void selectTV() {
   }
   String rinconId = getId()
   String tvURI = "x-sonos-htastream:${rinconId}:spdif"
-  logInfo("Switching to TV source: ${tvURI}")
+  logDebug("Switching to TV source: ${tvURI}")
   String ip = getLocalUpnpHost()
   Map controlValues = [CurrentURI: tvURI]
   Map params = getSoapActionParams(ip, AVTransport, 'SetAVTransportURI', controlValues)
@@ -3766,7 +3769,7 @@ private void setGroupVolumeLocked(BigDecimal level, BigDecimal duration, Boolean
       generation: generation
     ]
     groupVolumeFadeState.put(deviceId, fadeState)
-    logInfo("Starting group volume fade from ${currentVolume} to ${targetVolume} over ${durationSeconds}s (${steps} steps, ${intervalMs}ms interval)")
+    logDebug("Starting group volume fade from ${currentVolume} to ${targetVolume} over ${durationSeconds}s (${steps} steps, ${intervalMs}ms interval)")
     runInMillis(intervalMs, 'groupVolumeFadeStep', [overwrite: true, data: [generation: generation]])
   }
 }
@@ -3786,7 +3789,7 @@ void groupVolumeFadeStep(Map data = [:]) {
       lastGroupVolumeFadeCallTime.remove(deviceId)
       if(useGroupApi) { playerSetGroupVolume(targetVolume) }
       else { playerSetPlayerVolume(targetVolume) }
-      logInfo("Group volume fade complete: volume set to ${targetVolume}")
+      logDebug("Group volume fade complete: volume set to ${targetVolume}")
       return
     }
     Integer startVolume = fadeState.startVolume as Integer
@@ -8055,7 +8058,7 @@ void scheduleWebSocketReconnect() {
     runtimeState[WS_RETRY_SCHEDULED_KEY] = true
   }
 
-  logInfo("WebSocket connection failed. Retry ${retryCount + 1} in ${delaySeconds} seconds...")
+  logDebug("WebSocket connection failed. Retry ${retryCount + 1} in ${delaySeconds} seconds...")
   runIn(delaySeconds, 'retryWebSocketConnection', [overwrite: true])
 }
 
@@ -8096,7 +8099,7 @@ void wsConnect() {
   }
   Map headers = ['X-Sonos-Api-Key':'123e4567-e89b-12d3-a456-426655440000']
   try {
-    logInfo("Requesting primary WebSocket connection; retryCount=${runtimeState.wsRetryCount ?: 0}")
+    logDebug("Requesting primary WebSocket connection; retryCount=${runtimeState.wsRetryCount ?: 0}")
     // Hubitat's native ping detects a half-open transport independently of application events.
     interfaces.webSocket.connect(websocketUrl, headers: headers,
         ignoreSSLIssues: true, pingInterval: WS_PING_INTERVAL_SECONDS)
@@ -8124,7 +8127,7 @@ void websocketConnectWatchdog() {
 }
 
 void wsClose() {
-  logInfo("Closing primary WebSocket; status=${getWebSocketStatus()}, connectPending=${runtimeState[WS_CONNECT_PENDING_STATE_KEY] == true}")
+  logDebug("Closing primary WebSocket; status=${getWebSocketStatus()}, connectPending=${runtimeState[WS_CONNECT_PENDING_STATE_KEY] == true}")
   runtimeState[WS_EXPECTED_CLOSE_UNTIL_KEY] = now() + WS_EXPECTED_CLOSE_WINDOW_MILLIS
   interfaces.webSocket.close()
 }
@@ -8816,7 +8819,7 @@ void favoritesBrowseCallback(AsyncResponse response, Map data = null) {
       finishStartupCatalogBrowse(data, 'favorites', true)
       return
     }
-    logInfo("Loaded ${accumulated.size()} Sonos favorites through UPnP (total=${total}, updateId=${findSoapBodyField(envelope, 'UpdateID') ?: 'unknown'})")
+    logDebug("Loaded ${accumulated.size()} Sonos favorites through UPnP (total=${total}, updateId=${findSoapBodyField(envelope, 'UpdateID') ?: 'unknown'})")
     sendCatalogSnapshotToParent('favorites', accumulated)
     rematchLatestUpnpPlaybackSnapshot()
     completePendingRandomMediaLoads('favorite')
@@ -8973,7 +8976,7 @@ void playlistsBrowseCallback(AsyncResponse response, Map data = null) {
     setChildPlaylists(html)
     removeDriverStateValue('playlistsBrowseRequestId')
     removeDriverStateValue('playlistsBrowseItems')
-    logInfo("Loaded ${accumulated.size()} Sonos Playlists through UPnP (total=${total}, updateId=${findSoapBodyField(envelope, 'UpdateID') ?: 'unknown'})")
+    logDebug("Loaded ${accumulated.size()} Sonos Playlists through UPnP (total=${total}, updateId=${findSoapBodyField(envelope, 'UpdateID') ?: 'unknown'})")
     sendCatalogSnapshotToParent('playlists', accumulated)
     rematchLatestUpnpPlaybackSnapshot()
     completePendingRandomMediaLoads('playlist')
@@ -9078,7 +9081,7 @@ void loadFavoriteOverUpnp(Map request) {
   }
   String requestId = UUID.randomUUID().toString()
   runtimeState.favoriteLoadRequestId = requestId
-  logInfo("Loading Sonos favorite ${favoriteId} (${favorite.name ?: 'unnamed'}) through UPnP; action=${action}")
+  logDebug("Loading Sonos favorite ${favoriteId} (${favorite.name ?: 'unnamed'}) through UPnP; action=${action}")
   try {
     postSonosSoapAsync('favoriteLoadSoapCallback', params, [requestId: requestId,
         favoriteId: favoriteId, action: action, playModes: playModes,
@@ -9097,7 +9100,7 @@ void favoriteLoadSoapCallback(AsyncResponse response, Map data = null) {
     logWarn("UPnP load of favorite ${data?.favoriteId} failed (HTTP ${response?.status}): ${response?.getErrorMessage()}")
     return
   }
-  logInfo("Sonos accepted UPnP load of favorite ${data?.favoriteId}")
+  logDebug("Sonos accepted UPnP load of favorite ${data?.favoriteId}")
   // Apply play modes only after the new source loads; radio and similar sources reject them (UPnP 712).
   if(data?.playModes instanceof Map && !((Map)data.playModes).isEmpty()) {
     playerSetPlayModes((Map)data.playModes, data.playModeRequestedAt as Long)
@@ -9269,7 +9272,7 @@ void zoneGroupTopologySoapCallback(AsyncResponse response, Map data = null) {
       emitGroupTopologyOperationEvent('groups', [groupId: current.id, coordinatorId: current.coordinatorId,
         playerIds: current.playerIds ?: []])
     }
-    logInfo("Loaded ${groups.size()} Sonos groups through UPnP ZoneGroupTopology")
+    logDebug("Loaded ${groups.size()} Sonos groups through UPnP ZoneGroupTopology")
   } catch(Exception e) {
     logWarn("Could not parse UPnP group topology response: ${e.message}")
   }
@@ -9280,7 +9283,7 @@ void playerCreateNewGroup() {
   String host = getLocalUpnpHostForGroupOperation()
   if(!host) { logWarn('Cannot create a standalone Sonos group: local UPnP host is unavailable'); return }
   Map params = getSoapActionParams(host, AVTransport, 'BecomeCoordinatorOfStandaloneGroup')
-  logInfo("Creating a standalone Sonos group for ${getId()} through AVTransport")
+  logDebug("Creating a standalone Sonos group for ${getId()} through AVTransport")
   postSonosSoapAsync('groupControlSoapCallback', params, [operation: 'createStandalone', playerId: getId()])
 }
 
@@ -9379,7 +9382,7 @@ private void modifyGroupMembersWithTopologyRetry(List<String> playerIdsToAdd, Li
       Boolean rejoin = expectedMembers.contains(coordinatorId)
       Map params = getSoapActionParams(coordinatorHost, AVTransport, 'DelegateGroupCoordinationTo',
           [NewCoordinator: delegatedCoordinator, RejoinGroup: rejoin])
-      logInfo("Delegating Sonos group coordination from ${coordinatorId} to ${delegatedCoordinator}; rejoin=${rejoin}")
+      logDebug("Delegating Sonos group coordination from ${coordinatorId} to ${delegatedCoordinator}; rejoin=${rejoin}")
       postSonosSoapAsync('groupControlSoapCallback', params, [operation: 'delegateCoordinator',
           playerId: coordinatorId, coordinatorId: delegatedCoordinator, rejoinGroup: rejoin])
       return
@@ -9404,7 +9407,7 @@ private void modifyGroupMembersWithTopologyRetry(List<String> playerIdsToAdd, Li
       return
     }
     Map params = getSoapActionParams(targetHost, AVTransport, 'BecomeCoordinatorOfStandaloneGroup')
-    logInfo("Detaching ${playerId} into a standalone Sonos group through AVTransport")
+    logDebug("Detaching ${playerId} into a standalone Sonos group through AVTransport")
     postSonosSoapAsync('groupControlSoapCallback', params, [operation: 'detachMember', playerId: playerId])
   }
 
@@ -9417,7 +9420,7 @@ private void modifyGroupMembersWithTopologyRetry(List<String> playerIdsToAdd, Li
     }
     Map params = getSoapActionParams(targetHost, AVTransport, 'SetAVTransportURI',
         [CurrentURI: "x-rincon:${coordinatorId}", CurrentURIMetaData: ''])
-    logInfo("Adding ${playerId} to Sonos group ${getGroupId()} through UPnP SetAVTransportURI")
+    logDebug("Adding ${playerId} to Sonos group ${getGroupId()} through UPnP SetAVTransportURI")
     postSonosSoapAsync('groupControlSoapCallback', params, [operation: 'addMember',
         playerId: playerId, coordinatorId: coordinatorId])
   }
@@ -9579,7 +9582,7 @@ void restoreDirectStreamTtsVolume(Map data = null) {
   String currentSource = device.currentValue('audioSource')?.toString()
   if(currentSource && currentSource != active.streamUri?.toString() &&
       runtimeState.playbackState in ['PLAYBACK_STATE_PLAYING', 'PLAYBACK_STATE_BUFFERING']) {
-    logInfo("Skipping direct TTS volume restore ${correlationId}; another source is active")
+    logDebug("Skipping direct TTS volume restore ${correlationId}; another source is active")
     runtimeState.remove('directStreamTtsVolumeRestore')
     return
   }
@@ -9596,7 +9599,7 @@ void scheduleDirectStreamTrackVolumeRestore(Map data = null) {
   String currentSource = device.currentValue('audioSource')?.toString()
   if(currentSource && currentSource != active.streamUri?.toString() &&
       runtimeState.playbackState in ['PLAYBACK_STATE_PLAYING', 'PLAYBACK_STATE_BUFFERING']) {
-    logInfo("Skipping high priority track volume restore ${correlationId}; another source is active")
+    logDebug("Skipping high priority track volume restore ${correlationId}; another source is active")
     runtimeState.remove('directStreamTrackVolumeRestore')
     return
   }
@@ -9628,7 +9631,7 @@ void restoreDirectStreamTrackVolume(Map data = null) {
   String currentSource = device.currentValue('audioSource')?.toString()
   if(currentSource && currentSource != active.streamUri?.toString() &&
       runtimeState.playbackState in ['PLAYBACK_STATE_PLAYING', 'PLAYBACK_STATE_BUFFERING']) {
-    logInfo("Skipping high priority track volume restore ${correlationId}; another source is active")
+    logDebug("Skipping high priority track volume restore ${correlationId}; another source is active")
     runtimeState.remove('directStreamTrackVolumeRestore')
     return
   }
@@ -9714,7 +9717,7 @@ void restoreDirectStreamTts(Map data = null) {
     }
   }
   if(tookOver) {
-    logInfo("Skipping direct TTS playback restore ${correlationId}; another source took over")
+    logDebug("Skipping direct TTS playback restore ${correlationId}; another source took over")
     return
   }
   if(restorePlayback) {
@@ -10096,7 +10099,7 @@ void queueBrowseCallback(AsyncResponse response, Map data) {
           }
         }
         if(currentEntry) {
-          logInfo("Removing currently playing queue item '${currentEntry.title}' (${currentEntry.objectId}) from ${device.displayName}")
+          logDebug("Removing currently playing queue item '${currentEntry.title}' (${currentEntry.objectId}) from ${device.displayName}")
           removeQueueItem(currentEntry.objectId?.toString(), currentEntry.updateId?.toString())
         } else {
           logInfo("Currently playing item is not in the Sonos queue for ${device.displayName}: ${snapshotTrackDescription(data.currentTrackUri?.toString())}")
@@ -10201,7 +10204,7 @@ void invalidateGroupAnnouncementStream(String reason, String replacementUri = nu
   if(announcement == null) { return }
   String correlationId = announcement.correlationId?.toString()
   logDebug("Group announcement interruption candidate player=${getId()}, correlation=${correlationId}, phase=${announcement.phase}, activeObserved=${announcement.activeObserved}, reason=${reason}, replacementUri=${replacementUri}, playbackState=${runtimeState.playbackState}, audioSource=${device.currentValue('audioSource')}")
-  logInfo("Interrupting group announcement stream ${correlationId} (${reason}); replacement=${replacementUri ?: 'unknown'}")
+  logDebug("Interrupting group announcement stream ${correlationId} (${reason}); replacement=${replacementUri ?: 'unknown'}")
   if(correlationId && announcement.activeObserved == true) {
     publishGroupAnnouncementProgress(correlationId, 'INTERRUPTED', [
       externalPlayback: true,

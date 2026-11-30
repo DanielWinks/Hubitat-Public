@@ -5277,7 +5277,7 @@ class SonosAdvancedAppSpec extends Specification {
     then:
     session.registered[coordinator.deviceNetworkId].acks.full.degraded
     appScript.scheduled.count { List job -> job[1] == 'startupSequencerCallback' } == 1
-    appScript.logs.any { String line -> line.startsWith('WARN') && line.contains('Dropping manual Initialize') }
+    appScript.logs.any { String line -> line.startsWith('DEBUG') && line.contains('Dropping manual Initialize') }
     coordinator.events.isEmpty()
 
     when:

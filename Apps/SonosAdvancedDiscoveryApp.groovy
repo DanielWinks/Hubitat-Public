@@ -1968,7 +1968,7 @@ void restoreDiscoveredSonosSecondaries() {
 void stopDiscovery(Map data = [:]) {
   if(data?.sessionId && data.sessionId.toString() != atomicState.discoverySessionId?.toString()) { return }
   if(atomicState[DISCOVERY_RUNNING_KEY] == true) {
-    logInfo('Stopping discovery...')
+    logDebug('Stopping discovery...')
   }
   // Set flags FIRST so all guard checks see the stop immediately
   atomicState[DISCOVERY_RUNNING_KEY] = false
@@ -2014,7 +2014,7 @@ void updateDiscoveryTimer(Map data = [:]) {
 }
 
 void extendDiscovery(Integer seconds) {
-  logInfo("Extending discovery by ${seconds} seconds")
+  logDebug("Extending discovery by ${seconds} seconds")
   if(atomicState[DISCOVERY_RUNNING_KEY] != true) {
     // Restart discovery without clearing already-discovered devices
     logDebug('Starting a fresh discovery session while retaining devices already found')
@@ -2318,7 +2318,7 @@ void requestQuickTopologyRefresh(String preferredIp = null) {
   requests[requestId] = speakerIp
   state[QUICK_TOPOLOGY_REQUESTS_STATE_KEY] = requests
   try {
-    logInfo("Querying discovery topology from ${speakerIp}")
+    logDebug("Querying discovery topology from ${speakerIp}")
     asynchttpPost('quickTopologyCallback', params,
         [requestId: requestId, sourceIp: speakerIp, sessionId: atomicState.discoverySessionId])
   } catch(Exception e) {
@@ -2347,7 +2347,7 @@ void quickTopologyCallback(AsyncResponse response, Map data) {
     try {
       List<Map<String, Object>> members = parseTopologyResponse(response.getData()?.toString())
       Map<String, Integer> counts = applyTopologyPlayers(members)
-      logInfo("Sonos topology listed ${members.size()} member(s); discovered ${counts.primaries} player(s) and ${counts.secondaries} secondary device(s)")
+      logDebug("Sonos topology listed ${members.size()} member(s); discovered ${counts.primaries} player(s) and ${counts.secondaries} secondary device(s)")
       sendFoundSonosEvents([sessionId: atomicState.discoverySessionId])
     } catch(Exception e) {
       logWarn("Could not parse Sonos topology response: ${e.message}")
@@ -2472,7 +2472,7 @@ Map<String, Integer> applyTopologyPlayers(List<Map<String, Object>> members) {
       if(!entry.modelDisplayName) { entry.modelDisplayName = player.zoneKind == 'stereoPair' ? 'Stereo pair' : name }
       discoveredSonosSecondaries[key] = new LinkedHashMap(entry)
       secondaries++
-      logInfo("Discovered secondary ${entry.modelDisplayName} (${rincon}) for primary ${player.primaryDeviceId}")
+      logDebug("Discovered secondary ${entry.modelDisplayName} (${rincon}) for primary ${player.primaryDeviceId}")
       return
     }
     discoveredSonoses[key] = new LinkedHashMap(entry)

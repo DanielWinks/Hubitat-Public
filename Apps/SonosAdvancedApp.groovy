@@ -212,7 +212,7 @@ void pushChildLoggingOverride() {
       logDebug("Could not pass the logging override to ${child.getDeviceNetworkId()}: ${e.message}")
     }
   }
-  logInfo(override.isEmpty() ? "Child logging override cleared on ${pushed} device(s)" :
+  logDebug(override.isEmpty() ? "Child logging override cleared on ${pushed} device(s)" :
     "Child logging override (${override.level}) applied to ${pushed} device(s)")
 }
 
@@ -710,7 +710,7 @@ void migrateSharedDataToAtomicState() {
         // back: saving preferences must never drop the ZGT election or the last topology.
         if(atomicState[key] == null && kept != null) {
           atomicState[key] = kept
-          logInfo("Kept ${key} when migrating it out of state; state and atomicState share storage on this hub")
+          logDebug("Kept ${key} when migrating it out of state; state and atomicState share storage on this hub")
         }
       }
     }
@@ -917,7 +917,7 @@ Object mutateAppData(String key, String reason, Closure fn) {
     // A no-change pass (including a volume command's unchanged preference merge) must not rewrite the value.
     if(next == current) { return next }
     if(key == READY_FOR_ZGT_STATE_KEY || (next == null && current != null)) {
-      logInfo("App data ${key} changed: ${describeAppDataValue(current)} -> ${describeAppDataValue(next)} (${reason ?: 'unspecified'})")
+      logDebug("App data ${key} changed: ${describeAppDataValue(current)} -> ${describeAppDataValue(next)} (${reason ?: 'unspecified'})")
     }
     if(next == null) { atomicState.remove(key) } else { atomicState[key] = next }
     return next
@@ -970,7 +970,7 @@ void checkCodeRevision() {
 void runCodeRevisionMigration() {
   Integer applied = ((state[CODE_REVISION_STATE_KEY] ?: 0) as Integer)
   if(applied >= CODE_REVISION) { return }
-  logInfo("Code revision ${CODE_REVISION} is newer than the applied revision ${applied}; running the one-time migration")
+  logDebug("Code revision ${CODE_REVISION} is newer than the applied revision ${applied}; running the one-time migration")
   // Add one guarded step per revision. A step may call configure(false), initialize(), or a child method.
   if(applied < 1) { migrateCodeRevision1() }
   if(applied < 2) { migrateCodeRevision2() }
@@ -1888,7 +1888,7 @@ void configure(Boolean startup = false) {
   applyLogLevelChange()
   synchronizeDiscoveryChildLogLevel()
   queueChildLoggingOverridePush()
-  logInfo("${app.name} updated")
+  logDebug("${app.name} updated")
   // Prune retired parent keys after management state has moved to the child app.
   migrateSharedDataToAtomicState()
   Map<String, Object> pruneResult = pruneOrphanedAppPersistence()
@@ -1948,7 +1948,7 @@ void ensureZgtElectionAfterSave() {
     electionExists = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], now()) != null
   }
   if(electionExists) { return }
-  logInfo('No ZGT election is stored after the save; asking the players to elect a subscriber')
+  logDebug('No ZGT election is stored after the save; asking the players to elect a subscriber')
   requestZgtReelection([:])
 }
 
@@ -2147,7 +2147,7 @@ void playerInitRequestedBody(String dni, String reason) {
     }
   }
   if(dropManual) {
-    logWarn("Dropping manual Initialize for ${dni}; the active startup session already covers this player")
+    logDebug("Dropping manual Initialize for ${dni}; the active startup session already covers this player")
     return
   }
   if(token) {
@@ -2657,19 +2657,24 @@ void startupRunElection(String token) {
   // The battery probes are synchronous; the stage watchdog may have moved the session on meanwhile.
   if(!startupStillInStage(token, 'elect')) { return }
   Map registered = session.registered instanceof Map ? (Map)session.registered : [:]
-  List<String> candidates = participantDnis.findAll { String dni ->
-    ChildDeviceWrapper player = playersByDni[dni]
-    Map registeredPlayer = registered[dni] instanceof Map ? (Map)registered[dni] : [:]
-    player != null && player.getDataValue('hasBattery')?.toString()?.equalsIgnoreCase('false') &&
-        registeredPlayer.status != 'skipped'
+  Closure<List<String>> candidatesWithBattery = { String hasBatteryValue ->
+    participantDnis.findAll { String dni ->
+      ChildDeviceWrapper player = playersByDni[dni]
+      Map registeredPlayer = registered[dni] instanceof Map ? (Map)registered[dni] : [:]
+      player != null && player.getDataValue(HAS_BATTERY_DEVICE_DATA_KEY)?.toString()?.equalsIgnoreCase(hasBatteryValue) &&
+          registeredPlayer.status != 'skipped'
+    }
   }
+  // A battery player may own ZGT only when no mains-powered player is available.
+  List<String> candidates = candidatesWithBattery('false')
+  if(candidates.isEmpty()) { candidates = candidatesWithBattery('true') }
   synchronized(appLock('startup')) {
     Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
         ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
     if(current?.token?.toString() == token) { ((Map)current.zgt).candidates = candidates }
   }
   if(candidates.isEmpty()) {
-    logWarn('Deferred startup found no checked-in mains-powered player for ZGT ownership; continuing without ZGT')
+    logDebug('Deferred startup found no checked-in player eligible for ZGT ownership; continuing without ZGT')
     startupContinueWithoutZgt(token, null, 'no eligible checked-in player')
     return
   }
@@ -3044,7 +3049,7 @@ void startupBeginPlayerSequence(String token, Boolean zgtAvailable) {
     ordered.addAll(remaining)
   }
   if(!skipped.isEmpty()) {
-    logWarn("Skipping checked-in players absent from the ZGT report until their next check-in: ${skipped.join(', ')}")
+    logDebug("Skipping checked-in players absent from the ZGT report until their next check-in: ${skipped.join(', ')}")
   }
   Boolean claimed = false
   synchronized(appLock('startup')) {
@@ -3210,7 +3215,7 @@ void startupStartCatalogs(String token) {
   String ownerDni = session.ownerDni?.toString()
   ChildDeviceWrapper owner = ownerDni ? getChildDevice(ownerDni) : null
   if(owner == null || ((Map)session.zgt).available != true) {
-    if(ownerDni && owner == null) { logWarn("Catalog startup skipped; ZGT owner ${ownerDni} is unavailable") }
+    if(ownerDni && owner == null) { logDebug("Catalog startup skipped; ZGT owner ${ownerDni} is unavailable") }
     startupOpenAfterCatalogs(token, false)
     return
   }
@@ -3257,7 +3262,7 @@ void startupCatalogTimeoutBody(Map data) {
 void startupOpenAfterCatalogs(String token, Boolean degraded) {
   // The catalog ack and its timeout can both get here; only the caller that moves the stage schedules Open.
   if(!startupTransitionStage(token, 'opening')) { return }
-  if(degraded == true) { logWarn('Opening startup after degraded catalog refresh') }
+  if(degraded == true) { logDebug('Opening startup after degraded catalog refresh') }
   unschedule('startupCatalogTimeout')
   runInMillis(1, 'startupSequencerCallback', [data: [token: token, action: 'open'], overwrite: false])
 }
@@ -3306,7 +3311,7 @@ void startupOpenSession(String token) {
     electionExists = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], now()) != null
   }
   if(!electionExists) {
-    logInfo('Player startup finished without a ZGT subscriber; asking the players to elect one')
+    logDebug('Player startup finished without a ZGT subscriber; asking the players to elect one')
     runInMillis(1000, 'requestZgtReelection', [overwrite: false, data: [:]])
   }
   refreshPlayerAnnouncementPolicySnapshots(true)
@@ -3343,7 +3348,7 @@ void startupStartFollowUpSession(String finishedToken, Map<String, Map> carried)
       followUpToken = followUp.token?.toString()
     }
   }
-  logInfo("Handing late player check-ins to the next startup session: ${carried.keySet().join(', ')}")
+  logDebug("Handing late player check-ins to the next startup session: ${carried.keySet().join(', ')}")
   if(followUpToken) {
     runInMillis(1, 'startupSequencerCallback', [data: [token: followUpToken, action: 'start'], overwrite: false])
   }
@@ -3415,7 +3420,7 @@ void startupLogSummary(String token) {
     recalculateVolumeRuns: ((Map)session.counters).recalculateVolumeRuns ?: 0,
     notifyCounts: ((Map)session.counters).notifyCounts ?: [:],
     timedByMethod: startupTopTimedMethods((Map)((Map)session.counters).timedByMethod, 10)]
-  logInfo("Deferred startup summary: ${JsonOutput.toJson(summary)}")
+  logDebug("Deferred startup summary: ${JsonOutput.toJson(summary)}")
 }
 
 
@@ -3594,7 +3599,7 @@ void sonosAlarmListCallback(AsyncResponse response, Map data) {
       publishAlarmManagerMetadata(householdId, [AlarmListVersion: listVersion])
     }
     updateAlarmClockHouseholdState(householdId, versionUpdate)
-    logInfo("Found ${alarms.size()} Sonos alarm(s) in household ${householdId}")
+    logDebug("Found ${alarms.size()} Sonos alarm(s) in household ${householdId}")
   } catch(Exception e) {
     updateAlarmClockHouseholdState(householdId, [requestedVersion: null])
     logWarn("Could not parse Sonos alarms for household ${householdId}: ${e.message}")
@@ -3947,7 +3952,7 @@ void createSonosAlarmFromCatalogSource(String householdId, String sourceType, St
   Map alarmData = new LinkedHashMap(alarm ?: [:])
   alarmData.ProgramURI = programUri
   alarmData.ProgramMetaData = programMetadata
-  logInfo("Creating Sonos alarm from ${sourceType} '${sourceTitle}'")
+  logDebug("Creating Sonos alarm from ${sourceType} '${sourceTitle}'")
   createSonosAlarm(householdId, alarmData)
 }
 
@@ -4130,7 +4135,7 @@ void refreshTTSVoiceCacheCallback(AsyncResponse response, Map data) {
     try { cd.updateTTSVoiceCache(voiceNames, defaultVoice) }
     catch (Exception e) { logDebug("Failed to update TTS cache for ${cd.label}: ${e.message}") }
   }
-  logInfo("TTS voice cache refreshed: ${voiceNames.size()} voices, default: ${defaultVoice}")
+  logDebug("TTS voice cache refreshed: ${voiceNames.size()} voices, default: ${defaultVoice}")
 }
 
 // =============================================================================
@@ -4583,7 +4588,7 @@ void handleNewUiSettingChange(String buttonName) {
       logDebug("Ignoring duplicate custom setting '${settingName}'=${requestedEnumValue} (already applied)")
       return
     }
-    logInfo("Applying custom setting '${settingName}'=${requestedEnumValue}")
+    logDebug("Applying custom setting '${settingName}'=${requestedEnumValue}")
     app.updateSetting(settingName, [type: 'enum', value: requestedEnumValue])
     settings[settingName] = requestedEnumValue
     if(settingName == 'logLevel') { applyLogLevelChange() }
@@ -4606,7 +4611,7 @@ void handleNewUiSettingChange(String buttonName) {
     return
   }
   Boolean booleanValue = value == 'true'
-  logInfo("Applying custom setting '${settingName}'=${booleanValue}")
+  logDebug("Applying custom setting '${settingName}'=${booleanValue}")
   app.updateSetting(settingName, [type: 'bool', value: booleanValue])
   settings[settingName] = booleanValue
   if(settingName == 'enableAlarmManagement' || settingName == 'enableAlarmSwitches') {
@@ -4803,12 +4808,12 @@ void addPlayerToCoordinatorGroup(ChildDeviceWrapper coordinator, String playerId
     List<String> coordinatorMembers = splitTokens(getGroupOperationChildValue(coordinator, 'groupPlayerIds')?.toString(), ',')
     if(coordinatorMembers.size() == 1 && coordinatorMembers[0] == coordinatorId &&
         coordinator.currentValue('isGrouped', true) == 'off') {
-      logInfo("Creating a group with ${coordinatorId} as coordinator and adding ${targetId}")
+      logDebug("Creating a group with ${coordinatorId} as coordinator and adding ${targetId}")
       coordinator.playerCreateGroupRequest(JsonOutput.toJson([args: [[coordinatorId, targetId]]]))
       return
     }
     coordinator.playerGetGroupsFull()
-    logWarn("Cannot add '${playerIdentifier}' yet: requested a fresh group topology for ${coordinatorId}; retry after it updates")
+    logDebug("Cannot add '${playerIdentifier}' yet: requested a fresh group topology for ${coordinatorId}; retry after it updates")
     return
   }
 
@@ -4819,7 +4824,7 @@ void addPlayerToCoordinatorGroup(ChildDeviceWrapper coordinator, String playerId
     return
   }
 
-  logInfo("Adding ${targetId} to group ${groupId} through coordinator ${coordinatorId}")
+  logDebug("Adding ${targetId} to group ${groupId} through coordinator ${coordinatorId}")
   coordinator.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [[targetId], []]]))
 }
 
@@ -5047,6 +5052,13 @@ String readyForZgt(String dni) {
  */
 Map<String, Object> electZgt(String dni) {
   if(!dni) { return [result: 'wait'] }
+  if(zgtMainsPeerAvailable(dni)) {
+    ChildDeviceWrapper requester = getChildDevice(dni)
+    if(requester?.getDataValue(HAS_BATTERY_DEVICE_DATA_KEY)?.toString()?.equalsIgnoreCase('true')) {
+      // A battery player may own ZGT only when no mains-powered player is available.
+      return [result: 'wait', revision: 0L]
+    }
+  }
   Long nowMs = now()
   Boolean elected = false
   String previousDni = null
@@ -5058,11 +5070,11 @@ Map<String, Object> electZgt(String dni) {
       Map election = normalizeZgtElection(current, nowMs)
       if(election != null && !zgtElectionMadeThisSession()) {
         // Persisted across a hub reboot (or code save) before any election of this session: nobody was told to hold it.
-        logInfo("Discarding ZGT election for ${election.dni} made before this hub start; electing ${dni}")
+        logDebug("Discarding ZGT election for ${election.dni} made before this hub start; electing ${dni}")
         previousDni = election.dni?.toString()
         election = null
       } else if(election != null && !zgtSubscriberAlive(election, nowMs)) {
-        logInfo("Evicting ZGT subscriber ${election.dni}: no longer live; electing ${dni}")
+        logDebug("Evicting ZGT subscriber ${election.dni}: no longer live; electing ${dni}")
         previousDni = election.dni?.toString()
         election = null
       }
@@ -5083,6 +5095,19 @@ Map<String, Object> electZgt(String dni) {
   countDiagnostic("zgtElection:${outcome.result}${elected ? ':elected' : ''}".toString())
   if(elected && previousDni && previousDni != dni) { outcome.previousDni = previousDni }
   return outcome
+}
+
+/** True when another mains-powered player exists that the current startup session has not skipped. */
+Boolean zgtMainsPeerAvailable(String excludeDni) {
+  Map session = playerStartupSessionSnapshot()
+  Map registered = session?.registered instanceof Map ? (Map)session.registered : [:]
+  return getCurrentPlayerDevices().any { ChildDeviceWrapper player ->
+    String peerDni = player?.getDeviceNetworkId()?.toString()
+    Map registeredPlayer = registered[peerDni] instanceof Map ? (Map)registered[peerDni] : [:]
+    peerDni && peerDni != excludeDni &&
+        player.getDataValue(HAS_BATTERY_DEVICE_DATA_KEY)?.toString()?.equalsIgnoreCase('false') &&
+        registeredPlayer.status != 'skipped'
+  }
 }
 
 /** True once this app instance (since the last hub start or code save) has made or reset an election. */
@@ -5111,7 +5136,7 @@ void resetZgtElectionAfterStart() {
     }
   }
   if(cleared) {
-    logInfo('Cleared the ZGT election stored before the hub started; the next player to ask is elected')
+    logDebug('Cleared the ZGT election stored before the hub started; the next player to ask is elected')
     // Any timer left from the earlier election is for a holder that no longer exists.
     unschedule('checkZgtElectionPayload')
   }
@@ -5158,7 +5183,7 @@ Boolean evictZgtSubscriber(String dni, String reason) {
     mutateAppData(READY_FOR_ZGT_STATE_KEY, "evictZgtSubscriber(${dni}: ${reason})".toString()) { Object current ->
       Map election = normalizeZgtElection(current, now())
       if(election != null && election.dni == dni) {
-        logInfo("Evicting ZGT subscriber ${dni}: ${reason}")
+        logDebug("Evicting ZGT subscriber ${dni}: ${reason}")
         evicted = true
         return null
       }
@@ -5340,7 +5365,7 @@ void deliverZgtElection(Map data) {
       return
     }
     if(result == 'proceed' && !unchanged) {
-      logInfo("ZGT election answer for ${playerDni} is stale (revision ${requestedRevision}); it will wait for ${currentDni ?: 'the next election'}")
+      logDebug("ZGT election answer for ${playerDni} is stale (revision ${requestedRevision}); it will wait for ${currentDni ?: 'the next election'}")
       result = 'wait'
     }
     if(result == 'proceed') {
@@ -5870,7 +5895,7 @@ void enqueueGroupAnnouncement(ChildDeviceWrapper groupDevice, ChildDeviceWrapper
       String activeCorrelationId = queue.active.correlationId?.toString()
       queues[groupDni] = queue
       saveAppMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY, queues)
-      logInfo("High priority announcement ${correlationId} is taking over the active group stream using the configured standard-stream method")
+      logDebug("High priority announcement ${correlationId} is taking over the active group stream using the configured standard-stream method")
       if(activeCorrelationId) { finishGroupAnnouncement(groupDni, activeCorrelationId, 'SUPERSEDED_BY_HIGH_PRIORITY_ANNOUNCEMENT') } else {
         queue.active = null
         queues[groupDni] = queue
@@ -5911,7 +5936,7 @@ void startNextGroupAnnouncement(String groupDni) {
       if(expired) {
         pending.removeAll(expired)
         expired.each { Map queuedItem ->
-          logInfo("Discarding expired queued announcement ${queuedItem.correlationId}; it exceeded the configured TTS retention")
+          logDebug("Discarding expired queued announcement ${queuedItem.correlationId}; it exceeded the configured TTS retention")
         }
         queue.pending = pending
         queues[groupDni] = queue
@@ -5938,12 +5963,12 @@ void startNextGroupAnnouncement(String groupDni) {
         player.hasAudioClipCapability() == true
       }
       if(allPlayersSupportAudioClip) {
-        logInfo("Play Text command ${item.correlationId} is forcing synchronized audioClip for all group members")
+        logDebug("Play Text command ${item.correlationId} is forcing synchronized audioClip for all group members")
         item.mode = 'AUDIO_CLIP'
         dispatchGroupAnnouncementClip(item, players, false)
         return
       }
-      logWarn("Play Text command ${item.correlationId} includes a player without audioClip support; falling back to a coordinator stream")
+      logDebug("Play Text command ${item.correlationId} includes a player without audioClip support; falling back to a coordinator stream")
       item.forceCoordinatorStream = true
     }
     dispatchGroupAnnouncementByPolicy(groupDni, queue, item, players, coordinator)
@@ -5984,14 +6009,14 @@ void dispatchGroupAnnouncementByPolicy(String groupDni, Map queue, Map item,
     item.mode = 'AUDIO_CLIP'
     String routeReason = announcementMode == 'alwaysNonInterrupting' ? 'app policy alwaysNonInterrupting' :
         (exactTopology ? "active source state=${playbackState ?: transportStatus}" : 'target players are not currently grouped together')
-    logInfo("Starting group announcement ${item.correlationId} as synchronized per-player audioClip; ${routeReason}")
+    logDebug("Starting group announcement ${item.correlationId} as synchronized per-player audioClip; ${routeReason}")
     dispatchGroupAnnouncementClip(item, players, highPriority)
   } else {
     item.mode = 'COORDINATOR_STREAM'
     queue.ownStreamUri = item.uri
     String routeReason = announcementMode == 'alwaysCoordinatorStream' ? 'app policy alwaysCoordinatorStream' : 'playback is inactive and target topology is already grouped'
-    if(!exactTopology) { logWarn("Standard-stream announcement ${item.correlationId} targets only the current coordinator because the target roster is not grouped") }
-    logInfo("Starting group announcement ${item.correlationId} as coordinator stream; ${routeReason}")
+    if(!exactTopology) { logDebug("Standard-stream announcement ${item.correlationId} targets only the current coordinator because the target roster is not grouped") }
+    logDebug("Starting group announcement ${item.correlationId} as coordinator stream; ${routeReason}")
     coordinator.playerPlayGroupAnnouncementStream(item.uri as String, toBigDecimal(item.volume), item.correlationId as String)
   }
   queues[groupDni] = queue
@@ -6138,7 +6163,7 @@ void handleGroupAnnouncementProgress(ChildDeviceWrapper player, Map payload) {
     }
     if(phase == 'INTERRUPTED' && payload.externalPlayback == true) {
       if(isPrioritySidecar) {
-        logInfo("High priority audioClip announcement ${correlationId} was interrupted by external playback")
+        logDebug("High priority audioClip announcement ${correlationId} was interrupted by external playback")
         queue.remove('priorityActive')
         queues[groupDni] = queue
         saveAppMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY, queues)
@@ -6147,7 +6172,7 @@ void handleGroupAnnouncementProgress(ChildDeviceWrapper player, Map payload) {
       queue.externalTakeover = true
       queue.externalSourceUri = payload.replacementUri?.toString()
       logDebug("Received coordinator takeover correlation=${correlationId}, player=${player.getDataValue('id')}, playbackState=${payload.playbackState}, sourceUri=${payload.sourceUri}, replacementUri=${payload.replacementUri}; pending=${queue.pending?.size() ?: 0}")
-      logInfo("Coordinator stream ${correlationId} was interrupted by external playback; queued Automatic announcements will use audioClip while it remains active")
+      logDebug("Coordinator stream ${correlationId} was interrupted by external playback; queued Automatic announcements will use audioClip while it remains active")
       queues[groupDni] = queue
       saveAppMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY, queues)
       finishGroupAnnouncement(groupDni, correlationId, 'INTERRUPTED_BY_EXTERNAL_PLAYBACK')
@@ -6286,7 +6311,7 @@ void finishGroupAnnouncement(String groupDni, String correlationId, String reaso
     Map queue = queues[groupDni] instanceof Map ? (Map)queues[groupDni] : null
     if(queue?.active?.correlationId?.toString() != correlationId) { return }
     Map active = queue.active instanceof Map ? (Map)queue.active : null
-    logInfo("Group announcement ${correlationId} finished (${reason}) for ${groupDni}")
+    logDebug("Group announcement ${correlationId} finished (${reason}) for ${groupDni}")
     if(active.mode?.toString() != 'AUDIO_CLIP' && reason != 'INTERRUPTED_BY_EXTERNAL_PLAYBACK' &&
         reason != 'SUPERSEDED_BY_HIGH_PRIORITY_ANNOUNCEMENT') {
       ChildDeviceWrapper coordinator = buildRinconMap()[active.coordinatorId?.toString()]
@@ -6294,7 +6319,7 @@ void finishGroupAnnouncement(String groupDni, String correlationId, String reaso
         active.playbackRestorePending = true
         queues[groupDni] = queue
         saveAppMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY, queues)
-        logInfo("Restoring coordinator playback for ${correlationId} after ${reason}")
+        logDebug("Restoring coordinator playback for ${correlationId} after ${reason}")
         restoreTarget = coordinator
       } else {
         logWarn("Cannot restore playback for ${correlationId}: coordinator is unavailable")
@@ -6319,7 +6344,7 @@ void completeGroupAnnouncementPlaybackRestore(String groupDni, String correlatio
     Map<String, Map> queues = appMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY)
     Map queue = queues[groupDni] instanceof Map ? (Map)queues[groupDni] : null
     if(queue?.active?.correlationId?.toString() != correlationId) { return }
-    logInfo("Coordinator playback restore completed for ${correlationId}: restored=${payload?.restored}")
+    logDebug("Coordinator playback restore completed for ${correlationId}: restored=${payload?.restored}")
     queue.active = null
     queues[groupDni] = queue
     saveAppMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY, queues)
@@ -6484,7 +6509,7 @@ void clearPendingCommandsForDevice(String deviceDni) {
     if(announcementQueues.isEmpty()) { appMemory().remove(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY) }
     else { saveAppMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY, announcementQueues) }
 
-    logInfo("Cleared parent-app pending commands for ${deviceDni}; discardedAnnouncements=${clearedAnnouncementIds.size()}")
+    logDebug("Cleared parent-app pending commands for ${deviceDni}; discardedAnnouncements=${clearedAnnouncementIds.size()}")
   }
 }
 
@@ -6552,7 +6577,7 @@ void processGroupCommandRequest(Map data) {
 
     ChildDeviceWrapper groupDevice = getChildDevice(groupDni)
     if(groupDevice == null) {
-      logWarn("Group command ${command} ignored because ${groupDni} no longer exists")
+      logDebug("Group command ${command} ignored because ${groupDni} no longer exists")
       return
     }
 
@@ -6605,6 +6630,10 @@ void processGroupCommandRequest(Map data) {
         case 'removePlayersFromCoordinator':
         case 'ungroupPlayers':
           cancelActiveGroupOperation(groupDni, "${command.toUpperCase()}_REQUESTED")
+          // Only an explicit off() from Hubitat carries this flag; topology changes made elsewhere never stop playback.
+          if(command == 'off' && args.stopCoordinatorOnOff == true && coordinator) {
+            coordinator.stop()
+          }
           if(coordinator && followerIds) {
             coordinator.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [[], followerIds]]))
           } else if(!coordinator) {
@@ -6883,7 +6912,7 @@ void deferGroupCommandRequest(Map request) {
     deferred.add(request)
     atomicState[DEFERRED_GROUP_COMMANDS_STATE_KEY] = deferred
     Map activeOperation = getActiveGroupOperation()
-    logInfo("Deferring group command ${request.command} for ${request.groupDni} until group operation ${activeOperation?.operationId ?: '(unknown)'} completes; phase=${activeOperation?.phase ?: 'unknown'}, queueDepth=${deferred.size()}")
+    logDebug("Deferring group command ${request.command} for ${request.groupDni} until group operation ${activeOperation?.operationId ?: '(unknown)'} completes; phase=${activeOperation?.phase ?: 'unknown'}, queueDepth=${deferred.size()}")
   }
 }
 
@@ -6985,7 +7014,7 @@ void handleOnExactGroupImmediate(ChildDeviceWrapper groupDevice, Integer retry =
       requiredIds.each { String pid ->
         finalExpectation[pid] = [coordinatorId: coordinatorId, memberIds: requiredIds]
       }
-      logInfo("on() removing coordinator ${coordinatorId} from ${coordinatorOfDesired} before exact assembly for ${groupDevice.getDeviceNetworkId()}")
+      logDebug("on() removing coordinator ${coordinatorId} from ${coordinatorOfDesired} before exact assembly for ${groupDevice.getDeviceNetworkId()}")
       prevCoordinator.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [[], [coordinatorId], finalExpectation]]))
       runInMillis(GROUP_ASSEMBLY_RETRY_DELAY_MS, 'onAssemblyAfterDetach', [data: [groupDni: groupDevice.getDeviceNetworkId(), retry: retry + 1]])
       return
@@ -7018,7 +7047,7 @@ void handleOnExactGroupImmediate(ChildDeviceWrapper groupDevice, Integer retry =
     List<String> toDetach = followersByOldCoordinator[oldCoordId].unique()
     ChildDeviceWrapper detachDevice = rinconMap[oldCoordId]
     if(detachDevice != null) {
-      logInfo("on() detaching requested followers ${toDetach} from old group ${oldCoordId} before exact assembly for ${groupDevice.getDeviceNetworkId()}")
+      logDebug("on() detaching requested followers ${toDetach} from old group ${oldCoordId} before exact assembly for ${groupDevice.getDeviceNetworkId()}")
       detachDevice.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [[], toDetach]]))
       runInMillis(GROUP_ASSEMBLY_RETRY_DELAY_MS, 'onAssemblyAfterDetach', [data: [groupDni: groupDevice.getDeviceNetworkId(), retry: retry + 1]])
       return
@@ -7028,7 +7057,7 @@ void handleOnExactGroupImmediate(ChildDeviceWrapper groupDevice, Integer retry =
   if(isSolo) {
     List<String> ordered = [coordinatorId] + requiredIds.findAll { String pid -> pid != coordinatorId }
     if(ordered.size() > 1) {
-      logInfo("on() creating exact group ${ordered} with coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
+      logDebug("on() creating exact group ${ordered} with coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
       desiredDevice.playerCreateGroupRequest(JsonOutput.toJson([args: [ordered, null]]))
     } else {
       logDebug("on() already exact singleton for ${groupDevice.getDeviceNetworkId()}")
@@ -7038,7 +7067,7 @@ void handleOnExactGroupImmediate(ChildDeviceWrapper groupDevice, Integer retry =
   if(!desiredIsCoordinator) {
     // coordinator claims coordinatorId but isGroupCoordinator still off — treat as detached, assemble by create
     List<String> ordered = [coordinatorId] + requiredIds.findAll { String pid -> pid != coordinatorId }
-    logInfo("on() creating exact group ${ordered} with coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
+    logDebug("on() creating exact group ${ordered} with coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
     desiredDevice.playerCreateGroupRequest(JsonOutput.toJson([args: [ordered, null]]))
     return
   }
@@ -7048,13 +7077,13 @@ void handleOnExactGroupImmediate(ChildDeviceWrapper groupDevice, Integer retry =
     return
   }
   if(extras && missing) {
-    logInfo("on() evicting ${extras} and adding ${missing} in one step for ${groupDevice.getDeviceNetworkId()}")
+    logDebug("on() evicting ${extras} and adding ${missing} in one step for ${groupDevice.getDeviceNetworkId()}")
     desiredDevice.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [missing, extras]]))
   } else if(extras) {
-    logInfo("on() evicting extras ${extras} for ${groupDevice.getDeviceNetworkId()}")
+    logDebug("on() evicting extras ${extras} for ${groupDevice.getDeviceNetworkId()}")
     desiredDevice.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [[], extras]]))
   } else if(missing) {
-    logInfo("on() adding missing ${missing} for ${groupDevice.getDeviceNetworkId()}")
+    logDebug("on() adding missing ${missing} for ${groupDevice.getDeviceNetworkId()}")
     desiredDevice.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [missing, []]]))
   }
 }
@@ -7113,7 +7142,7 @@ void handleJoinAdditiveGroupImmediate(ChildDeviceWrapper groupDevice, Integer re
       preservedMembers.each { String pid ->
         finalExpectation[pid] = [coordinatorId: coordinatorId, memberIds: preservedMembers]
       }
-      logInfo("joinPlayersToCoordinator() removing coordinator ${coordinatorId} from ${coordinatorOfDesired} before join for ${groupDevice.getDeviceNetworkId()}")
+      logDebug("joinPlayersToCoordinator() removing coordinator ${coordinatorId} from ${coordinatorOfDesired} before join for ${groupDevice.getDeviceNetworkId()}")
       prevCoordinator.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [[], [coordinatorId], finalExpectation]]))
       runInMillis(GROUP_ASSEMBLY_RETRY_DELAY_MS, 'joinAssemblyAfterDetach', [data: [groupDni: groupDevice.getDeviceNetworkId(), retry: retry + 1]])
       return
@@ -7128,17 +7157,17 @@ void handleJoinAdditiveGroupImmediate(ChildDeviceWrapper groupDevice, Integer re
   Boolean isSolo = !groupId || membersOfDesired.isEmpty() || (membersOfDesired.size() == 1 && membersOfDesired[0] == coordinatorId)
   if(isSolo) {
     List<String> ordered = [coordinatorId] + requiredIds.findAll { String pid -> pid != coordinatorId }
-    logInfo("joinPlayersToCoordinator() creating group ${ordered} with coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
+    logDebug("joinPlayersToCoordinator() creating group ${ordered} with coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
     desiredDevice.playerCreateGroupRequest(JsonOutput.toJson([args: [ordered, null]]))
     return
   }
   if(!desiredIsCoordinator) {
     List<String> ordered = [coordinatorId] + requiredIds.findAll { String pid -> pid != coordinatorId }
-    logInfo("joinPlayersToCoordinator() creating group ${ordered} with coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
+    logDebug("joinPlayersToCoordinator() creating group ${ordered} with coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
     desiredDevice.playerCreateGroupRequest(JsonOutput.toJson([args: [ordered, null]]))
     return
   }
-  logInfo("joinPlayersToCoordinator() adding ${missing} to coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
+  logDebug("joinPlayersToCoordinator() adding ${missing} to coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
   desiredDevice.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [missing, []]]))
 }
 
@@ -7752,7 +7781,7 @@ void sendAdditiveGroupTopologyCommand(Map operation, Map topology,
     operation.coordinatorTransferPreviousCoordinatorId = topology.coordinatorId as String
     operation.lastCommand = 'transferCoordinator'
     operation.topologyRequestId = UUID.randomUUID().toString()
-    logInfo("Moving additive group coordination from ${topology.coordinatorId} to configured coordinator ${coordinatorId}")
+    logDebug("Moving additive group coordination from ${topology.coordinatorId} to configured coordinator ${coordinatorId}")
     logDebug("Dispatching additive coordinator transfer ${operation.topologyRequestId} for group operation ${operation.operationId}")
       previousCoordinator.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [[], [coordinatorId], finalTopologyExpectation]]))
     operation.topologyMutationSent = true
@@ -7820,7 +7849,7 @@ void sendGroupTopologyCommand(Map operation, Map topology) {
           operation.lastCommand = 'removeExtraPlayers'
           operation.topologyRequestId = UUID.randomUUID().toString()
           logDebug("Dispatching topology step ${operation.topologyRequestId} for group operation ${operation.operationId}")
-          logInfo("Evicting unlisted players ${extras} from group ${topology.groupId} using configured coordinator ${configuredCoordinatorId}")
+          logDebug("Evicting unlisted players ${extras} from group ${topology.groupId} using configured coordinator ${configuredCoordinatorId}")
           configuredCoordinator.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [[], extras]]))
           topologyMutationSentNow = true
         } else {
@@ -7880,7 +7909,7 @@ void sendGroupTopologyCommand(Map operation, Map topology) {
             if(detachCoordinator != null && followersToDetach) {
               operation.lastCommand = 'detachFollowerFromOldGroup'
               operation.topologyRequestId = UUID.randomUUID().toString()
-              logInfo("Detaching requested followers ${followersToDetach} from old group ${detachCoordinatorId} before creating exact group with ${coordinatorId} for group operation ${operation.operationId}")
+              logDebug("Detaching requested followers ${followersToDetach} from old group ${detachCoordinatorId} before creating exact group with ${coordinatorId} for group operation ${operation.operationId}")
               logDebug("Dispatching topology step ${operation.topologyRequestId} for group operation ${operation.operationId}")
               detachCoordinator.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [[], followersToDetach]]))
               operation.topologyMutationSent = true
@@ -7976,7 +8005,7 @@ void sendGroupTopologyCommand(Map operation, Map topology) {
         if(missingPlayers && missingPlayersAreUnattached) {
           operation.lastCommand = 'addMissingPlayers'
           operation.topologyRequestId = UUID.randomUUID().toString()
-          logInfo("Expanding target subgroup ${coordinatorLedTargetSubset.memberIds} under its configured coordinator ${coordinatorId}; adding ${missingPlayers} for group operation ${operation.operationId}")
+          logDebug("Expanding target subgroup ${coordinatorLedTargetSubset.memberIds} under its configured coordinator ${coordinatorId}; adding ${missingPlayers} for group operation ${operation.operationId}")
           logDebug("Dispatching topology step ${operation.topologyRequestId} for group operation ${operation.operationId}")
           coordinator.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [missingPlayers, []]]))
           operation.topologyMutationSent = true
@@ -8002,7 +8031,7 @@ void sendGroupTopologyCommand(Map operation, Map topology) {
           operation.lastCommand = 'splitConflictingTargetGroup'
           operation.topologyRequestId = UUID.randomUUID().toString()
           logDebug("Dispatching topology step ${operation.topologyRequestId} for group operation ${operation.operationId}")
-          logInfo("Splitting existing target subgroup ${conflictingTargetGroup.memberIds} from coordinator ${currentCoordinatorId} before creating the exact group with ${coordinatorId}")
+          logDebug("Splitting existing target subgroup ${conflictingTargetGroup.memberIds} from coordinator ${currentCoordinatorId} before creating the exact group with ${coordinatorId}")
           currentCoordinator.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [[], followersToSplit]]))
           operation.topologyMutationSent = true
           operation.topologyAttempt = ((operation.topologyAttempt ?: 0) as Integer) + 1
@@ -8030,7 +8059,7 @@ void sendGroupTopologyCommand(Map operation, Map topology) {
         operation.lastCommand = 'transferCoordinator'
         operation.topologyRequestId = UUID.randomUUID().toString()
         logDebug("Dispatching topology step ${operation.topologyRequestId} for group operation ${operation.operationId}")
-        logInfo("Moving group coordination from ${topology.coordinatorId} to configured coordinator ${coordinatorId}")
+        logDebug("Moving group coordination from ${topology.coordinatorId} to configured coordinator ${coordinatorId}")
         Map<String, Map> finalTopologyExpectation = [:]
         requiredPlayerIds.each { String playerId ->
           finalTopologyExpectation[playerId] = [
@@ -8434,7 +8463,7 @@ void warnZgtDroppedWithoutElection(String sourceDni) {
     return true
   }
   if(due) {
-    logWarn("Dropping ZGT payloads from ${sourceDni}: no election is stored (stored=${describeAppDataValue(atomicState[READY_FOR_ZGT_STATE_KEY])}, electionMadeThisSession=${zgtElectionMadeThisSession()})")
+    logDebug("Dropping ZGT payloads from ${sourceDni}: no election is stored (stored=${describeAppDataValue(atomicState[READY_FOR_ZGT_STATE_KEY])}, electionMadeThisSession=${zgtElectionMadeThisSession()})")
   }
 }
 
@@ -8449,7 +8478,7 @@ void requestZgtRelease(String playerDni, Long revision) {
   }
   if(!due) { return }
   countDiagnostic('zgtReleaseRequested')
-  logInfo("Telling ${playerDni} to release its ZGT subscription; it is not the elected subscriber")
+  logDebug("Telling ${playerDni} to release its ZGT subscription; it is not the elected subscriber")
   runInMillis(1, 'deliverZgtRelease', [overwrite: false, data: [playerDni: playerDni, revision: revision]])
 }
 
@@ -8723,7 +8752,7 @@ void startupQueueUnstartedPlayers(Collection<String> listedRincons) {
     try { setUp = player.playerSetUpThisLoad() == true }
     catch(Exception e) { logDebug("Could not read setup state for ${dni}: ${e.message}") }
     if(setUp) { return }
-    logInfo("Queuing startup for ${dni}; it is in the Sonos topology but has not been set up since it loaded")
+    logDebug("Queuing startup for ${dni}; it is in the Sonos topology but has not been set up since it loaded")
     enqueuePlayerStartupRequest(dni, 'zgtArrival')
   }
 }
@@ -8873,7 +8902,7 @@ Map unmuteRestoreDecision(String dni, String playerId, Map reading) {
   if(knownVolume != null && knownVolume > 0) { return [:] }
   Integer level = (Integer)withMemoryMap(UNMUTE_RESTORE_LEVELS_MEMORY_KEY) { Map<String, Object> levels -> levels[dni] as Integer }
   if(level == null) {
-    logWarn("Skipping AirPlay unmute volume restore for ${dni} because no saved volume is known")
+    logDebug("Skipping AirPlay unmute volume restore for ${dni} because no saved volume is known")
     return [:]
   }
   return [level: level]
@@ -9684,7 +9713,7 @@ void finishGroupOperation(Map operation, String status, String errorCode = null,
 }
 
 void completeGroupOperation(Map operation) {
-  logInfo("Group operation ${operation.operationId} completed successfully")
+  logDebug("Group operation ${operation.operationId} completed successfully")
   finishGroupOperation(operation, 'SUCCEEDED')
 }
 
@@ -9722,7 +9751,7 @@ void deferGroupPlayerCommand(Map request) {
     }
     deferred.add(request)
     atomicState[DEFERRED_PLAYER_COMMANDS_STATE_KEY] = deferred
-    logInfo("Deferring player command ${request.command} from ${request.playerDni} until the active group operation completes")
+    logDebug("Deferring player command ${request.command} from ${request.playerDni} until the active group operation completes")
   }
 }
 
@@ -10376,7 +10405,7 @@ void drainGroupStateUpdates() {
       Map<String, Object> attributes = pending[groupDni]
       ChildDeviceWrapper groupDevice = getChildDevice(groupDni)
       if(groupDevice == null) {
-        logWarn("drainGroupStateUpdates: no group device found for DNI ${groupDni}")
+        logDebug("drainGroupStateUpdates: no group device found for DNI ${groupDni}")
         return
       }
       // The queue holds the latest calculation; send a volume or mute value only when the device does not hold it already.
@@ -10425,8 +10454,8 @@ void deliverGroupAttributes(ChildDeviceWrapper groupDevice, Map<String, Object> 
 // Version Checking for Installed Files
 // =============================================================================
 void checkInstalledVersions() {
-  if(state.versionCheckJob instanceof Map) { logInfo('Version check already in progress'); return }
-  logInfo('Checking versions of all installed files...')
+  if(state.versionCheckJob instanceof Map) { logDebug('Version check already in progress'); return }
+  logDebug('Checking versions of all installed files...')
   state.lastVersionCheck = now()
   state.versionMismatches = []
   state.installedVersions = []
@@ -10555,13 +10584,13 @@ void versionCheckRecordArtifact(Map artifact, String installedVersion, String er
 
 void versionCheckFinish(Map job) {
   if(state.versionCheckJob instanceof Map && state.versionCheckJob.id == job.id) { state.remove('versionCheckJob') }
-  if(state.versionMismatches?.size() > 0) { logInfo("Found ${state.versionMismatches.size()} version mismatch(es)") }
+  if(state.versionMismatches?.size() > 0) { logDebug("Found ${state.versionMismatches.size()} version mismatch(es)") }
   else { logInfo('All installed files are up to date') }
 }
 
 void cleanupDuplicates() {
   if(state.maintenanceJob instanceof Map) { logWarn('A maintenance operation is already in progress'); return }
-  logInfo("Checking for duplicate apps and drivers...")
+  logDebug("Checking for duplicate apps and drivers...")
   clearHubCookie()
   Map job = [id:UUID.randomUUID().toString(), op:'cleanupDuplicates', errors:[], appsRemoved:0, driversRemoved:0,
     appDeletes:[], driverDeletes:[]]
@@ -10709,7 +10738,7 @@ void executeLocalControlRetry(Map retryRequest) {
   Map callbackRetryData = new LinkedHashMap(retryRequest)
   callbackRetryData.params = params
   Map callbackData = [(LOCAL_CONTROL_RETRY_DATA_KEY): callbackRetryData]
-  logInfo("Retrying local control ${retryRequest.method} request=${retryRequest.requestId} attempt=${retryRequest.attempt} attemptId=${retryRequest.attemptId} uri=${params.uri}")
+  logDebug("Retrying local control ${retryRequest.method} request=${retryRequest.requestId} attempt=${retryRequest.attempt} attemptId=${retryRequest.attemptId} uri=${params.uri}")
 
   if(retryRequest.method == 'GET') {
     asynchttpGet(retryRequest.callbackMethod as String, params, callbackData)
@@ -10916,7 +10945,7 @@ Integer compareVersions(String version1, String version2) {
 void installUpdate() {
   if(state.maintenanceJob instanceof Map) { logWarn('A maintenance operation is already in progress'); return }
   if(!state.updateAvailable || !state.latestManifest) {
-    logError('No update available to install')
+    logWarn('No update available to install')
     return
   }
   Map job = [id: UUID.randomUUID().toString(), op:'installUpdate', version: state.latestVersion,
@@ -11291,7 +11320,7 @@ void scheduleAutoInstall() {
 
 void performScheduledInstall() {
   if(!state.updateAvailable) {
-    logInfo("Scheduled install called but no update available")
+    logDebug("Scheduled install called but no update available")
     return
   }
 

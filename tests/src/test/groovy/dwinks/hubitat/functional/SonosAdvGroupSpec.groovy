@@ -184,6 +184,23 @@ class SonosAdvGroupSpec extends Specification {
     driver.parent.requests[0].sequence == 1
   }
 
+  def "off() carries the stop-coordinator option, defaulting to off"() {
+    when:
+    driver.off()
+
+    then:
+    driver.parent.requests[0].command == 'off'
+    driver.parent.requests[0].args.stopCoordinatorOnOff == false
+
+    when:
+    driver.settings.stopCoordinatorOnOff = true
+    driver.parent.requests.clear()
+    driver.off()
+
+    then:
+    driver.parent.requests[0].args.stopCoordinatorOnOff == true
+  }
+
   def "group commands reach the parent in call order"() {
     given:
     driver.parent = new SonosGroupParentDouble()

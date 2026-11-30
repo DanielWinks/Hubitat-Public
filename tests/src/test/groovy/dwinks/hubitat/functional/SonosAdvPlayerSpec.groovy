@@ -1295,6 +1295,20 @@ class SonosAdvPlayerSpec extends Specification {
     driver.isZgtElectionEligible()
   }
 
+  def "a battery player may ask for ZGT but a player with unknown power source may not"() {
+    when:
+    driver.device.dataValues.hasBattery = 'true'
+
+    then:
+    driver.isZgtElectionEligible()
+
+    when:
+    driver.device.dataValues.remove('hasBattery')
+
+    then:
+    !driver.isZgtElectionEligible()
+  }
+
   def "AVTransport and HTControl UPnP report home theater source and input connection"() {
     given:
     String metadata = '<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"><item><dc:title>RINCON_TEST</dc:title><upnp:class>object.item.audioItem.linein.homeTheater</upnp:class></item></DIDL-Lite>'
