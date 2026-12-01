@@ -11,3 +11,4 @@ scripts/hubitat_publish.log
 __pycache__
 .opencode/*
 !.opencode/agents
+!.opencode/skills
