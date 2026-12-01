@@ -234,13 +234,9 @@ jobs:
           PY
 
   test:
-    name: Spock Tests (${{ matrix.spec }})
+    name: Spock Tests
     needs: [select-tests, lint]
     if: always() && needs.select-tests.outputs.has_tests == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        spec: ${{ fromJSON(needs.select-tests.outputs.test_classes) }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -255,21 +251,26 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          # Parallel spec jobs share the same Gradle cache scope. Let the lint
-          # job update it and keep matrix jobs from racing to save entries.
+          # The lint job resolves test runtime dependencies first. Keep this
+          # job read-only so it can reuse that cache without competing writes.
           cache-read-only: true
 
       - name: Run selected tests
         working-directory: tests
         env:
-          TEST_SPEC: ${{ matrix.spec }}
+          TEST_SPECS: ${{ join(fromJSON(needs.select-tests.outputs.test_classes), ' ') }}
         run: |
-          ./gradlew test --no-daemon --tests "$TEST_SPEC"
+          read -r -a test_specs <<< "$TEST_SPECS"
+          test_filters=()
+          for test_spec in "${test_specs[@]}"; do
+            test_filters+=(--tests "$test_spec")
+          done
+          ./gradlew test --no-daemon "${test_filters[@]}"
 
       - name: Upload test report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: spock-test-report-${{ matrix.spec }}
+          name: spock-test-report
           path: tests/build/reports/tests/test/
           if-no-files-found: ignore
