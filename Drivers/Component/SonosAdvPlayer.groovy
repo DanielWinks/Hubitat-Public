@@ -3103,6 +3103,7 @@ void planGroupAnnouncementPlaybackRestore(Map plan, String correlationId) {
       ? (Map)runtimeState.groupAnnouncementStream : null
   Boolean matchingAnnouncement = announcement?.correlationId?.toString() == correlationId
   Boolean matchingSnapshot = snapshot?.correlationId?.toString() == correlationId
+  logDebug("Group announcement restore requested correlation=${correlationId}, matchingSnapshot=${matchingSnapshot}, matchingAnnouncement=${matchingAnnouncement}, restoreInFlight=${runtimeState.announcementPlaybackRestore?.correlationId}")
   if(!matchingSnapshot && (!matchingAnnouncement || snapshot != null)) {
     planAnnouncementLog(plan, 'debug', "No matching playback snapshot to restore for ${correlationId}".toString())
     ((List)plan.progress) << [correlationId: correlationId, phase: 'PLAYBACK_RESTORED', details: [restored: false]]
@@ -3167,7 +3168,11 @@ void retryAnnouncementPlaybackUri(Map data = null) {
   synchronized(announcementLock()) {
     String correlationId = data?.correlationId?.toString()
     Map active = getCurrentAnnouncementRestore(correlationId, 'uri-retry')
-    if(active == null || active.attempt != data?.attempt) { return }
+    if(active == null || active.attempt != data?.attempt) {
+      // A dropped callback never reports PLAYBACK_RESTORED, and the parent group queue has no watchdog for it.
+      logDebug("Ignoring announcement restore callback correlation=${correlationId}, stage=${data?.stage}, callbackAttempt=${data?.attempt}, activeAttempt=${active?.attempt}, restoreActive=${active != null}")
+      return
+    }
     Map snapshot = active.snapshot as Map
     String source = device.currentValue('audioSource')?.toString()
     if(source && snapshot.announcementUri && source != snapshot.announcementUri &&
@@ -3206,7 +3211,11 @@ void announcementPlaybackUriRestored(AsyncResponse response, Map data = null) {
   synchronized(announcementLock()) {
     String correlationId = data?.correlationId?.toString()
     Map active = getCurrentAnnouncementRestore(correlationId, 'uri')
-    if(active == null || active.attempt != data?.attempt) { return }
+    if(active == null || active.attempt != data?.attempt) {
+      // A dropped callback never reports PLAYBACK_RESTORED, and the parent group queue has no watchdog for it.
+      logDebug("Ignoring announcement restore callback correlation=${correlationId}, stage=${data?.stage}, callbackAttempt=${data?.attempt}, activeAttempt=${active?.attempt}, restoreActive=${active != null}")
+      return
+    }
     Integer status = response?.status
     if(status != 200 || response.hasError()) {
       active.status = status
@@ -3263,7 +3272,11 @@ void announcementPlaybackSeekRestored(AsyncResponse response, Map data = null) {
     String stage = data?.stage?.toString()
     if(!(stage in ['track', 'position'])) { return }
     Map active = getCurrentAnnouncementRestore(correlationId, stage)
-    if(active == null || active.attempt != data?.attempt) { return }
+    if(active == null || active.attempt != data?.attempt) {
+      // A dropped callback never reports PLAYBACK_RESTORED, and the parent group queue has no watchdog for it.
+      logDebug("Ignoring announcement restore callback correlation=${correlationId}, stage=${data?.stage}, callbackAttempt=${data?.attempt}, activeAttempt=${active?.attempt}, restoreActive=${active != null}")
+      return
+    }
     if(response?.status != 200 || response.hasError()) {
       active.stepFailure = [stage: data?.stage, status: response?.status, reason: "${data?.stage}-restore-failed-${response?.status}".toString()]
       planAnnouncementLog(plan, 'warn', "Could not restore ${data?.stage} for announcement ${correlationId}: status=${response?.status}".toString())
@@ -3300,7 +3313,11 @@ void announcementPlaybackPlayModeRestored(AsyncResponse response, Map data = nul
   synchronized(announcementLock()) {
     String correlationId = data?.correlationId?.toString()
     Map active = getCurrentAnnouncementRestore(correlationId, 'play-mode')
-    if(active == null || active.attempt != data?.attempt) { return }
+    if(active == null || active.attempt != data?.attempt) {
+      // A dropped callback never reports PLAYBACK_RESTORED, and the parent group queue has no watchdog for it.
+      logDebug("Ignoring announcement restore callback correlation=${correlationId}, stage=${data?.stage}, callbackAttempt=${data?.attempt}, activeAttempt=${active?.attempt}, restoreActive=${active != null}")
+      return
+    }
     Boolean success = response?.status == 200 && response.hasError() == false
     if(!success) {
       active.stepFailure = active.stepFailure ?: [stage: 'play-mode', status: response?.status, reason: "play-mode-restore-failed-${response?.status}".toString()]
@@ -3343,7 +3360,11 @@ void announcementPlaybackTransportRestored(AsyncResponse response, Map data = nu
   synchronized(announcementLock()) {
     String correlationId = data?.correlationId?.toString()
     Map active = getCurrentAnnouncementRestore(correlationId, 'transport')
-    if(active == null || active.attempt != data?.attempt) { return }
+    if(active == null || active.attempt != data?.attempt) {
+      // A dropped callback never reports PLAYBACK_RESTORED, and the parent group queue has no watchdog for it.
+      logDebug("Ignoring announcement restore callback correlation=${correlationId}, stage=${data?.stage}, callbackAttempt=${data?.attempt}, activeAttempt=${active?.attempt}, restoreActive=${active != null}")
+      return
+    }
     Boolean success = response?.status == 200 && response.hasError() == false
     if(!success) { active.status = response?.status }
     planCompleteAnnouncementRestore(plan, correlationId, success,
@@ -4190,6 +4211,8 @@ void syncRcControlChildren(Map values) {
 
 @CompileStatic
 void componentOn(DeviceWrapper child) {
+  // Logged before the .toString() so a missing 'command' data value is visible even if the next line throws.
+  logTrace("componentOn child=${child}, dni=${child.getDeviceNetworkId()}, commandData=${child.getDataValue('command')}")
   String command = child.getDataValue('command').toString()
   if(command == null) {command = getChildCommandFromDNI(child) }
   logDebug("Child: ${child} command: ${command}")
@@ -4222,6 +4245,7 @@ void componentOn(DeviceWrapper child) {
 void componentOff(DeviceWrapper child) {
   String command = child.getDataValue('command')
   if(command == null) {command = getChildCommandFromDNI(child) }
+  logTrace("componentOff child=${child}, dni=${child.getDeviceNetworkId()}, commandData=${child.getDataValue('command')}, resolved=${command}")
   switch(command) {
     case 'Crossfade':
       disableCrossfade()
@@ -4965,8 +4989,11 @@ void sendAvtToParent(List<Map> events, Map matchKeys, Boolean rematch = false, M
   Map newKeys = matchKeys != null ? new LinkedHashMap(matchKeys) : [:]
   if(!newKeys.isEmpty()) {
     Map merged = runtimeState.avtMatchKeys instanceof Map ? new LinkedHashMap((Map)runtimeState.avtMatchKeys) : [:]
+    Long readAt = now()
     merged.putAll(newKeys)
     runtimeState.avtMatchKeys = merged
+    // Unlocked read-modify-write: a later line whose 'stored' lacks keys an overlapping earlier line added shows a lost update.
+    logDiagnostic("avtMatchKeys RMW added=${newKeys.keySet()}, stored=${merged.keySet()}, readAt=${readAt}, wroteAt=${now()}")
   }
   if((!newKeys.isEmpty() || rematch) && runtimeState.avtMatchKeys instanceof Map) {
     // A rematch follows a finished catalog browse, so it never starts another one.
@@ -5351,9 +5378,12 @@ Map<String, Object> recordTransportPlaybackSnapshot(Map<String, Object> delta) {
   Map<String, Object> merged = runtimeState.lastTransportPlaybackSnapshot instanceof Map
       ? new LinkedHashMap<String, Object>((Map<String, Object>)runtimeState.lastTransportPlaybackSnapshot) : [:]
   if(delta.isEmpty()) { return merged }
+  Long readAt = now()
   merged.putAll(delta)
   merged.observedAt = now()
   runtimeState.lastTransportPlaybackSnapshot = merged
+  // Unlocked read-modify-write: a later line whose 'stored' lacks fields an overlapping earlier line added shows a lost update.
+  logDiagnostic("lastTransportPlaybackSnapshot RMW delta=${delta.keySet()}, stored=${merged.keySet()}, readAt=${readAt}, wroteAt=${now()}")
   return new LinkedHashMap<String, Object>(merged)
 }
 
@@ -7986,13 +8016,17 @@ String selectRandomAvailableId(List<String> ids) {
 void queueRandomMediaLoad(String type) {
   List<String> pending = (List<String>)runtimeState.get('pendingRandomMediaLoads')
   if(pending == null) { pending = [] }
+  Integer before = pending.size()
   pending.add(type)
   runtimeState.pendingRandomMediaLoads = pending
+  // The list is shared and mutated in place without a lock; sizes that do not add up across lines show a lost or racing update.
+  logDiagnostic("pendingRandomMediaLoads queued type=${type}, sizeBefore=${before}, sizeAfter=${pending.size()}, contents=${pending}")
 }
 
 void completePendingRandomMediaLoads(String type) {
   List<String> pending = (List<String>)runtimeState.get('pendingRandomMediaLoads')
   if(pending == null || !pending.contains(type)) { return }
+  logDiagnostic("pendingRandomMediaLoads completing type=${type}, contents=${pending}")
   List<String> remaining = []
   pending.each { String pendingType ->
     if(pendingType == type) {
@@ -8908,6 +8942,10 @@ Boolean cacheUpnpFavorites(List<Map> favorites, Long generation, String requestI
       String onclick = buildHubitatRunMethodOnclick(device.getIdAsLong(), 'loadFavorite', [favoriteId])
       String name = StringEscapeUtils.escapeHtml4(favorite?.name?.toString() ?: "Favorite ${favoriteId}")
       String image = favorite?.imageUrl?.toString()
+      if(image && (image =~ /["'<>]/ || !(image.startsWith('http://') || image.startsWith('https://')))) {
+        // The URL goes into src="..." unescaped; a quote or angle bracket, or a non-http(s) scheme, can break the tile markup.
+        logDebug("Favorite ${favoriteId} imageUrl needs escaping or has an unexpected scheme: ${image}")
+      }
       html += "<div onclick=\"${onclick}\">${image ? '<img src=\"' + image + '\" width=\"120\" />' : ''}<span>Favorite #${favoriteId} ${name}</span></div>"
     }
   }

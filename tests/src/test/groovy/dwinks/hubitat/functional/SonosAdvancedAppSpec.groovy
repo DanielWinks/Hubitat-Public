@@ -3293,6 +3293,210 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.scheduled.any { List job -> job[1] == 'startNextGroupAnnouncementCallback' }
   }
 
+  def "a coordinator restore that never reports is released by the restore timeout"() {
+    given:
+    coordinator.metaClass.restoreGroupAnnouncementPlayback = { String correlationId -> }
+    appScript.appMemory()['groupAnnouncementQueues'] = ['GROUP-DNI': [
+      active: [correlationId: 'restore-me', mode: 'COORDINATOR_STREAM', coordinatorId: 'RINCON_COORD'],
+      pending: []]]
+    appScript.finishGroupAnnouncement('GROUP-DNI', 'restore-me', 'DONE')
+
+    expect:
+    appScript.scheduled.any { List job -> job[1] == 'groupAnnouncementRestoreTimeout' }
+    appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'].active.playbackRestorePending == true
+
+    when:
+    appScript.groupAnnouncementRestoreTimeout([groupDni: 'GROUP-DNI', correlationId: 'restore-me'])
+
+    then:
+    appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'].active == null
+    appScript.scheduled.any { List job -> job[1] == 'startNextGroupAnnouncementCallback' }
+  }
+
+  def "the restore timeout leaves a newer announcement and a completed restore alone"() {
+    given:
+    appScript.appMemory()['groupAnnouncementQueues'] = ['GROUP-DNI': [
+      active: [correlationId: 'newer', mode: 'COORDINATOR_STREAM', coordinatorId: 'RINCON_COORD'],
+      pending: []]]
+
+    when:
+    appScript.groupAnnouncementRestoreTimeout([groupDni: 'GROUP-DNI', correlationId: 'older'])
+    appScript.groupAnnouncementRestoreTimeout([groupDni: 'GROUP-DNI', correlationId: 'newer'])
+
+    then:
+    appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'].active.correlationId == 'newer'
+  }
+
+  def "an announcement that never reports completion is released by the watchdog"() {
+    given:
+    coordinator.metaClass.restoreGroupAnnouncementPlayback = { String correlationId -> }
+    appScript.appMemory()['groupAnnouncementQueues'] = ['GROUP-DNI': [
+      active: [correlationId: 'stuck', mode: 'COORDINATOR_STREAM', coordinatorId: 'RINCON_COORD'],
+      pending: []]]
+
+    when:
+    appScript.groupAnnouncementWatchdog([groupDni: 'GROUP-DNI', correlationId: 'stuck', seconds: 130])
+
+    then:
+    appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'].active.playbackRestorePending == true
+    appScript.scheduled.any { List job -> job[1] == 'groupAnnouncementRestoreTimeout' }
+  }
+
+  def "the watchdog releases a stuck audioClip announcement and starts the next one"() {
+    given:
+    appScript.appMemory()['groupAnnouncementQueues'] = ['GROUP-DNI': [
+      active: [correlationId: 'stuck-clip', mode: 'AUDIO_CLIP', coordinatorId: 'RINCON_COORD'],
+      pending: []]]
+
+    when:
+    appScript.groupAnnouncementWatchdog([groupDni: 'GROUP-DNI', correlationId: 'stuck-clip', seconds: 130])
+
+    then:
+    appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'].active == null
+    appScript.scheduled.any { List job -> job[1] == 'startNextGroupAnnouncementCallback' }
+  }
+
+  def "the watchdog retires a clip whose terminal status was dropped so the player queue moves on"() {
+    given:
+    appScript.appMemory()['groupAnnouncementQueues'] = ['GROUP-DNI': [
+      active: [correlationId: 'stuck-clip', mode: 'AUDIO_CLIP', coordinatorId: 'RINCON_COORD',
+        playerIds: ['RINCON_COORD']],
+      pending: []]]
+    appScript.appMemory()['audioClipQueuesByPlayer'] = ['RINCON_COORD': [
+      active: [name: 'clip-1', groupCorrelationId: 'stuck-clip', playerId: 'RINCON_COORD'],
+      regular: [[name: 'clip-2', playerId: 'RINCON_COORD']], high: []]]
+
+    when:
+    appScript.groupAnnouncementWatchdog([groupDni: 'GROUP-DNI', correlationId: 'stuck-clip', seconds: 130])
+
+    then:
+    appScript.appMemoryMap('audioClipQueuesByPlayer')['RINCON_COORD'].active == null
+    appScript.scheduled.any { List job -> job[1] == 'dispatchNextPlayerAudioClipCallback' }
+    appScript.scheduled.any { List job -> job[1] == 'completeGroupAnnouncementAfterAudioClipGrace' }
+  }
+
+  def "the watchdog releases the group even when the completion grace was already spent by a separate chime"() {
+    given:
+    appScript.appMemory()['groupAnnouncementQueues'] = ['GROUP-DNI': [
+      active: [correlationId: 'chimed', mode: 'AUDIO_CLIP', coordinatorId: 'RINCON_COORD',
+        playerIds: ['RINCON_COORD'], audioClipCompletionGraceStarted: true],
+      pending: []]]
+    appScript.appMemory()['audioClipQueuesByPlayer'] = ['RINCON_COORD': [
+      active: [name: 'tts-1', groupCorrelationId: 'chimed', playerId: 'RINCON_COORD'],
+      regular: [[name: 'next', playerId: 'RINCON_COORD']], high: []]]
+
+    when:
+    appScript.groupAnnouncementWatchdog([groupDni: 'GROUP-DNI', correlationId: 'chimed', seconds: 130])
+
+    then:
+    appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'].active == null
+    appScript.appMemoryMap('audioClipQueuesByPlayer')['RINCON_COORD'].active == null
+    appScript.scheduled.any { List job -> job[1] == 'startNextGroupAnnouncementCallback' }
+    appScript.scheduled.any { List job -> job[1] == 'dispatchNextPlayerAudioClipCallback' }
+  }
+
+  def "the watchdog retires a stuck chime and drops the announcement clips queued behind it"() {
+    given:
+    appScript.appMemory()['groupAnnouncementQueues'] = ['GROUP-DNI': [
+      active: [correlationId: 'chime-stuck', mode: 'AUDIO_CLIP', coordinatorId: 'RINCON_COORD',
+        playerIds: ['RINCON_COORD']],
+      pending: []]]
+    appScript.appMemory()['audioClipQueuesByPlayer'] = ['RINCON_COORD': [
+      active: [name: 'chime-1', clipType: 'CHIME', groupCleanupId: 'chime-stuck', playerId: 'RINCON_COORD'],
+      regular: [[name: 'tts-1', groupCorrelationId: 'chime-stuck', playerId: 'RINCON_COORD'],
+        [name: 'unrelated', playerId: 'RINCON_COORD']], high: []]]
+
+    when:
+    appScript.groupAnnouncementWatchdog([groupDni: 'GROUP-DNI', correlationId: 'chime-stuck', seconds: 130])
+
+    then:
+    appScript.appMemoryMap('audioClipQueuesByPlayer')['RINCON_COORD'].active == null
+    appScript.appMemoryMap('audioClipQueuesByPlayer')['RINCON_COORD'].regular*.name == ['unrelated']
+    appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'].active == null
+  }
+
+  def "the watchdog drops a timed-out clip suspended behind a high-priority clip so it is not replayed"() {
+    given:
+    appScript.appMemory()['groupAnnouncementQueues'] = ['GROUP-DNI': [
+      active: [correlationId: 'preempted', mode: 'AUDIO_CLIP', coordinatorId: 'RINCON_COORD',
+        playerIds: ['RINCON_COORD']],
+      pending: []]]
+    appScript.appMemory()['audioClipQueuesByPlayer'] = ['RINCON_COORD': [
+      active: [name: 'high-1', priority: 'HIGH', playerId: 'RINCON_COORD'],
+      suspended: [name: 'regular-1', groupCorrelationId: 'preempted', playerId: 'RINCON_COORD'],
+      regular: [], high: []]]
+
+    when:
+    appScript.groupAnnouncementWatchdog([groupDni: 'GROUP-DNI', correlationId: 'preempted', seconds: 130])
+    appScript.completePlayerAudioClip('RINCON_COORD', [name: 'high-1', priority: 'HIGH'], 'DONE')
+
+    then:
+    appScript.appMemoryMap('audioClipQueuesByPlayer')['RINCON_COORD'].regular.isEmpty()
+    appScript.appMemoryMap('audioClipQueuesByPlayer')['RINCON_COORD'].suspended == null
+  }
+
+  def "a separate chime does not spend the completion grace the TTS phase needs"() {
+    given:
+    appScript.appMemory()['groupAnnouncementQueues'] = ['GROUP-DNI': [
+      active: [correlationId: 'cx', mode: 'AUDIO_CLIP', coordinatorId: 'RINCON_COORD', playerIds: ['RINCON_COORD'],
+        chimePhase: true, audioClipCompletionGraceStarted: true, playerStatuses: ['RINCON_COORD': 'DONE']],
+      pending: []]]
+
+    when: 'the chime phase ends'
+    appScript.completeGroupAnnouncementAfterAudioClipGrace([groupDni: 'GROUP-DNI', correlationId: 'cx'])
+
+    then:
+    appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'].active.audioClipCompletionGraceStarted != true
+    appScript.scheduled.any { List job -> job[1] == 'releaseGroupAnnouncementTTSAfterChime' }
+
+    when: 'a chime from another player finishes after the TTS phase began'
+    appScript.scheduled.clear()
+    appScript.handleGroupAnnouncementProgress(coordinator, [groupDni: 'GROUP-DNI', correlationId: 'cx',
+      playerId: 'RINCON_FOLLOW', clipType: 'CHIME', phase: 'DONE'])
+
+    then: 'it does not count toward the TTS completion'
+    !appScript.scheduled.any { List job -> job[1] == 'completeGroupAnnouncementAfterAudioClipGrace' }
+
+    when: 'the TTS clip then finishes'
+    appScript.handleGroupAnnouncementProgress(coordinator, [groupDni: 'GROUP-DNI', correlationId: 'cx',
+      playerId: 'RINCON_COORD', phase: 'DONE'])
+
+    then: 'its completion starts the grace that advances the queue'
+    appScript.scheduled.any { List job -> job[1] == 'completeGroupAnnouncementAfterAudioClipGrace' }
+
+    when:
+    appScript.completeGroupAnnouncementAfterAudioClipGrace([groupDni: 'GROUP-DNI', correlationId: 'cx'])
+
+    then:
+    appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'].active == null
+    appScript.scheduled.any { List job -> job[1] == 'startNextGroupAnnouncementCallback' }
+  }
+
+  def "the watchdog ignores a finished, replaced or restoring announcement"() {
+    given:
+    appScript.appMemory()['groupAnnouncementQueues'] = ['GROUP-DNI': [
+      active: [correlationId: 'restoring', mode: 'COORDINATOR_STREAM', coordinatorId: 'RINCON_COORD',
+        playbackRestorePending: true],
+      pending: []]]
+
+    when:
+    appScript.groupAnnouncementWatchdog([groupDni: 'GROUP-DNI', correlationId: 'older', seconds: 130])
+    appScript.groupAnnouncementWatchdog([groupDni: 'GROUP-DNI', correlationId: 'restoring', seconds: 130])
+
+    then:
+    appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'].active.correlationId == 'restoring'
+    !appScript.scheduled.any { List job -> job[1] == 'startNextGroupAnnouncementCallback' }
+  }
+
+  def "a started announcement schedules a watchdog sized from its duration"() {
+    when:
+    appScript.scheduleGroupAnnouncementWatchdog('GROUP-DNI', [correlationId: 'timed', duration: 20])
+    appScript.scheduleGroupAnnouncementWatchdog('GROUP-DNI', [correlationId: 'unknown', duration: 0])
+
+    then:
+    appScript.scheduled.findAll { List job -> job[1] == 'groupAnnouncementWatchdog' }*.getAt(0) == [110, 3600]
+  }
+
   def "Line-In source resolution prefers exact names, rejects ambiguous partial names and ignores non-player devices"() {
     given:
     coordinator.dataValues.capabilities = 'LINE_IN'

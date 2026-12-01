@@ -143,8 +143,12 @@ void applyStateBatch(String jsonAttributes) {
     Map previous = pending[name] instanceof Map ? pending[name] : lastSent[name]
     if(name && event.value != null && (!previous || previous.value != event.value || previous.unit != event.unit)) {
       pending[name] = event
+    } else if(name && event.value != null) {
+      // Only a cacheSource=lastSent line whose value differs from the live attribute proves the last-sent cache is stale; a pending duplicate has not been flushed yet.
+      logDiagnostic("Batch suppressed ${name}=${event.value}; cacheSource=${pending[name] instanceof Map ? 'pending' : 'lastSent'}, cached=${previous?.value}, liveAttribute=${device.currentValue(name)}")
     }
   }
+  logDiagnostic("applyStateBatch received=${attributes.keySet()}, pendingAfter=${pending.keySet()}, scheduled=${state[BATCH_EVENTS_SCHEDULED_KEY]}")
   if(!pending.isEmpty()) {
     state[PENDING_BATCH_EVENTS_KEY] = pending
     schedulePendingBatchEvents()

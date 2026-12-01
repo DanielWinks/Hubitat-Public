@@ -63,6 +63,41 @@
       "path": "Drivers/Component/HumidityStatistics.groovy",
       "namespace": "dwinks",
       "name": "Humidity Statistics"
+    },
+    {
+      "key": "driver-drivers-component-sonosadvalarmmanager-groovy-609a0c3b",
+      "kind": "driver",
+      "path": "Drivers/Component/SonosAdvAlarmManager.groovy",
+      "namespace": "dwinks",
+      "name": "Sonos Advanced Alarm Manager"
+    },
+    {
+      "key": "driver-drivers-component-sonosadvalarmswitch-groovy-0209cb73",
+      "kind": "driver",
+      "path": "Drivers/Component/SonosAdvAlarmSwitch.groovy",
+      "namespace": "dwinks",
+      "name": "Sonos Advanced Alarm Switch"
+    },
+    {
+      "key": "driver-drivers-component-sonosadvbatterystats-groovy-b31915b5",
+      "kind": "driver",
+      "path": "Drivers/Component/SonosAdvBatteryStats.groovy",
+      "namespace": "dwinks",
+      "name": "Sonos Advanced Battery Status"
+    },
+    {
+      "key": "driver-drivers-component-sonosadvqueue-groovy-6bd46445",
+      "kind": "driver",
+      "path": "Drivers/Component/SonosAdvQueue.groovy",
+      "namespace": "dwinks",
+      "name": "Sonos Advanced Queue"
+    },
+    {
+      "key": "driver-drivers-component-sonosadvsleeptimer-groovy-db467a85",
+      "kind": "driver",
+      "path": "Drivers/Component/SonosAdvSleepTimer.groovy",
+      "namespace": "dwinks",
+      "name": "Sonos Advanced Sleep Timer"
     }
   ]
 }

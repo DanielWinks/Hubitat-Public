@@ -1878,6 +1878,7 @@ List<Map> buildNewUiSpeakerRows() {
       }
     }
   }
+  logDebug("Speaker table rows built: installed=${installed.size()}, persistedDiscoveredPrimaries=${discoveredSonoses.size()}, persistedDiscoveredSecondaries=${discoveredSonosSecondaries.size()}, rows=${rows.size()}, addable=${rows.values().count { Map row -> row.created != true }}")
   return new ArrayList<Map>(rows.values()).sort { Map left, Map right ->
     left.name.toString().compareToIgnoreCase(right.name.toString())
   }
@@ -2494,6 +2495,9 @@ Map<String, Integer> applyTopologyPlayers(List<Map<String, Object>> members) {
     logInfo("Discovered Sonos device: ${name} at ${player.ip}")
   }
   persistDiscoveredSonosSecondaries()
+  // Primaries are mutated in place in state with no reassignment. Compare this line (same execution) with the
+  // "persisted" lines logged from the later table-build and found-event executions to prove or disprove persistence.
+  logDebug("Topology applied: primaries=${primaries}, secondaries=${secondaries}, inMemoryPrimaryKeys=${discoveredSonoses.keySet()}, inMemorySecondaryKeys=${discoveredSonosSecondaries.keySet()}")
   return [primaries: primaries, secondaries: secondaries]
 }
 
@@ -2630,6 +2634,7 @@ String getFoundSonoses() {
 
 void sendFoundSonosEvents(Map data = [:]) {
   if(data?.sessionId && data.sessionId.toString() != atomicState.discoverySessionId?.toString()) { return }
+  logDebug("Persisted discovery state read in a later execution: primaryKeys=${discoveredSonoses.keySet()}, secondaryKeys=${discoveredSonosSecondaries.keySet()}, running=${atomicState[DISCOVERY_RUNNING_KEY]}")
   if(atomicState[DISCOVERY_RUNNING_KEY] == true) {
     app.sendEvent(name: 'sonosDiscoveredCount', value: "Found Devices (${discoveredSonoses.size()} primary, ${discoveredSonosSecondaries.size()} secondary): " )
     app.sendEvent(name: 'sonosDiscovered', value: getFoundSonoses())

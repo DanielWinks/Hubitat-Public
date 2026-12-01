@@ -99,6 +99,7 @@ void setLoggingOverride(Map override) {
 metadata {
   definition(
     name: 'Sonos Advanced Alarm Manager',
+    version: '0.19.5',
     namespace: 'dwinks',
     author: 'Daniel Winks',
     component: true,
@@ -168,6 +169,7 @@ void sendParentAppRequest(String action, Map args = [:]) {
   Map payload = [version: 1, channel: 'alarmManager', action: action,
     sourceDni: device.getDeviceNetworkId(), householdId: device.getDataValue('householdId')?.toString(),
     requestId: UUID.randomUUID().toString(), args: args ?: [:]]
+  logDiagnostic("Emitting ${SONOS_ALARM_REQUEST_ATTRIBUTE} event action=${action}, requestId=${payload.requestId}")
   sendEvent(name: SONOS_ALARM_REQUEST_ATTRIBUTE, value: JsonOutput.toJson(payload), isStateChange: true)
 }
 

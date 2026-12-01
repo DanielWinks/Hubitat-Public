@@ -421,6 +421,12 @@ preferences {
 // Volume recalculation requests merge into one pending request per burst.
 @Field static final String PENDING_VOLUME_RECALC_MEMORY_KEY = 'pendingVolumeRecalculation'
 @Field static final String PLAYER_STARTUP_SESSION_MEMORY_KEY = 'playerStartupSession'
+// The player's restore flow (SOAP calls at 5 s timeout, two URI retries, seek and play steps) ends well inside this.
+@Field static final Integer GROUP_ANNOUNCEMENT_RESTORE_TIMEOUT_SECONDS = 60
+// The margin covers a chime phase and synchronized release on top of the announced duration. An unknown (0) duration
+// gets an hour so long streams such as generated news podcasts finish; it only bounds an otherwise endless wait.
+@Field static final Integer GROUP_ANNOUNCEMENT_WATCHDOG_MARGIN_SECONDS = 90
+@Field static final Integer GROUP_ANNOUNCEMENT_WATCHDOG_UNKNOWN_DURATION_SECONDS = 3600
 @Field static final Long VOLUME_RECALC_COALESCE_MS = 500L
 @Field static final Long VOLUME_RECALC_JOB_STALE_MS = 10000L
 @Field static final Long STARTUP_LOW_LAG_THRESHOLD_MS = 250L
@@ -3614,11 +3620,14 @@ void updateAlarmClockHouseholdState(String householdId, Map<String, Object> chan
   if(!householdId) { return }
   Map all = state[ALARM_CLOCK_STATE_KEY] instanceof Map ? new LinkedHashMap((Map)state[ALARM_CLOCK_STATE_KEY]) : [:]
   Map<String, Object> household = getAlarmClockHouseholdState(householdId)
+  Long readAt = now()
   changes.each { String key, Object value ->
     if(value == null) { household.remove(key) } else { household[key] = value }
   }
   all[householdId] = household
   state[ALARM_CLOCK_STATE_KEY] = all
+  // Overlapping executions that read before either write lands lose one update; the read/write stamps expose that overlap.
+  logDiagnostic("AlarmClock household ${householdId} state RMW: changed=${changes.keySet()}, requestedVersion=${household.requestedVersion}, lastFetchedVersion=${household.lastFetchedVersion}, readAt=${readAt}, wroteAt=${now()}")
 }
 
 /**
@@ -5339,9 +5348,13 @@ void alarmRequestHandler(Event event) {
     logWarn("Ignoring malformed alarm child request: ${e.message}")
     return
   }
-  if(!(request instanceof Map) || !request.requestId) { return }
+  if(!(request instanceof Map) || !request.requestId) {
+    logTrace("Ignoring alarm child event without a request id: name=${event?.name}")
+    return
+  }
   String sourceDni = request.sourceDni?.toString()
   ChildDeviceWrapper source = sourceDni ? getChildDevice(sourceDni) : null
+  logTrace("Alarm child request received via ${event?.name} event: channel=${request.channel}, action=${request.action}, requestId=${request.requestId}, sourceDni=${sourceDni}, sourceOwned=${source != null}")
   if(source == null) { return }
 
   Map args = request.args instanceof Map ? (Map)request.args : [:]
@@ -6141,7 +6154,7 @@ void completePlayerAudioClip(String playerId, Map completed, String phase) {
       candidate.getDataValue('id')?.toString() == playerId
     }
     handleGroupAnnouncementProgress(player, [correlationId: completed.groupCorrelationId, playerId: playerId,
-      phase: phase == 'FAILED' || phase == 'TIMEOUT' ? 'FAILED' : phase])
+      clipType: completed.clipType, phase: phase == 'FAILED' || phase == 'TIMEOUT' ? 'FAILED' : phase])
   }
   runInMillis(1, 'dispatchNextPlayerAudioClipCallback', [data: [playerId: playerId], overwrite: false])
 }
@@ -6256,6 +6269,7 @@ void enqueueGroupAnnouncement(ChildDeviceWrapper groupDevice, ChildDeviceWrapper
           queue.priorityActive = item
           queues[groupDni] = queue
           saveAppMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY, queues)
+          scheduleGroupAnnouncementWatchdog(groupDni, item)
           dispatchGroupAnnouncementClip(item, players, true)
           return
         }
@@ -6296,7 +6310,15 @@ void startNextGroupAnnouncement(String groupDni) {
   synchronized(appLock('work')) {
     Map<String, Map> queues = appMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY)
     Map queue = queues[groupDni] instanceof Map ? (Map)queues[groupDni] : null
-    if(queue == null || queue.active instanceof Map || queue.priorityActive instanceof Map) { return }
+    if(queue == null || queue.active instanceof Map || queue.priorityActive instanceof Map) {
+      // No watchdog clears queue.active; a long age here with pending items proves a stuck announcement.
+      Map blocking = queue?.active instanceof Map ? (Map)queue.active : (queue?.priorityActive instanceof Map ? (Map)queue.priorityActive : null)
+      if(blocking != null) {
+        Long submittedAt = blocking.submittedAt instanceof Number ? ((Number)blocking.submittedAt).longValue() : null
+        logTrace("Group announcement queue ${groupDni} blocked by active ${blocking.correlationId}: mode=${blocking.mode}, restorePending=${blocking.playbackRestorePending == true}, ageMs=${submittedAt != null ? now() - submittedAt : 'unknown'}, pending=${queue.pending instanceof List ? ((List)queue.pending).size() : 0}")
+      }
+      return
+    }
     if(getActiveGroupOperation() != null) {
       logDebug("Deferring queued announcement for ${groupDni} while a Sonos group operation is active")
       runIn(2, 'startNextGroupAnnouncementCallback', [data: [groupDni: groupDni], overwrite: true])
@@ -6326,6 +6348,7 @@ void startNextGroupAnnouncement(String groupDni) {
     queue.pending = pending
     queues[groupDni] = queue
     saveAppMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY, queues)
+    scheduleGroupAnnouncementWatchdog(groupDni, item)
 
     Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
     ChildDeviceWrapper coordinator = rinconMap[item.coordinatorId?.toString()]
@@ -6496,7 +6519,7 @@ void dispatchGroupAnnouncementClip(Map item, List<ChildDeviceWrapper> players, B
     String playerId = player.getDataValue('id')?.toString()
     if(chimeBeforeTTS) {
       queuedItems.add([correlationId: UUID.randomUUID().toString(),
-        groupCorrelationId: separateChime ? correlationId : null, playerId: playerId,
+        groupCorrelationId: separateChime ? correlationId : null, groupCleanupId: correlationId, playerId: playerId,
         uri: null, volume: toBigDecimal(item.volume), duration: 8,
         priority: highPriority ? 'HIGH' : 'REGULAR', clipType: 'CHIME',
         origin: 'group-chime', submittedAt: now()])
@@ -6559,6 +6582,11 @@ void handleGroupAnnouncementProgress(ChildDeviceWrapper player, Map payload) {
       completeGroupAnnouncementPlaybackRestore(groupDni, correlationId, payload)
       return
     }
+    if(payload.clipType == 'CHIME' && active.chimePhase != true) {
+      // A chime that finishes after the TTS phase began must not count toward the TTS completion.
+      logDebug("Ignoring late chime ${phase} from ${playerId ?: 'unknown player'} for group announcement ${correlationId}")
+      return
+    }
     Map<String, String> statuses = active.playerStatuses instanceof Map ? (Map<String, String>)active.playerStatuses : [:]
     if(playerId) { statuses[playerId] = phase; active.playerStatuses = statuses }
     logDebug("Group announcement ${correlationId} callback from ${playerId ?: 'unknown player'}: ${phase}; observed=${statuses}")
@@ -6619,6 +6647,8 @@ void completeGroupAnnouncementAfterAudioClipGrace(Map data = null) {
         if(status == 'DISMISSED') { ttsStatuses[id] = 'DISMISSED' }
       }
       active.chimePhase = false
+      // The chime spent the one-shot completion grace; the TTS phase needs its own or its completion is never acted on.
+      active.remove('audioClipCompletionGraceStarted')
       active.waitingForSynchronizedTTSRelease = true
       active.playerStatuses = ttsStatuses
       queues[groupDni] = queue
@@ -6707,12 +6737,98 @@ void finishGroupAnnouncement(String groupDni, String correlationId, String reaso
     }
   }
   if(restoreTarget != null) {
+    // The player reports PLAYBACK_RESTORED when its restore flow ends. If that callback is dropped, this releases the queue.
+    runIn(GROUP_ANNOUNCEMENT_RESTORE_TIMEOUT_SECONDS, 'groupAnnouncementRestoreTimeout', [overwrite: false,
+      data: [groupDni: groupDni, correlationId: correlationId]])
     try {
       restoreTarget.restoreGroupAnnouncementPlayback(correlationId)
     } catch(Exception e) {
       logWarn("Coordinator playback restore for ${correlationId} failed: ${e.message}")
       completeGroupAnnouncementPlaybackRestore(groupDni, correlationId, [restored: false, skipped: 'restore-call-failed'])
     }
+  }
+}
+
+/**
+ * An announcement that never reports a terminal phase (DONE, FAILED, DISMISSED) would hold the group queue forever.
+ * The deadline is the announced duration plus a margin; an unknown duration gets a long fixed ceiling.
+ */
+void scheduleGroupAnnouncementWatchdog(String groupDni, Map item) {
+  String correlationId = item?.correlationId?.toString()
+  if(!groupDni || !correlationId) { return }
+  Integer duration = (item.duration ?: 0) as Integer
+  Integer seconds = duration > 0 ? duration + GROUP_ANNOUNCEMENT_WATCHDOG_MARGIN_SECONDS : GROUP_ANNOUNCEMENT_WATCHDOG_UNKNOWN_DURATION_SECONDS
+  runIn(seconds, 'groupAnnouncementWatchdog', [overwrite: false, data: [groupDni: groupDni, correlationId: correlationId, seconds: seconds]])
+}
+
+/** Release a group announcement that outlived its deadline without a terminal callback. */
+void groupAnnouncementWatchdog(Map data = null) {
+  String groupDni = data?.groupDni?.toString()
+  String correlationId = data?.correlationId?.toString()
+  if(!groupDni || !correlationId) { return }
+  Boolean finishActive = false
+  Map<String, Map> stuckClips = [:]
+  synchronized(appLock('work')) {
+    Map<String, Map> queues = appMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY)
+    Map queue = queues[groupDni] instanceof Map ? (Map)queues[groupDni] : null
+    Map priorityActive = queue?.priorityActive instanceof Map ? (Map)queue.priorityActive : null
+    Map active = queue?.active instanceof Map ? (Map)queue.active : null
+    Boolean sidecar = priorityActive?.correlationId?.toString() == correlationId
+    // A restore already under way has its own timeout.
+    if(!sidecar && (active?.correlationId?.toString() != correlationId || active.playbackRestorePending == true)) { return }
+    logWarn("Group announcement ${correlationId} reported no completion within ${data?.seconds}s; releasing ${sidecar ? 'its high priority clip' : 'the group announcement queue'} for ${groupDni}")
+    // A clip whose terminal status was dropped is still active in its player's queue and would block every later clip.
+    // Queued clips of this announcement are dropped so they do not play after the group has been released.
+    Map<String, Map> clipQueues = appMemoryMap(AUDIO_CLIP_QUEUES_STATE_KEY)
+    clipQueues.each { Object playerId, Object value ->
+      if(!(value instanceof Map)) { return }
+      Map playerQueue = (Map)value
+      if(audioClipOwnerId(playerQueue.active) == correlationId) { stuckClips[playerId.toString()] = (Map)playerQueue.active }
+      // A regular clip preempted by a high-priority one waits in 'suspended' and would be resumed after it.
+      if(audioClipOwnerId(playerQueue.suspended) == correlationId) { playerQueue.remove('suspended') }
+      ['regular', 'high'].each { String key ->
+        if(playerQueue[key] instanceof List) { ((List)playerQueue[key]).removeAll { Object queued -> audioClipOwnerId(queued) == correlationId } }
+      }
+    }
+    saveAppMemoryMap(AUDIO_CLIP_QUEUES_STATE_KEY, clipQueues)
+    finishActive = !sidecar
+  }
+  // Retiring a clip dispatches the player's next clip through the normal completion path.
+  stuckClips.each { String playerId, Map clip -> completePlayerAudioClip(playerId, clip, 'TIMEOUT') }
+  // The group is released explicitly: the completion path may already be spent, for example after a separate chime.
+  synchronized(appLock('work')) {
+    Map<String, Map> queues = appMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY)
+    Map queue = queues[groupDni] instanceof Map ? (Map)queues[groupDni] : null
+    if(queue?.priorityActive instanceof Map && ((Map)queue.priorityActive).correlationId?.toString() == correlationId) {
+      queue.remove('priorityActive')
+      queues[groupDni] = queue
+      saveAppMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY, queues)
+      if(!(queue.active instanceof Map)) {
+        runInMillis(1, 'startNextGroupAnnouncementCallback', [data: [groupDni: groupDni], overwrite: false])
+      }
+    }
+  }
+  // finishGroupAnnouncement may call the coordinator, so it runs after appLock('work') is released.
+  if(finishActive) { finishGroupAnnouncement(groupDni, correlationId, 'WATCHDOG_TIMEOUT') }
+}
+
+/** The group announcement a clip belongs to, whether or not its completion counts toward that announcement. */
+String audioClipOwnerId(Object clip) {
+  return clip instanceof Map ? (((Map)clip).groupCorrelationId ?: ((Map)clip).groupCleanupId)?.toString() : null
+}
+
+/** Release a group announcement whose coordinator never reported PLAYBACK_RESTORED, so queued announcements can run. */
+void groupAnnouncementRestoreTimeout(Map data = null) {
+  String groupDni = data?.groupDni?.toString()
+  String correlationId = data?.correlationId?.toString()
+  if(!groupDni || !correlationId) { return }
+  synchronized(appLock('work')) {
+    Map<String, Map> queues = appMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY)
+    Map queue = queues[groupDni] instanceof Map ? (Map)queues[groupDni] : null
+    Map active = queue?.active instanceof Map ? (Map)queue.active : null
+    if(active == null || active.correlationId?.toString() != correlationId || active.playbackRestorePending != true) { return }
+    logWarn("Coordinator playback restore for ${correlationId} did not report within ${GROUP_ANNOUNCEMENT_RESTORE_TIMEOUT_SECONDS}s; releasing the group announcement queue for ${groupDni}")
+    completeGroupAnnouncementPlaybackRestore(groupDni, correlationId, [restored: false, skipped: 'restore-timeout'])
   }
 }
 
@@ -8600,6 +8716,13 @@ void advanceGroupTopologyOperation(Map data = [:]) {
       registerGroupOperationOnPlayers(operation, operation.requiredPlayerIds)
 
       Map topology = readGroupOperationTopology(operation)
+      Map zgtReport = state[ZGT_LAST_REPORT_STATE_KEY] instanceof Map ? (Map)state[ZGT_LAST_REPORT_STATE_KEY] : [:]
+      Long zgtReportAt = zgtReport.observedAt as Long
+      List<Map> topologyObservations = topology.observations instanceof List ? (List<Map>)topology.observations : []
+      logTrace("Group operation ${operation.operationId} topology read: fresh=${topology.fresh}, consistent=${topology.consistent}, " +
+          "zgtReportAgeMs=${zgtReportAt != null ? now() - zgtReportAt : 'none'}, operationAgeMs=${now() - ((operation.createdAt as Long) ?: now())}, " +
+          "observationAgesMs=${topologyObservations.collect { Map item -> item.observedAt != null ? now() - (item.observedAt as Long) : null }}, " +
+          "reportedBefore=${topologyObservations.count { Map item -> item.observedAt != null && operation.createdAt != null && (item.observedAt as Long) < (operation.createdAt as Long) }}")
       if(operation.evictUnlistedOnly == true) {
         Map coordinatorTopology = readEvictionCoordinatorTopology(operation)
         if(coordinatorTopology != null) {
@@ -10963,6 +11086,7 @@ void versionCheckNextArtifact(Map job) {
 
 void versionCheckRecordArtifact(Map artifact, String installedVersion, String error) {
   String expected = artifact.expectedVersion?.toString() ?: getCurrentVersion()
+  logDebug("Version check ${artifact.name}: installed=${installedVersion ?: 'none found'}, expected=${expected}, manifestVersion=${artifact.version ?: 'none'}, error=${error ?: 'none'}")
   if(error) {
     state.installedVersions << [name:artifact.fileName ?: artifact.name, installedVersion:'Error', expectedVersion:expected, status:error]
   } else if(installedVersion && installedVersion != expected) {
