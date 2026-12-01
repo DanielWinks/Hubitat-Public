@@ -3,6 +3,7 @@ package dwinks.hubitat.functional
 import dwinks.hubitat.stubs.HubitatScriptHarness
 import dwinks.hubitat.stubs.ScriptLoader
 import com.hubitat.app.DeviceWrapper
+import com.hubitat.hub.domain.Event
 import spock.lang.Shared
 import spock.lang.Specification
 
@@ -124,7 +125,7 @@ class BathroomFanControllerSpec extends Specification {
     app.state.putAll([triggeredByApp: 'true', peakHumidity: '89', fanStartBaseline: '61', currentHumidity: '87', fanOnSince: '1'])
 
     when:
-    app.switchEvent([value: 'off'])
+    app.switchEvent(new Event(value: 'off'))
 
     then:
     app.state.rearmRequired == null
@@ -135,7 +136,7 @@ class BathroomFanControllerSpec extends Specification {
     app.state.putAll([triggeredByApp: 'true', peakHumidity: '89', fanStartBaseline: '61', currentHumidity: '70', fanOnSince: '1'])
 
     when:
-    app.switchEvent([value: 'off'])
+    app.switchEvent(new Event(value: 'off'))
 
     then:
     app.state.rearmRequired == 'true'
@@ -188,9 +189,9 @@ class BathroomFanControllerSpec extends Specification {
 
   def "invalid household humidity is ignored without touching the window"() {
     when:
-    app.householdHumidityEvent([value: '-124'])
-    app.householdHumidityEvent([value: '100'])
-    app.householdHumidityEvent([value: 'abc'])
+    app.householdHumidityEvent(new Event(value: '-124'))
+    app.householdHumidityEvent(new Event(value: '100'))
+    app.householdHumidityEvent(new Event(value: 'abc'))
 
     then:
     app.state.householdHumidity == null

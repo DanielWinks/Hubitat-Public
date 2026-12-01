@@ -184,6 +184,7 @@ class SonosAdvQueueManagementSpec extends Specification {
 
   def "remove currently playing item browses and removes the matching queue resource"() {
     given:
+    player.settings.logLevel = 'debug'
     player.runtimeState.lastTransportPlaybackSnapshot = [trackUri: 'x-sonos-http:track-7.mp3', transportState: 'PLAYING']
     String didl = '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/"><item id="Q:0/7"><dc:title>Playing Track</dc:title><res>x-sonos-http:track-7.mp3</res></item></DIDL-Lite>'
 

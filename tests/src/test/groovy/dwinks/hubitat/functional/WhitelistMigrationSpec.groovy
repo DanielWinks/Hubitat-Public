@@ -156,9 +156,9 @@ class WhitelistMigrationSpec extends Specification {
     app.state.zgtLastReport == [at: 1L]
   }
 
-  def "every change to the ZGT election is logged with its writer"() {
+  def "debug logging traces every change to the ZGT election with its writer"() {
     given:
-    app.settings.logLevel = 'info'
+    app.settings.logLevel = 'debug'
 
     when:
     app.mutateAppData('readyForZgt', 'testWriter') { Object current -> [dni: 'A', electedAt: 5L, lastPayloadAt: null] }
@@ -179,9 +179,9 @@ class WhitelistMigrationSpec extends Specification {
     app.describeAppDataValue([a: 1]) == 'Map(1 keys)'
   }
 
-  def "a payload dropped for lack of an election is warned about with the stored value"() {
+  def "debug logging records the stored election when a payload is dropped"() {
     given:
-    app.settings.logLevel = 'info'
+    app.settings.logLevel = 'debug'
 
     when:
     Boolean accepted = app.acceptZgtSource('48A6B805F0AF')
@@ -192,6 +192,9 @@ class WhitelistMigrationSpec extends Specification {
   }
 
   def "a save with no stored election asks the players to elect a subscriber"() {
+    given:
+    app.settings.logLevel = 'debug'
+
     when:
     app.ensureZgtElectionAfterSave()
 

@@ -910,7 +910,7 @@ Object mutateAppData(String key, Closure fn) { return mutateAppData(key, null, f
 
 /**
  * mutateAppData with the reason for the write. Every change to the ZGT election, and any removal of a key, is logged
- * at info level so a vanished election can be traced to its writer.
+ * at debug level so a vanished election can be traced to its writer when debug logging is enabled.
  */
 Object mutateAppData(String key, String reason, Closure fn) {
   Long waitStart = now()
@@ -8832,7 +8832,7 @@ Boolean acceptZgtSource(String sourceDni) {
   return false
 }
 
-/** Warn (at most once a minute) that ZGT payloads are being dropped for lack of an election, with the raw stored value. */
+/** Log (at most once a minute) at debug level when ZGT payloads are dropped for lack of an election. */
 void warnZgtDroppedWithoutElection(String sourceDni) {
   Long nowMs = now()
   Boolean due = (Boolean)withMemoryMap(ZGT_DROP_LOG_MEMORY_KEY) { Map<String, Object> marks ->

@@ -112,8 +112,7 @@ void logExceptionWithDetails(String message, Exception exception) {
 Object getStateVar(String key) { return state[key] }
 void setStateVar(String key, Object value) { state[key] = value }
 void removeStateVar(String key) {
-  if (app) app.getState().remove(key)
-  if (device) device.getState().remove(key)
+  state.remove(key)
 }
 Object getSetting(String key) { return settings[key] }
 Long getCurrentTime() { return now() }

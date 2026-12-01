@@ -4922,7 +4922,7 @@ class SonosAdvPlayerSpec extends Specification {
 
     then:
     zgtCalls.isEmpty()
-    !readinessRequests.contains('requestZgtElection')
+    readinessRequests == (batteryValue == 'true' ? ['requestZgtElection'] : [])
 
     where:
     batteryValue << ['true', null]
