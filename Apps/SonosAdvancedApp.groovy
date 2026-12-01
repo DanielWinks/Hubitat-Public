@@ -416,6 +416,8 @@ preferences {
 // subscription because of an election, so a plain `wait` for anyone else needs no driver call. Re-derivable memory: it
 // is empty after a hub start, when every player's subscriptions are gone too.
 @Field static final String ZGT_GRANTED_MEMORY_KEY = 'zgtGrantedPlayers'
+@Field static final String ZGT_FAILED_CANDIDATES_MEMORY_KEY = 'zgtFailedCandidates'
+@Field static final String ZGT_REELECTION_SWEEP_MEMORY_KEY = 'zgtReelectionSweep'
 // Volume recalculation requests merge into one pending request per burst.
 @Field static final String PENDING_VOLUME_RECALC_MEMORY_KEY = 'pendingVolumeRecalculation'
 @Field static final String PLAYER_STARTUP_SESSION_MEMORY_KEY = 'playerStartupSession'
@@ -635,7 +637,8 @@ preferences {
   PLAYER_READINGS_STATE_KEY, GROUP_RENDERING_STATE_KEY, PENDING_GROUP_RENDERING_STATE_KEY,
   DEVICE_COMMAND_CLEAR_TIMES_STATE_KEY, PENDING_GROUP_STATE_QUEUE_KEY, CATALOG_SNAPSHOTS_MEMORY_KEY, GROUP_COMMAND_INBOX_MEMORY_KEY,
   UNMUTE_RESTORE_LEVELS_MEMORY_KEY, HUB_SESSION_MEMORY_KEY, ZGT_RELEASE_REQUESTS_MEMORY_KEY,
-  ZGT_ELECTION_SESSION_MEMORY_KEY, ZGT_GRANTED_MEMORY_KEY, PENDING_VOLUME_RECALC_MEMORY_KEY, ZGT_DROP_LOG_MEMORY_KEY,
+  ZGT_ELECTION_SESSION_MEMORY_KEY, ZGT_GRANTED_MEMORY_KEY, ZGT_FAILED_CANDIDATES_MEMORY_KEY, ZGT_REELECTION_SWEEP_MEMORY_KEY,
+  PENDING_VOLUME_RECALC_MEMORY_KEY, ZGT_DROP_LOG_MEMORY_KEY,
   PLAYER_STARTUP_SESSION_MEMORY_KEY, CODE_REVISION_CHECKED_MEMORY_KEY
 ]
 @Field final List<String> ATOMIC_MIGRATED_STATE_KEYS = [
@@ -2665,9 +2668,9 @@ void startupRunElection(String token) {
           registeredPlayer.status != 'skipped'
     }
   }
-  // A battery player may own ZGT only when no mains-powered player is available.
-  List<String> candidates = candidatesWithBattery('false')
-  if(candidates.isEmpty()) { candidates = candidatesWithBattery('true') }
+  // Reserve a battery attempt if the bounded mains tier fails to deliver topology.
+  List<String> candidates = candidatesWithBattery('false').take(STARTUP_ZGT_MAX_ATTEMPTS)
+  candidates.addAll(candidatesWithBattery('true').take(candidates ? 1 : STARTUP_ZGT_MAX_ATTEMPTS))
   synchronized(appLock('startup')) {
     Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
         ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
@@ -2951,23 +2954,7 @@ void startupFailZgtCandidate(String token, Long revision, String reason) {
   unschedule('startupZgtTimeout')
   unschedule('startupZgtQuietTimeout')
   logWarn("ZGT startup candidate ${failedDni ?: 'unknown'} failed (${reason}); failures=${failures}")
-  if(failures >= STARTUP_ZGT_MAX_ATTEMPTS) {
-    startupContinueWithoutZgt(token, failedDni, 'two startup candidates failed')
-    return
-  }
-  Map currentSnapshot = playerStartupSessionSnapshot()
-  List<String> tried = currentSnapshot?.zgt?.tried instanceof List ? (List<String>)currentSnapshot.zgt.tried : []
-  List<String> candidates = currentSnapshot?.zgt?.candidates instanceof List ? (List<String>)currentSnapshot.zgt.candidates : []
-  String next = candidates.find { String candidate -> !tried.contains(candidate) }
-  if(!next) {
-    startupContinueWithoutZgt(token, failedDni, 'no eligible candidate remains')
-    return
-  }
-  Map electionResult = startupWriteZgtElection(next)
-  Long nextRevision = (electionResult.revision ?: now()) as Long
-  startupSetZgtCandidate(token, next, nextRevision, false)
-  startupReleaseZgtOwner(failedDni, nextRevision)
-  startupCallZgtCandidate(token, next, nextRevision)
+  startupTryNextZgtCandidate(token, failedDni)
 }
 
 void startupContinueWithoutZgt(String token, String failedDni, String reason) {
@@ -5052,13 +5039,6 @@ String readyForZgt(String dni) {
  */
 Map<String, Object> electZgt(String dni) {
   if(!dni) { return [result: 'wait'] }
-  if(zgtMainsPeerAvailable(dni)) {
-    ChildDeviceWrapper requester = getChildDevice(dni)
-    if(requester?.getDataValue(HAS_BATTERY_DEVICE_DATA_KEY)?.toString()?.equalsIgnoreCase('true')) {
-      // A battery player may own ZGT only when no mains-powered player is available.
-      return [result: 'wait', revision: 0L]
-    }
-  }
   Long nowMs = now()
   Boolean elected = false
   String previousDni = null
@@ -5066,6 +5046,19 @@ Map<String, Object> electZgt(String dni) {
   Long zgtWaitStart = now()
   synchronized(appLock('zgt')) {
     noteLockWait('zgt', zgtWaitStart)
+    Set<String> failed = (Set<String>)appMemory().get(ZGT_FAILED_CANDIDATES_MEMORY_KEY)
+    if(failed?.contains(dni)) { return [result: 'wait', revision: 0L] }
+    Map currentElection = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], nowMs)
+    Map sweep = (Map)appMemory().get(ZGT_REELECTION_SWEEP_MEMORY_KEY)
+    if(getChildDevice(dni)?.getDataValue(HAS_BATTERY_DEVICE_DATA_KEY)?.equalsIgnoreCase('true') &&
+        !(currentElection != null && zgtElectionMadeThisSession() && zgtSubscriberAlive(currentElection, nowMs)) &&
+        sweep?.invitedDni != dni) {
+      if(sweep == null) {
+        appMemory().put(ZGT_REELECTION_SWEEP_MEMORY_KEY, [:])
+        runInMillis(1, 'requestZgtReelection', [overwrite: false])
+      }
+      return [result: 'wait', revision: 0L]
+    }
     ready = mutateAppData(READY_FOR_ZGT_STATE_KEY, "electZgt(${dni})".toString()) { Object current ->
       Map election = normalizeZgtElection(current, nowMs)
       if(election != null && !zgtElectionMadeThisSession()) {
@@ -5095,19 +5088,6 @@ Map<String, Object> electZgt(String dni) {
   countDiagnostic("zgtElection:${outcome.result}${elected ? ':elected' : ''}".toString())
   if(elected && previousDni && previousDni != dni) { outcome.previousDni = previousDni }
   return outcome
-}
-
-/** True when another mains-powered player exists that the current startup session has not skipped. */
-Boolean zgtMainsPeerAvailable(String excludeDni) {
-  Map session = playerStartupSessionSnapshot()
-  Map registered = session?.registered instanceof Map ? (Map)session.registered : [:]
-  return getCurrentPlayerDevices().any { ChildDeviceWrapper player ->
-    String peerDni = player?.getDeviceNetworkId()?.toString()
-    Map registeredPlayer = registered[peerDni] instanceof Map ? (Map)registered[peerDni] : [:]
-    peerDni && peerDni != excludeDni &&
-        player.getDataValue(HAS_BATTERY_DEVICE_DATA_KEY)?.toString()?.equalsIgnoreCase('false') &&
-        registeredPlayer.status != 'skipped'
-  }
 }
 
 /** True once this app instance (since the last hub start or code save) has made or reset an election. */
@@ -5175,19 +5155,28 @@ Boolean zgtSubscriberAlive(Map election, Long nowMs) {
 }
 
 /** Clear the election when `dni` holds it. Returns true when it did, so the caller can start a re-election. */
-Boolean evictZgtSubscriber(String dni, String reason) {
+Boolean evictZgtSubscriber(String dni, String reason, Long unconfirmedRevision = null) {
   Boolean evicted = false
   Long zgtWaitStart = now()
   synchronized(appLock('zgt')) {
     noteLockWait('zgt', zgtWaitStart)
     mutateAppData(READY_FOR_ZGT_STATE_KEY, "evictZgtSubscriber(${dni}: ${reason})".toString()) { Object current ->
       Map election = normalizeZgtElection(current, now())
-      if(election != null && election.dni == dni) {
+      if(election != null && election.dni == dni &&
+          (unconfirmedRevision == null || (election.lastPayloadAt == null &&
+              zgtElectionRevision(election) == unconfirmedRevision))) {
         logDebug("Evicting ZGT subscriber ${dni}: ${reason}")
         evicted = true
         return null
       }
       return current
+    }
+    if(evicted) {
+      Set<String> failed = (Set<String>)appMemory().get(ZGT_FAILED_CANDIDATES_MEMORY_KEY)
+      Set<String> next = new LinkedHashSet<String>(failed ?: [])
+      next.add(dni)
+      appMemory().put(ZGT_FAILED_CANDIDATES_MEMORY_KEY, next)
+      appMemory().remove(ZGT_REELECTION_SWEEP_MEMORY_KEY)
     }
   }
   if(evicted) { runInMillis(1, 'requestZgtReelection', [overwrite: false, data: [excludeDni: dni]]) }
@@ -5197,15 +5186,17 @@ Boolean evictZgtSubscriber(String dni, String reason) {
 /** Timer set at election: evict the winner when it never delivered a payload. */
 void checkZgtElectionPayload() {
   String staleDni = null
+  Long staleRevision = null
   Long zgtWaitStart = now()
   synchronized(appLock('zgt')) {
     noteLockWait('zgt', zgtWaitStart)
     Map election = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], now())
     if(election != null && election.lastPayloadAt == null && !zgtSubscriberAlive(election, now())) {
       staleDni = election.dni?.toString()
+      staleRevision = zgtElectionRevision(election)
     }
   }
-  if(staleDni) { evictZgtSubscriber(staleDni, 'no ZGT payload within the election window') }
+  if(staleDni) { evictZgtSubscriber(staleDni, 'no ZGT payload within the election window', staleRevision) }
 }
 
 /**
@@ -5215,34 +5206,56 @@ void checkZgtElectionPayload() {
  */
 void requestZgtReelection(Map data) {
   String excludeDni = data?.excludeDni?.toString()
-  List<String> candidates = getChildDevices().findAll { ChildDeviceWrapper child ->
+  List<ChildDeviceWrapper> players = getCurrentPlayerDevices().findAll { ChildDeviceWrapper child ->
     String dni = child.getDeviceNetworkId()
-    child.getDataValue('id') && dni != excludeDni && !dni?.contains('SonosGroupDevice')
-  }.collect { ChildDeviceWrapper child -> child.getDeviceNetworkId()?.toString() }
-  if(candidates.isEmpty()) { return }
-  askNextZgtReelectionCandidate([candidates: candidates, index: 0])
+    dni && dni != excludeDni
+  }
+  List<String> candidates = players.sort { ChildDeviceWrapper child ->
+    child.getDataValue(HAS_BATTERY_DEVICE_DATA_KEY)?.equalsIgnoreCase('true') ? 1 : 0
+  }.collect { ChildDeviceWrapper child ->
+    child.getDeviceNetworkId()?.toString()
+  }
+  String sweep = UUID.randomUUID().toString()
+  synchronized(appLock('zgt')) {
+    Long nowMs = now()
+    Map election = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], nowMs)
+    if(election != null && zgtElectionMadeThisSession() && zgtSubscriberAlive(election, nowMs)) { return }
+    if(election != null && zgtElectionMadeThisSession()) { candidates.remove(election.dni?.toString()) }
+    appMemory().put(ZGT_REELECTION_SWEEP_MEMORY_KEY, [token: sweep])
+  }
+  askNextZgtReelectionCandidate([candidates: candidates, index: 0, sweep: sweep])
 }
 
 /** Ask candidates[index] to re-run its election request unless an election already exists, then schedule the next. */
 void askNextZgtReelectionCandidate(Map data) {
   List<String> candidates = data?.candidates instanceof List ? (List<String>)data.candidates : []
   Integer index = (data?.index ?: 0) as Integer
-  if(index >= candidates.size()) { return }
-  Boolean electionExists = false
+  String sweep = data?.sweep?.toString()
+  Boolean failedCandidate = false
   Long waitStart = now()
   synchronized(appLock('zgt')) {
     noteLockWait('zgt', waitStart)
-    electionExists = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], now()) != null
+    Map currentSweep = (Map)appMemory().get(ZGT_REELECTION_SWEEP_MEMORY_KEY)
+    if(!sweep || currentSweep?.token != sweep) { return }
+    Long nowMs = now()
+    Map election = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], nowMs)
+    if(election != null && zgtElectionMadeThisSession() && zgtSubscriberAlive(election, nowMs)) { return }
+    if(index >= candidates.size()) {
+      appMemory().remove(ZGT_REELECTION_SWEEP_MEMORY_KEY)
+      appMemory().remove(ZGT_FAILED_CANDIDATES_MEMORY_KEY)
+      return
+    }
+    Set<String> failed = (Set<String>)appMemory().get(ZGT_FAILED_CANDIDATES_MEMORY_KEY)
+    failedCandidate = failed?.contains(candidates[index]) == true
+    currentSweep.invitedDni = failedCandidate ? null : candidates[index]
   }
-  if(electionExists) { return }
-  ChildDeviceWrapper child = getChildDevice(candidates[index])
+  ChildDeviceWrapper child = failedCandidate ? null : getChildDevice(candidates[index])
   if(child != null) {
     try { child.reevaluateZgtElection() }
     catch(Exception e) { logDebug("Could not ask ${candidates[index]} to re-run the ZGT election: ${e.message}") }
   }
-  if(index + 1 < candidates.size()) {
-    runInMillis(ZGT_REELECTION_STAGGER_MS, 'askNextZgtReelectionCandidate', [overwrite: false, data: [candidates: candidates, index: index + 1]])
-  }
+  runInMillis(ZGT_REELECTION_STAGGER_MS, 'askNextZgtReelectionCandidate',
+      [overwrite: false, data: [candidates: candidates, index: index + 1, sweep: sweep]])
 }
 
 Boolean playerAppRequestHandler(Object event) {
@@ -6631,8 +6644,9 @@ void processGroupCommandRequest(Map data) {
         case 'ungroupPlayers':
           cancelActiveGroupOperation(groupDni, "${command.toUpperCase()}_REQUESTED")
           // Only an explicit off() from Hubitat carries this flag; topology changes made elsewhere never stop playback.
-          if(command == 'off' && args.stopCoordinatorOnOff == true && coordinator) {
-            coordinator.stop()
+          if(command == 'off' && args.stopCoordinatorOnOff == true && configuredCoordinator &&
+              presetHasLiveCoordinator(groupDni, coordinatorId, playerIds)) {
+            configuredCoordinator.stop()
           }
           if(coordinator && followerIds) {
             coordinator.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [[], followerIds]]))
@@ -8389,7 +8403,7 @@ void setZgtPayload(Map<String, Object> payload) {
       if(payload.requested != true && !acceptZgtSource(payload.sourceDni?.toString())) { return }
       if(!acceptSequence("${payload.sourceDni}:zgt".toString(), payload.epoch, payload.sequence)) { return }
       Object previousSnapshot = atomicState[ZGT_PAYLOAD_STATE_KEY]
-      recordZgtPayloadDelivery(payload.sourceDni?.toString())
+      if(payload.requested != true) { recordZgtPayloadDelivery(payload.sourceDni?.toString()) }
       state[ZGT_LAST_REPORT_STATE_KEY] = [sourcePlayerDni: payload.sourceDni?.toString(), observedAt: now()]
       // This snapshot is the only topology store: every membership reader derives from it, so nothing can lag it.
       // Sonos repeats unchanged topology and reorders members between reports. Followers are sorted above, so an
@@ -8510,6 +8524,8 @@ void recordZgtPayloadDelivery(String sourceDni) {
   mutateAppData(READY_FOR_ZGT_STATE_KEY, 'recordZgtPayloadDelivery') { Object current ->
     Map election = normalizeZgtElection(current, nowMs)
     if(election == null || election.dni != sourceDni) { return current }
+    appMemory().remove(ZGT_FAILED_CANDIDATES_MEMORY_KEY)
+    appMemory().remove(ZGT_REELECTION_SWEEP_MEMORY_KEY)
     election.lastPayloadAt = nowMs
     return election
   }
@@ -9600,6 +9616,18 @@ Map<String, String> buildPlayerCoordinatorMap(Map<String, List<Map>> topology) {
 Map<String, List<Map>> getStoredZgtEventsMap() {
   Object payload = atomicState[ZGT_PAYLOAD_STATE_KEY]
   return payload instanceof Map ? buildZgtEventProjection((Map<String, Object>)payload, false) : [:]
+}
+
+/** A solo or unrelated coordinator is never a playback stop target for a split preset. */
+Boolean presetHasLiveCoordinator(String groupDni, String coordinatorId, List<String> playerIds) {
+  Map snapshot = (Map)atomicState[ZGT_PAYLOAD_STATE_KEY]
+  Map followersByCoordinator = snapshot?.followersByCoordinator as Map
+  if(!followersByCoordinator?.containsKey(coordinatorId)) { return false }
+  Set<String> liveMembers = ([coordinatorId] + (followersByCoordinator[coordinatorId] ?: [])) as Set<String>
+  Set<String> presetMembers = playerIds as Set<String>
+  String mode = normalizeGroupOperationMode(
+      getFreshGroupingContext(groupDni)?.mode, GROUPING_MODE_EXPLICIT)
+  return mode == GROUPING_MODE_ADDITIVE ? liveMembers.containsAll(presetMembers) : liveMembers == presetMembers
 }
 
 Map getCurrentReceivedZgtTopology() {

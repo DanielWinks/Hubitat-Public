@@ -37,6 +37,7 @@ class SonosAppPlayerDouble extends ChildDeviceWrapper {
     zgtCallOrder << "release:${deviceNetworkId}".toString()
   }
   void reevaluateZgtElection() { zgtReelectionRequests++ }
+  void stop() { commands << [name: 'stop'] }
   Integer avtSnapshotResends = 0
   void resendAvtSnapshot() { avtSnapshotResends++ }
   Integer codeRevisionMigrations = 0
@@ -5081,6 +5082,84 @@ class SonosAdvancedAppSpec extends Specification {
     [coordinator, follower, extra].sum { it.zgtReelectionRequests } == 1
   }
 
+  def "an evicted mains player cannot block battery takeover while it remains installed"() {
+    given:
+    coordinator.dataValues.hasBattery = 'false'
+    follower.dataValues.hasBattery = 'true'
+    appScript.children.remove(extra)
+
+    when:
+    appScript.evictZgtSubscriber(coordinator.deviceNetworkId, 'offline')
+    runScheduledCallbacks(['requestZgtReelection'])
+
+    then:
+    follower.zgtReelectionRequests == 1
+    appScript.electZgt(coordinator.deviceNetworkId).result == 'wait'
+
+    when:
+    Map answer = appScript.electZgt(follower.deviceNetworkId)
+    appScript.setZgtPayload([sourceDni: follower.deviceNetworkId, epoch: 1L, sequence: 1L,
+      followersByCoordinator: ['RINCON_FOLLOW': []], groupNamesById: ['RINCON_FOLLOW:1': 'Battery']])
+
+    then:
+    answer.result == 'proceed'
+    appScript.atomicState.readyForZgt.dni == follower.deviceNetworkId
+    appScript.atomicState.readyForZgt.lastPayloadAt != null
+    appScript.atomicState.zgtPayload.followersByCoordinator == ['RINCON_FOLLOW': []]
+  }
+
+  def "an unsolicited battery request gives mains the first turn, then retries after an unconfirmed owner expires"() {
+    given:
+    Map clock = installStartupClock()
+    clearZgtElection()
+    coordinator.dataValues.hasBattery = 'false'
+    follower.dataValues.hasBattery = 'true'
+    appScript.children = [group, follower, coordinator]
+    appScript.app.children = appScript.children
+
+    when:
+    Map answer = appScript.electZgt(follower.deviceNetworkId)
+    runScheduledCallbacks(['requestZgtReelection'])
+
+    then:
+    answer.result == 'wait'
+    coordinator.zgtReelectionRequests == 1
+    follower.zgtReelectionRequests == 0
+
+    when:
+    Map mains = appScript.electZgt(coordinator.deviceNetworkId)
+    clock.millis += appScript.ZGT_ELECTION_PAYLOAD_TIMEOUT_MS + 1L
+    appScript.checkZgtElectionPayload()
+    runScheduledCallbacks(['requestZgtReelection'])
+    Map battery = appScript.electZgt(follower.deviceNetworkId)
+
+    then:
+    mains.result == 'proceed'
+    follower.zgtReelectionRequests == 1
+    battery.result == 'proceed'
+    battery.revision > mains.revision
+  }
+
+  def "off only stops the configured coordinator when the preset is active"() {
+    given:
+    reportZgt(topology)
+
+    when:
+    appScript.processGroupCommandRequest([request: request(command, [stopCoordinatorOnOff: enabled])])
+
+    then:
+    coordinator.commands.count { it.name == 'stop' } == stops
+    !follower.commands.any { it.name == 'stop' }
+    !extra.commands.any { it.name == 'stop' }
+
+    where:
+    topology                                                                        | command           | enabled || stops
+    ['RINCON_EXTRA': 'RINCON_COORD,RINCON_EXTRA', 'RINCON_FOLLOW': 'RINCON_FOLLOW']   | 'off'             | true    || 0
+    ['RINCON_COORD': 'RINCON_COORD,RINCON_FOLLOW']                                   | 'off'             | true    || 1
+    ['RINCON_COORD': 'RINCON_COORD,RINCON_FOLLOW']                                   | 'off'             | false   || 0
+    ['RINCON_COORD': 'RINCON_COORD,RINCON_FOLLOW']                                   | 'ungroupPlayers'  | true    || 0
+  }
+
   private Map seedElection(String dni, Long electedAt) {
     Map election = [dni: dni, electedAt: electedAt, deviceIp: null, lastPayloadAt: null]
     appScript.atomicState.readyForZgt = election
@@ -5367,7 +5446,7 @@ class SonosAdvancedAppSpec extends Specification {
     session.participants == [coordinator.deviceNetworkId]
   }
 
-  def "startup election considers only checked-in mains-powered players and keeps a live short-session owner"() {
+  def "startup prefers checked-in mains players and keeps a live short-session owner"() {
     given:
     installStartupClock()
     clearZgtElection()
@@ -5381,7 +5460,8 @@ class SonosAdvancedAppSpec extends Specification {
 
     then:
     appScript.atomicState.readyForZgt.dni == coordinator.deviceNetworkId
-    session.zgt.candidates == [coordinator.deviceNetworkId]
+    session.zgt.candidates == [coordinator.deviceNetworkId, follower.deviceNetworkId]
+    session.zgt.candidateDni == coordinator.deviceNetworkId
     coordinator.startupCalls == [[phase: 'zgt', token: 'boot-election-token']]
 
     when: 'a short request arrives while that elected owner is still alive'
@@ -5398,6 +5478,31 @@ class SonosAdvancedAppSpec extends Specification {
     session.zgt.skippedElection
     session.stage == 'playerLag'
     session.playerQueue == [coordinator.deviceNetworkId, follower.deviceNetworkId]
+  }
+
+  def "startup tries the battery player after both mains candidates time out"() {
+    given:
+    installStartupClock()
+    clearZgtElection()
+    coordinator.dataValues.hasBattery = 'false'
+    extra.dataValues.hasBattery = 'false'
+    follower.dataValues.hasBattery = 'true'
+    Map session = createStartupSession('battery-fallback', 'elect',
+        [coordinator.deviceNetworkId, extra.deviceNetworkId, follower.deviceNetworkId])
+    session.kind = 'boot'
+
+    when:
+    appScript.startupRunElection('battery-fallback')
+    appScript.startupZgtTimeout([token: 'battery-fallback', revision: session.zgt.revision])
+    appScript.startupZgtTimeout([token: 'battery-fallback', revision: session.zgt.revision])
+    appScript.setZgtPayload([sourceDni: follower.deviceNetworkId, epoch: 1L, sequence: 1L,
+      followersByCoordinator: ['RINCON_FOLLOW': []], groupNamesById: ['RINCON_FOLLOW:1': 'Battery']])
+
+    then:
+    session.zgt.tried == [coordinator.deviceNetworkId, extra.deviceNetworkId, follower.deviceNetworkId]
+    session.zgt.candidateDni == follower.deviceNetworkId
+    appScript.atomicState.readyForZgt.dni == follower.deviceNetworkId
+    appScript.atomicState.readyForZgt.lastPayloadAt != null
   }
 
   def "ZGT quiet time debounces every payload and two failed owners let startup continue"() {
@@ -5593,7 +5698,7 @@ class SonosAdvancedAppSpec extends Specification {
     follower.dataValues.normalAnnouncementMode != null
     appScript.appMemoryMap(appScript.PENDING_VOLUME_RECALC_MEMORY_KEY).isEmpty()
     appScript.scheduled.count { List job -> job[1] == 'drainGroupStateUpdates' } == 1
-    appScript.logs.any { String line -> line.startsWith('INFO') && line.contains('Deferred startup summary') }
+    appScript.logs.any { String line -> line.startsWith('DEBUG') && line.contains('Deferred startup summary') }
   }
 
   def "a session that opens without a ZGT subscriber asks the players to elect one"() {
@@ -5661,7 +5766,7 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.playerStartupStatus(extra.deviceNetworkId) == 'queued'
     appScript.playerStartupStatus(coordinator.deviceNetworkId) == 'unknown'
     appScript.scheduled.any { List job -> job[1] == 'startupSequencerCallback' && job[2].data.token == followUp.token }
-    appScript.logs.any { String line -> line.startsWith('INFO') && line.contains('Deferred startup summary') }
+    appScript.logs.any { String line -> line.startsWith('DEBUG') && line.contains('Deferred startup summary') }
   }
 
   List<String> topologyListingAllPlayers() {
@@ -6037,7 +6142,7 @@ class SonosAdvancedAppSpec extends Specification {
     then:
     probed.size() == 1
     coordinator.dataValues.hasBattery == 'false'
-    session.zgt.candidates == [coordinator.deviceNetworkId]
+    session.zgt.candidates == [coordinator.deviceNetworkId, follower.deviceNetworkId]
   }
 
   def "a new player is created with its battery capability already in its data"() {
