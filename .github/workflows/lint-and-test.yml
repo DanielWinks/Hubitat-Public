@@ -30,6 +30,10 @@ jobs:
         working-directory: tests
         run: ./gradlew assemble --no-daemon
 
+      - name: Resolve test runtime dependencies for the test matrix
+        working-directory: tests
+        run: ./gradlew resolveTestRuntimeDependencies --no-daemon
+
       - name: Run linter (with GitHub annotations)
         working-directory: tests
         run: |
@@ -231,8 +235,8 @@ jobs:
 
   test:
     name: Spock Tests (${{ matrix.spec }})
-    needs: select-tests
-    if: needs.select-tests.outputs.has_tests == 'true'
+    needs: [select-tests, lint]
+    if: always() && needs.select-tests.outputs.has_tests == 'true'
     strategy:
       fail-fast: false
       matrix:

@@ -87,3 +87,11 @@ tasks.register('lint', JavaExec) {
   mainClass = 'dwinks.hubitat.lint.HubitatLinter'
   args '../Apps', '../Drivers', '../Libraries'
 }
+
+tasks.register('resolveTestRuntimeDependencies') {
+  group = 'verification'
+  description = 'Resolve test runtime artifacts so downstream CI jobs can use the Gradle cache'
+  doLast {
+    configurations.testRuntimeClasspath.resolve()
+  }
+}
