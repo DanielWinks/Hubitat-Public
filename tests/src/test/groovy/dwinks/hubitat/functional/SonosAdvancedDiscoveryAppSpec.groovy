@@ -13,6 +13,7 @@ class SonosDiscoveryParentDouble {
   Map removalRequest
   Map groupSyncRequest
   Map groupManagementRequest
+  List<Map> endpointCandidates
   Map groupManagementResult = [status: 'pending']
   Integer acknowledgements = 0
   Boolean childOwner = true
@@ -22,6 +23,7 @@ class SonosDiscoveryParentDouble {
   void unregisterDiscoveryManagementChild(Object childId) { }
   void acknowledgeLegacyDiscoveryState() { acknowledgements++ }
   Map getProvisioningSnapshot() { return snapshot }
+  void observePlayerEndpoints(List<Map> candidates, String source) { endpointCandidates = candidates }
   Map submitGroupConfigurationSync(Map request) { groupSyncRequest = request; return [accepted: true] }
   Map submitGroupManagementRequest(Map request) { groupManagementRequest = request; return [accepted: true, requestId: request.requestId] }
   Map getGroupManagementResult(String requestId) { return groupManagementResult }
@@ -101,6 +103,8 @@ class SonosAdvancedDiscoveryAppSpec extends Specification {
   def 'one topology request discovers every supported player and secondary with no per-speaker requests'() {
     given:
     HubitatScriptHarness app = ScriptLoader.load(APP_FILE)
+    SonosDiscoveryParentDouble parent = new SonosDiscoveryParentDouble()
+    app.parent = parent
     app.startDiscoverySession()
     String sessionId = app.atomicState.discoverySessionId.toString()
 
@@ -111,6 +115,7 @@ class SonosAdvancedDiscoveryAppSpec extends Specification {
 
     then:
     app.asyncCalls.size() == 1
+    parent.endpointCandidates.any { it.id == 'RINCON_48A6B805F0AF01400' && it.ip == '192.168.1.35' && it.port == 1400 }
     topologyRequest.verb == 'POST'
     topologyRequest.params.uri == 'http://192.168.1.35:1400/ZoneGroupTopology/Control'
     app.discoveredSonoses.keySet() == ['48A6B805F0AF', '542A1B66F5B2', '542A1B671954', 'AABBCCDDEEFF'] as Set
@@ -129,6 +134,36 @@ class SonosAdvancedDiscoveryAppSpec extends Specification {
     app.state.quickTopologyRequests == null
     app.state.discoveredSonosSecondaries.keySet() == ['F0F6C10B791A', '542A1B5EC37E'] as Set
     app.atomicState.discoverySessionId == sessionId
+  }
+
+  void 'an endpoint check notice from the parent redraws the speaker table'() {
+    given:
+    HubitatScriptHarness app = ScriptLoader.load(APP_FILE)
+
+    when:
+    app.endpointChecksChanged()
+    app.endpointChecksChanged()
+
+    then:
+    app.app.events.findAll { Map event -> event.name == 'newUiSpeakerTable' }*.value.unique().size() == 2
+  }
+
+  void 'a rediscovered speaker keeps the installed address until verification succeeds'() {
+    given:
+    HubitatScriptHarness app = ScriptLoader.load(APP_FILE)
+    String id = 'RINCON_AABBCCDDEEFF01400'
+    app.parent = new SonosDiscoveryParentDouble(snapshot: [playerRows: [
+      [id: id, deviceNetworkId: 'AABBCCDDEEFF', deviceId: '42', name: 'Kitchen', ip: '192.0.2.10']
+    ]])
+    app.discoveredSonoses['AABBCCDDEEFF'] = discovered(id, 'Kitchen', '192.0.2.11')
+    app.atomicState.discoveryRunning = true
+
+    expect:
+    app.buildNewUiSpeakerRows().with {
+      size() == 1 && first().created && first().player.id == '42' && first().ip == '192.0.2.10'
+    }
+    app.renderEndpointAddress('192.0.2.10', [ip: '192.0.2.11', status: 'failed']).contains('identity check failed')
+    app.renderEndpointAddress('192.0.2.11', [ip: '192.0.2.11', status: 'verified']) == '192.0.2.11'
   }
 
   def 'players on unsupported UPnP ports are skipped but their group and coordinator data is kept'() {

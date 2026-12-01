@@ -277,7 +277,7 @@ String convertHexToIP(String hex) {
 
 Integer getHttpStatusCode(AsyncResponse response) {
   if (response == null) return null
-  def statusObj = response.status
+  Object statusObj = response.status
   if (statusObj == null) return null
 
   if (statusObj instanceof Number) {
@@ -291,7 +291,7 @@ Integer getHttpStatusCode(AsyncResponse response) {
       return statusText.toInteger()
     } catch (Exception ignored) {
       // Fallback: extract first 3-digit HTTP status code from text like "200 OK"
-      def matcher = (statusText =~ /(\d{3})/)
+      java.util.regex.Matcher matcher = (statusText =~ /(\d{3})/)
       if (matcher.find()) {
         return matcher.group(1).toInteger()
       }
@@ -625,6 +625,7 @@ preferences {
 // Methods the child drivers call directly. Each may read and write app data and call asynchttp*, then
 // returns or defers any child write to a runInMillis callback; the ConcurrencyRule lint checks this.
 @Field static final List<String> CHILD_ENTRY_POINTS = [
+  'reportPlayerEndpointFailure', 'observePlayerEndpoints',
   'playerAppRequest', 'playerCommandRequest', 'groupAppRequest', 'groupAnnouncementProgress',
   'playerAttributeUpdate', 'putPlayerUpnpEvents', 'setZgtPayload', 'putAvtEvents', 'requestCoordinatorEvents',
   'putRcEvents', 'putCatalogSnapshot', 'putAudioClipStatus', 'playerPreferencesUpdated', 'groupPreferencesUpdated', 'playerGroupTopologyOperationUpdate',
@@ -1564,19 +1565,16 @@ Map getProvisioningSnapshot() {
       players[dni] = player.getDataValue('name')?.toString() ?: player.label?.toString() ?: dni
       String playerId = player.getDataValue('id')?.toString() ?: dni
       playerNames[playerId] = players[dni]
-      List<String> secondaryIds = splitTokens(player.getDataValue('secondaryIds')?.toString(), ',')
-      List<String> secondaryIps = splitTokens(player.getDataValue('secondaryDeviceIps')?.toString(), ',')
       List<Map<String, Object>> secondaries = []
-      for(Integer index = 0; index < secondaryIds.size(); index++) {
-        secondaries.add([id: secondaryIds[index],
-          deviceIp: index < secondaryIps.size() ? secondaryIps[index] : null])
+      companionAddresses(player).each { String id, String ip ->
+        secondaries.add([id: id, endpointCheck: appMemory().get("endpointCheck:${dni}:${id}".toString()), deviceIp: ip])
       }
       playerRows.add([deviceNetworkId: dni,
         deviceId: player.id?.toString(),
         id: player.getDataValue('id')?.toString() ?: dni,
         name: players[dni],
         model: (player.getDataValue('modelDisplayName') ?: player.getDataValue('modelName'))?.toString(),
-        ip: getSonosDeviceIp(player),
+        ip: getSonosDeviceIp(player), endpointCheck: appMemory().get("endpointCheck:${dni}:${playerId}".toString()),
         secondaries: secondaries])
     }
   }
@@ -4245,6 +4243,8 @@ void finalizeProvisionedPlayerCreation(Map data) {
 // Device data keys that describe the player's secondaries; a change only needs its child devices reconciled.
 @Field static final List<String> PLAYER_MEMBERSHIP_DATA_KEYS =
     ['secondaryIds', 'secondaryDeviceIps', 'rightChannelId', 'rightChannelDeviceIp'].asImmutable()
+@Field static final Integer ENDPOINT_SCAN_COOLDOWN_SECONDS = 60
+@Field static final Integer ENDPOINT_SCAN_WINDOW_SECONDS = 12
 
 /**
  * Everything the driver needs at its first initialization, as device data. Returns the values to set and the
@@ -4259,12 +4259,14 @@ Map buildPlayerDeviceData(Map playerInfo, Map<String, Map> secondaryInfoByDni) {
   List<Map> secondaries = secondaryInfoByDni.values().findAll { Object raw ->
     raw instanceof Map && ((Map)raw).primaryDeviceId?.toString() == rincon
   } as List<Map>
-  List<String> ips = secondaries.collect { Map value -> value.deviceIp?.toString() }.findAll { String value -> value }
-  List<String> ids = secondaries.collect { Map value -> value.id?.toString() }.findAll { String value -> value }
+  Map<String, String> addresses = [:]
+  secondaries.each { Map secondary ->
+    if(secondary.id) { addresses[secondary.id.toString()] = secondary.deviceIp?.toString() }
+  }
   List<String> remove = []
-  if(ips && ids) {
-    values.secondaryDeviceIps = ips.join(',')
-    values.secondaryIds = ids.join(',')
+  if(addresses) {
+    values.secondaryDeviceIps = serializeCompanionAddresses(addresses)
+    values.secondaryIds = addresses.keySet().join(',')
   } else {
     remove.addAll(['secondaryDeviceIps', 'secondaryIds'])
   }
@@ -4371,25 +4373,387 @@ Boolean provisionPlayerDevice(String dni, Map playerInfo, Map<String, Map> secon
 void applyProvisionedPlayerData(ChildDeviceWrapper cd, Map desired) {
   Map<String, String> values = (Map<String, String>)desired.values
   Set<String> changed = new LinkedHashSet<String>()
-  values.each { String key, String value ->
-    String current = cd.getDataValue(key)
-    if(current != value) {
-      cd.updateDataValue(key, value)
-      // Players created before the port was recorded are on 1400; recording it is not an address change.
-      if(!(key == 'upnpPort' && current == null && value == '1400')) { changed.add(key) }
+  synchronized(appLock('endpointWatchdog')) {
+    values.each { String key, String value ->
+      String current = cd.getDataValue(key)
+      if(current != value) {
+        cd.updateDataValue(key, value)
+        // Recording the implicit default port does not change the endpoint.
+        if(!(key == 'upnpPort' && current == null && value == '1400')) { changed.add(key) }
+      }
+    }
+    ((List<String>)desired.remove).each { String key ->
+      if(cd.getDataValue(key) != null) {
+        cd.removeDataValue(key)
+        changed.add(key)
+      }
     }
   }
-  ((List<String>)desired.remove).each { String key ->
-    if(cd.getDataValue(key) != null) {
-      cd.removeDataValue(key)
-      changed.add(key)
-    }
-  }
+  notifyPlayerDataChanged(cd, changed)
+}
+
+void notifyPlayerDataChanged(ChildDeviceWrapper cd, Set<String> changed) {
   if(changed.any { String key -> PLAYER_ENDPOINT_DATA_KEYS.contains(key) }) {
     cd.provisioningDataChanged(true)
     enqueuePlayerStartupRequest(cd.getDeviceNetworkId()?.toString(), 'endpointChanged')
   } else if(changed.any { String key -> PLAYER_MEMBERSHIP_DATA_KEYS.contains(key) }) {
     cd.provisioningDataChanged(false)
+  }
+}
+
+// IP changes use the same restart path as provisioning, but only write verified endpoint fields.
+Map<String, String> companionAddresses(ChildDeviceWrapper player) {
+  List<String> ids = splitTokens(player.getDataValue('secondaryIds'), ',')
+  String raw = player.getDataValue('secondaryDeviceIps')
+  List<String> ips = raw == null ? [] : raw.split(',', -1).toList()
+  Map<String, String> addresses = [:]
+  ids.eachWithIndex { String id, Integer index ->
+    addresses[id] = index < ips.size() ? ips[index] ?: null : null
+  }
+  return addresses
+}
+
+String serializeCompanionAddresses(Map<String, String> addresses) {
+  return addresses.values().collect { String address -> address ?: '' }.join(',')
+}
+
+Map<String, List<ChildDeviceWrapper>> endpointOwners() {
+  Map<String, List<ChildDeviceWrapper>> owners = [:]
+  getCurrentPlayerDevices().each { ChildDeviceWrapper player ->
+    ([player.getDataValue('id')] + splitTokens(player.getDataValue('secondaryIds'), ',')).findAll().unique().each { String id ->
+      if(!owners.containsKey(id)) { owners[id] = [] }
+      owners[id].add(player)
+    }
+  }
+  return owners
+}
+
+void observePlayerEndpoints(List<Map> candidates, String source = 'topology') {
+  if(!candidates) { return }
+  Map<String, List<ChildDeviceWrapper>> installed = endpointOwners()
+  candidates.each { Map candidate ->
+    String id = candidate.id?.toString()
+    List<ChildDeviceWrapper> players = installed[id]
+    if(!players) { logTrace("Endpoint ${source}: ignoring uninstalled ${id}"); return }
+    String ip = candidate.ip?.toString()
+    String port = candidate.port?.toString()
+    if(candidate.location && id ==~ /RINCON_[0-9A-Fa-f]{12}\d{5}/) {
+      ip = watchdogUriHost(candidate.location.toString())
+      port = id.substring(19).toInteger().toString()
+    }
+    players.each { ChildDeviceWrapper player -> probePlayerEndpoint(player, id, ip, port, source) }
+  }
+}
+
+String watchdogUriHost(String url) {
+  try {
+    return url ? new URI(url).host : null
+  } catch(URISyntaxException ignored) {
+    return null
+  }
+}
+
+void probePlayerEndpoint(ChildDeviceWrapper player, String rincon, String ip, String port, String source, Boolean checkStored = false) {
+  String host = endpointUrlHost(ip)
+  if(!(rincon ==~ /RINCON_[0-9A-Fa-f]{12}\d{5}/) || !host ||
+      !(port ==~ /\d{1,5}/) || port.toInteger() < 1 || port.toInteger() > 65535) {
+    logDebug("Endpoint ${source}: ignoring invalid candidate ${rincon} at ${ip}:${port}")
+    return
+  }
+  String oldIp = player.getDataValue('deviceIp')
+  Boolean companion = player.getDataValue('id') != rincon
+  String oldPort = companion ? port : (player.getDataValue('upnpPort') ?: '1400')
+  if(companion) {
+    Map<String, String> addresses = companionAddresses(player)
+    if(!addresses.containsKey(rincon)) { return }
+    oldIp = addresses[rincon]
+  }
+  String dni = player.getDeviceNetworkId()
+  String context = "${source} ${rincon} owner=${dni} ${oldIp}:${oldPort} -> ${ip}:${port}"
+  if(!checkStored && endpointUrlHost(oldIp) == host && oldPort == port) { logTrace("Endpoint unchanged: ${context}"); return }
+  String key = checkStored ? "storedEndpoint:${dni}:${rincon}".toString() : "endpointProbe:${dni}:${rincon}:${host}:${port}".toString()
+  Map probe = [key: key, dni: dni, id: rincon, ip: ip, port: port, oldIp: oldIp, oldPort: oldPort,
+      context: context, companion: companion, checkStored: checkStored, token: UUID.randomUUID().toString(), started: now()]
+  synchronized(appLock('endpointWatchdog')) {
+    Map previous = appMemory().get(key) as Map
+    if(previous?.ip == ip && previous.port == port && previous.oldIp == oldIp && previous.oldPort == oldPort &&
+        now() - (previous.started as Long) < (checkStored ? 60000L : 10000L)) {
+      logDebug("Endpoint probe rate-limited: ${context}")
+      return
+    }
+    appMemory().put(key, probe)
+    if(!checkStored) {
+      setEndpointCheck(probe, 'verifying')
+      scheduleDiscoveryEndpointRefresh()
+    }
+  }
+  logDebug("Endpoint identity probe: ${context}, token=${probe.token}")
+  try {
+    asynchttpGet(checkStored ? 'storedEndpointProbeCallback' : 'playerEndpointProbeCallback',
+        [uri: "http://${host}:${port}/xml/device_description.xml".toString(), timeout: 3, followRedirects: false], probe)
+  } catch(Exception e) {
+    logDebug("Endpoint probe could not be dispatched: ${context}, ${e.message}")
+    // Keep the same completion path without writing a child from the caller's execution.
+    runInMillis(1, 'endpointProbeDispatchFailed', [data: probe, overwrite: false])
+  }
+}
+
+void endpointProbeDispatchFailed(Map probe) {
+  if(probe.checkStored) {
+    storedEndpointProbeCallback(null, probe)
+  } else {
+    playerEndpointProbeCallback(null, probe)
+  }
+}
+
+void storedEndpointProbeCallback(AsyncResponse response, Map probe) {
+  String identity = endpointResponseIdentity(response)
+  logDebug("Stored endpoint probe: ${probe.context}, HTTP ${response?.status}, UDN=${identity}")
+  synchronized(appLock('endpointWatchdog')) {
+    Map active = appMemory().get(probe.key) as Map
+    if(active?.token != probe.token || active.finished) { return }
+    active.finished = true
+    ChildDeviceWrapper player = getChildDevice(probe.dni as String)
+    if(!player || player.getDataValue('id') != probe.id || player.getDataValue('deviceIp') != probe.oldIp ||
+        (player.getDataValue('upnpPort') ?: '1400') != probe.oldPort) { return }
+  }
+  if(identity != "uuid:${probe.id}") { requestEndpointDiscovery(probe) }
+}
+
+String endpointUrlHost(String ip) {
+  if(ip ==~ /(?:\d{1,3}\.){3}\d{1,3}/) {
+    return ip.tokenize('.').every { String octet -> octet.toInteger() <= 255 } ? ip : null
+  }
+  if(!ip?.contains(':')) { return null }
+  String literal = ip.startsWith('[') ? ip : "[${ip}]".toString()
+  return watchdogUriHost("http://${literal}") == literal ? literal : null
+}
+
+void playerEndpointProbeCallback(AsyncResponse response, Map probe) {
+  String identity = endpointResponseIdentity(response)
+  Boolean verified = identity == "uuid:${probe.id}"
+  String oldHost = endpointUrlHost(probe.oldIp as String)
+  String newHost = endpointUrlHost(probe.ip as String)
+  if(verified && oldHost && oldHost.contains(':') != newHost.contains(':')) {
+    logDebug("Verified alternate address family; checking current endpoint first: ${probe.context}")
+    try {
+      asynchttpGet('currentEndpointPreferenceCallback',
+          [uri: "http://${oldHost}:${probe.oldPort}/xml/device_description.xml".toString(), timeout: 3, followRedirects: false], probe)
+    } catch(Exception e) {
+      logDebug("Could not dispatch current endpoint check: ${probe.context}: ${e.message}")
+      finishEndpointProbe(probe, 'keepCurrent', 'alternate verified; current endpoint check could not be dispatched')
+    }
+    return
+  }
+  finishEndpointProbe(probe, verified ? 'verified' : 'failed', "HTTP ${response?.status} UDN=${identity}")
+}
+
+void currentEndpointPreferenceCallback(AsyncResponse response, Map probe) {
+  String identity = endpointResponseIdentity(response)
+  Boolean keepCurrent = identity == "uuid:${probe.id}"
+  finishEndpointProbe(probe, keepCurrent ? 'keepCurrent' : 'verified', "current endpoint HTTP ${response?.status} UDN=${identity}; keep=${keepCurrent}")
+}
+
+String endpointResponseIdentity(AsyncResponse response) {
+  if(response?.status != 200 || response.hasError()) {
+    return null
+  }
+  try {
+    GPathResult description = new XmlSlurper().parseText(response.getData())
+    GPathResult rootDevice = description.children().find { GPathResult node -> xmlLocalName(node) == 'device' } as GPathResult
+    GPathResult identity = rootDevice?.children()?.find { GPathResult node -> xmlLocalName(node) == 'UDN' } as GPathResult
+    return identity?.text()?.trim()
+  } catch(Exception e) {
+    logDebug("Invalid endpoint description: ${e.message}")
+    return null
+  }
+}
+
+/**
+ * Redraw the Discovery speaker table when an identity check starts or finishes. Latest-wins: the table reads the
+ * current check results from app memory, so one pending refresh covers any number of checks.
+ */
+void scheduleDiscoveryEndpointRefresh() {
+  runInMillis(1, 'refreshDiscoveryEndpointChecks', [overwrite: true])
+}
+
+void refreshDiscoveryEndpointChecks() {
+  InstalledAppWrapper discoveryChild = (getChildApps() as List<InstalledAppWrapper>)?.find { InstalledAppWrapper candidate ->
+    candidate.getName() == 'Sonos Advanced Controller - Discovery & Management'
+  }
+  if(discoveryChild == null) { logDebug('No Discovery app to refresh after an endpoint check'); return }
+  logDebug('Refreshing the Discovery speaker table after an endpoint check')
+  try {
+    discoveryChild.endpointChecksChanged()
+  } catch(Exception e) {
+    logWarn("Could not refresh the Discovery speaker table: ${e.message}")
+  }
+}
+
+void setEndpointCheck(Map probe, String status) {
+  String key = "endpointCheck:${probe.dni}:${probe.id}".toString()
+  Map current = appMemory().get(key) as Map
+  if(status == 'verifying' || status == 'verified' || current?.token == probe.token) {
+    appMemory().put(key, [ip: probe.ip, status: status, at: now(), token: probe.token])
+  }
+}
+
+void finishEndpointProbe(Map probe, String outcome, String result) {
+  ChildDeviceWrapper player = getChildDevice(probe.dni as String)
+  Map<String, String> values = [:]
+  logDebug("Endpoint probe result: ${probe.context}, token=${probe.token}, ${result}, outcome=${outcome}")
+  Boolean refreshTable = false
+  try {
+    synchronized(appLock('endpointWatchdog')) {
+      Map active = appMemory().get(probe.key) as Map
+      if(active?.token != probe.token || active.finished) { logDebug("Ignoring superseded endpoint result: ${probe.context}"); return }
+      if(outcome == 'keepCurrent') {
+        String retainedKey = "retainedEndpoint:${probe.dni}:${probe.id}".toString()
+        String previousKey = appMemory().put(retainedKey, probe.key) as String
+        if(previousKey && previousKey != probe.key) {
+          Map previous = appMemory().get(previousKey) as Map
+          if(previous?.finished) { appMemory().remove(previousKey) }
+        }
+        active.finished = true
+      } else {
+        appMemory().remove(probe.key)
+      }
+      if(outcome == 'failed') { setEndpointCheck(probe, 'failed') }
+      refreshTable = true
+      if(!player || outcome != 'verified') { return }
+      if(probe.companion) {
+        Map<String, String> addresses = companionAddresses(player)
+        if(!addresses.containsKey(probe.id) || addresses[probe.id] != probe.oldIp) {
+          logDebug("Ignoring stale companion endpoint: ${probe.context}")
+          return
+        }
+        addresses[probe.id] = probe.ip.toString()
+        values.secondaryDeviceIps = serializeCompanionAddresses(addresses)
+        if(player.getDataValue('rightChannelId') == probe.id) { values.rightChannelDeviceIp = probe.ip.toString() }
+      } else {
+        if(player.getDataValue('id') != probe.id || player.getDataValue('deviceIp') != probe.oldIp ||
+            (player.getDataValue('upnpPort') ?: '1400') != probe.oldPort) {
+          logDebug("Ignoring stale player endpoint: ${probe.context}")
+          return
+        }
+        values = [deviceIp: probe.ip, upnpPort: probe.port]
+      }
+      // Serialize list edits for satellites on the same owner. Call its driver only after unlocking.
+      values.each { String key, String value -> player.updateDataValue(key, value) }
+      if(values) { setEndpointCheck(probe, 'verified') }
+    }
+  } finally {
+    // Scheduled after the address is written, so the redrawn table cannot show the old address as verified.
+    if(refreshTable) {
+      synchronized(appLock('endpointWatchdog')) {
+        String key = "endpointCheck:${probe.dni}:${probe.id}".toString()
+        Map displayed = appMemory().get(key) as Map
+        if(displayed?.token == probe.token && displayed.status == 'verifying') { appMemory().remove(key) }
+      }
+      scheduleDiscoveryEndpointRefresh()
+    }
+  }
+  if(values) {
+    logInfo("Sonos endpoint repaired: ${probe.context}")
+    logDebug("Updated ${values.keySet()} for ${probe.dni}; ${probe.companion ? 'reconciling companions' : 'restarting player'}")
+    notifyPlayerDataChanged(player, values.keySet())
+  }
+}
+
+void reportPlayerEndpointFailure(String dni, String host, String reason) {
+  ChildDeviceWrapper player = dni ? getChildDevice(dni) : null
+  String stored = player?.getDataValue('deviceIp')
+  if(!player || !endpointUrlHost(host) || endpointUrlHost(stored) != endpointUrlHost(host)) {
+    logDebug("Ignoring endpoint failure for ${dni} at ${host}; stored address is ${player?.getDataValue('deviceIp')}: ${reason}")
+    return
+  }
+  logDebug("Endpoint failure reported for ${dni} (${player.getDataValue('id')}) at ${host}: ${reason}; checking stored identity")
+  probePlayerEndpoint(player, player.getDataValue('id'), stored, player.getDataValue('upnpPort') ?: '1400', reason, true)
+}
+
+void requestEndpointDiscovery(Map probe) {
+  synchronized(appLock('endpointWatchdog')) {
+    Map targets = appMemory().get('endpointRecoveryTargets') as Map ?: [:]
+    targets[probe.dni] = [dni: probe.dni, id: probe.id, ip: probe.oldIp, port: probe.oldPort]
+    appMemory().put('endpointRecoveryTargets', targets)
+    if(appMemory().get('endpointScanReserved') == true) { return }
+    Integer delay = endpointScanCooldownSeconds()
+    if(delay > 0) {
+      runIn(delay, 'retryEndpointDiscovery', [overwrite: true])
+      return
+    }
+    appMemory().put('endpointScanReserved', true)
+  }
+  runInMillis(1, 'startEndpointDiscovery', [overwrite: true])
+}
+
+Integer endpointScanCooldownSeconds() {
+  Long startedAt = appMemory().get('endpointScanWindow') as Long
+  Long remaining = startedAt == null ? 0L : ENDPOINT_SCAN_COOLDOWN_SECONDS * 1000L - (now() - startedAt)
+  return remaining > 0L ? ((remaining + 999L).intdiv(1000L) as Integer) : 0
+}
+
+void retryEndpointDiscovery() {
+  synchronized(appLock('endpointWatchdog')) {
+    if(appMemory().get('endpointScanReserved') == true) { return }
+    Integer delay = endpointScanCooldownSeconds()
+    if(delay > 0) {
+      runIn(delay, 'retryEndpointDiscovery', [overwrite: true])
+      return
+    }
+    Map targets = appMemory().remove('endpointRecoveryTargets') as Map
+    if(!targets) { return }
+    if(!targets.values().any { Map target ->
+      ChildDeviceWrapper player = getChildDevice(target.dni.toString())
+      return player?.getDataValue('id') == target.id && player.getDataValue('deviceIp') == target.ip &&
+          (player.getDataValue('upnpPort') ?: '1400') == target.port
+    }) { return }
+    appMemory().put('endpointScanWindow', now())
+  }
+  logDebug('Retrying SSDP for unresolved speaker addresses')
+  listenForEndpointDiscovery()
+}
+
+void startEndpointDiscovery() {
+  synchronized(appLock('endpointWatchdog')) {
+    appMemory().remove('endpointScanReserved')
+    appMemory().put('endpointScanWindow', now())
+    runIn(endpointScanCooldownSeconds(), 'retryEndpointDiscovery', [overwrite: true])
+  }
+  listenForEndpointDiscovery()
+}
+
+void listenForEndpointDiscovery() {
+  logDebug("Starting ${ENDPOINT_SCAN_WINDOW_SECONDS}-second endpoint SSDP scan")
+  unsubscribe('endpointSsdpEvent')
+  runIn(ENDPOINT_SCAN_WINDOW_SECONDS, 'stopEndpointDiscovery', [overwrite: true])
+  subscribe(location, 'ssdpTerm.upnp:rootdevice', 'endpointSsdpEvent')
+  subscribe(location, 'ssdpTerm.urn:schemas-upnp-org:device:ZonePlayer:1', 'endpointSsdpEvent')
+  sendHubCommand(new hubitat.device.HubAction('lan discovery upnp:rootdevice', hubitat.device.Protocol.LAN))
+  sendHubCommand(new hubitat.device.HubAction('lan discovery ssdp:all', hubitat.device.Protocol.LAN))
+}
+
+void stopEndpointDiscovery() { unsubscribe('endpointSsdpEvent'); logDebug('Endpoint SSDP scan closed') }
+
+void endpointSsdpEvent(Event event) {
+  Long started = appMemory().get('endpointScanWindow') as Long
+  if(started == null || now() - started >= ENDPOINT_SCAN_WINDOW_SECONDS * 1000L) { logDebug('Ignoring SSDP outside endpoint scan window'); return }
+  processEndpointSsdpReply(parseLanMessage(event?.description))
+}
+
+void processEndpointSsdpReply(Map parsed) {
+  String usn = (parsed?.ssdpUSN ?: parsed?.headers?.USN ?: parsed?.headers?.usn)?.toString()
+  java.util.regex.Matcher identity = (usn ?: '') =~ /(?i)^uuid:(RINCON_[0-9a-f]{12}\d{5})(?:::|$)/
+  if(!identity.find() || !(parsed?.networkAddress?.toString() ==~ /[0-9A-Fa-f]{8}/)) { return }
+  String rincon = identity.group(1).toUpperCase(Locale.ROOT)
+  String ip = convertHexToIP(parsed.networkAddress as String)
+  // A host may advertise only its root zone; verify each installed zone on that same MAC at its own port.
+  String macPrefix = rincon.substring(0, 19)
+  logDebug("Endpoint SSDP reply: ${usn} at ${ip}")
+  endpointOwners().each { String id, List<ChildDeviceWrapper> players ->
+    if(id.startsWith(macPrefix) && id ==~ /RINCON_[0-9A-Fa-f]{12}\d{5}/) {
+      players.each { ChildDeviceWrapper child -> probePlayerEndpoint(child, id, ip, id.substring(19).toInteger().toString(), 'SSDP') }
+    }
   }
 }
 
@@ -8421,6 +8785,7 @@ void setZgtPayload(Map<String, Object> payload) {
       }
     }
     if(publish) { runInMillis(1, 'publishZgtPlayerAttributes', [overwrite: true]) }
+    if(publish && payload.endpoints instanceof List) { observePlayerEndpoints((List<Map>)payload.endpoints) }
     if(membershipChanged) { queueVolumeRecalculation([], [], true) }
     if(publish && payload.requested != true) {
       String token = null
@@ -10532,7 +10897,7 @@ void versionCheckCallback(AsyncResponse response, Map data) {
     }
     if(stage == 'appCode') {
       String source = ok ? response.getJson()?.source?.toString() : null
-      def matcher = source ? (source =~ /version:\s*['"]([^'"]+)['"]/) : null
+      java.util.regex.Matcher matcher = source ? (source =~ /version:\s*['"]([^'"]+)['"]/) : null
       if(matcher && matcher.find()) { job.appVersion = matcher.group(1) }
       versionCheckManifest(job)
       return
@@ -10567,7 +10932,7 @@ void versionCheckCallback(AsyncResponse response, Map data) {
       String installedVersion = null
       String error = null
       if(stage == 'driverCode' && source) {
-        def matcher = source =~ /version:\s*['"]([^'"]+)['"]/; if(matcher.find()) { installedVersion = matcher.group(1) }
+        java.util.regex.Matcher matcher = source =~ /version:\s*['"]([^'"]+)['"]/; if(matcher.find()) { installedVersion = matcher.group(1) }
       }
       versionCheckRecordArtifact(artifact, installedVersion, error)
       versionCheckNextArtifact(job)
@@ -10739,6 +11104,12 @@ void localControlCallback(AsyncResponse response, Map data) {
   Integer attempt = retryRequest?.attempt as Integer ?: 1
   Integer statusCode = getHttpStatusCode(response)
   Boolean responseHasError = response?.hasError() == true
+  if((responseHasError || statusCode == null || statusCode < 200 || statusCode >= 300) && retryRequest?.params?.uri) {
+    String host = watchdogUriHost(retryRequest.params.uri.toString())
+    getCurrentPlayerDevices().findAll { ChildDeviceWrapper child -> host && endpointUrlHost(child.getDataValue('deviceIp')) == host }.each { ChildDeviceWrapper child ->
+      reportPlayerEndpointFailure(child.getDeviceNetworkId(), host, "local API HTTP ${statusCode} request=${requestId}")
+    }
+  }
   logDebug("Local HTTP callback request=${requestId ?: 'untracked'} attempt=${attempt} attemptId=${attemptId ?: 'untracked'} status=${statusCode ?: 'none'} error=${responseHasError} receivedAt=${now()}")
   if(response == null || statusCode != 200 || responseHasError) {
     logError("Request returned HTTP status ${statusCode ?: 'none'}")
@@ -10903,7 +11274,7 @@ void updateCheckAppCodeCallback(AsyncResponse response, Map data) {
   try {
     Object parsed = response != null && !response.hasError() && response.status == 200 ? response.getJson() : null
     if(parsed instanceof Map && ((Map)parsed).source) {
-      def matcher = ((Map)parsed).source.toString() =~ /version:\s*['"]([^'"]+)['"]/
+      java.util.regex.Matcher matcher = ((Map)parsed).source.toString() =~ /version:\s*['"]([^'"]+)['"]/
       if(matcher) { version = matcher[0][1] }
     }
   } catch(Exception e) { logDebug("Could not read installed app version: ${e.message}") }

@@ -139,7 +139,8 @@ call the ungated parent, and the parent holds nothing while it calls them. Any o
    **Exception: replaceable snapshots.** When the entry point stores a whole latest-wins value in app memory and the
    callback only delivers what memory holds, use `overwrite: true` with a handler per snapshot kind and no `data`,
    so repeated reports keep one pending job instead of one per report. Today these are the catalog snapshots
-   (`putCatalogSnapshot` → `deliverFavoritesCatalogSnapshot` / `deliverPlaylistsCatalogSnapshot`). Never use it for a
+   (`putCatalogSnapshot` → `deliverFavoritesCatalogSnapshot` / `deliverPlaylistsCatalogSnapshot`) and the endpoint
+   check results the Discovery table reads (`scheduleDiscoveryEndpointRefresh` → `refreshDiscoveryEndpointChecks`). Never use it for a
    callback that carries an individual event, delta or command in `data` (AVT, RC, attribute updates, group
    operations, announcements): overwrite would drop it.
 3. No `PENDING_*` queue, `*DrainScheduled` flag, received-ID dedupe, ack or retry loop exists only to carry

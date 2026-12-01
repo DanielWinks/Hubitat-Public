@@ -216,6 +216,11 @@ class SonosAppGroupDouble extends ChildDeviceWrapper {
 }
 
 /** An existing player device that records what the app tells the driver after changing its data. */
+class RecordingDiscoveryApp extends dwinks.hubitat.stubs.MockInstalledApp {
+  Integer endpointRefreshes = 0
+  void endpointChecksChanged() { endpointRefreshes++ }
+}
+
 class RecordingPlayerDevice extends dwinks.hubitat.stubs.MockDevice {
   List<Boolean> provisioningCalls = []
   Integer initializeCalls = 0
@@ -4704,6 +4709,281 @@ class SonosAdvancedAppSpec extends Specification {
     existing.dataValues.upnpPort == '1400'
     existing.dataValues.hostId == 'RINCON_542A1B67195401400'
     existing.provisioningCalls.isEmpty()
+  }
+
+  def "topology endpoint changes require a matching device description before repairing an installed player"() {
+    given:
+    String id = 'RINCON_542A1B67195401400'
+    RecordingPlayerDevice player = new RecordingPlayerDevice(deviceNetworkId: '542A1B671954')
+    player.dataValues.putAll(id: id, deviceIp: '192.0.2.10', rightChannelDeviceIp: '192.0.2.20')
+    appScript.children << player
+
+    when:
+    appScript.setZgtPayload([requested: true, sourceDni: player.deviceNetworkId, followersByCoordinator: [:],
+      groupNamesById: [:], endpoints: [[id: id, location: 'http://192.0.2.11:1400/xml/device_description.xml']]])
+    Map probe = appScript.asyncCalls.find { it.cb == 'playerEndpointProbeCallback' }
+    appScript.playerEndpointProbeCallback(
+      new AsyncResponse(status: 200, data: '<root><device><UDN>uuid:other</UDN></device></root>'), probe.data as Map)
+
+    then:
+    probe.params.uri == 'http://192.0.2.11:1400/xml/device_description.xml'
+    player.dataValues.deviceIp == '192.0.2.10'
+    player.provisioningCalls.empty
+
+    when:
+    AsyncResponse verified = new AsyncResponse(status: 200, data: "<root xmlns='urn:schemas-upnp-org:device-1-0'><device><UDN>uuid:${id}</UDN></device></root>")
+    appScript.observePlayerEndpoints([[id: id, ip: '192.0.2.11', port: 1400]])
+    appScript.playerEndpointProbeCallback(verified, probe.data as Map)
+    assert player.dataValues.deviceIp == '192.0.2.10'
+    probe = appScript.asyncCalls.last()
+    appScript.playerEndpointProbeCallback(verified, probe.data as Map)
+
+    then:
+    player.dataValues.deviceIp == '192.0.2.11'
+    player.dataValues.rightChannelDeviceIp == '192.0.2.20'
+    player.provisioningCalls == [true]
+  }
+
+  void "an unverified competitor cannot cancel an IPv6 repair of either installed reference"() {
+    given:
+    String id = 'RINCON_542A1B67195401400'
+    RecordingPlayerDevice player = new RecordingPlayerDevice(deviceNetworkId: '542A1B671954')
+    player.dataValues.putAll(id: id, deviceIp: '192.0.2.10')
+    RecordingPlayerDevice owner = new RecordingPlayerDevice(deviceNetworkId: 'AABBCCDDEEFF')
+    owner.dataValues.putAll(id: 'RINCON_AABBCCDDEEFF01400', secondaryIds: id, secondaryDeviceIps: '192.0.2.10')
+    appScript.children.addAll([player, owner])
+
+    when:
+    appScript.observePlayerEndpoints([[id: id, location: 'http://[2001:db8::42]:1400/xml/device_description.xml']])
+    appScript.observePlayerEndpoints([[id: id, ip: '192.0.2.99', port: 1400]])
+    List<Map> probes = appScript.asyncCalls.findAll { it.cb == 'playerEndpointProbeCallback' }
+    probes.each { Map call ->
+      AsyncResponse response = call.params.uri.contains('2001:db8::42') ?
+          new AsyncResponse(data: "<root><device><UDN>uuid:${id}</UDN></device></root>") : new AsyncResponse(status: 404)
+      appScript.playerEndpointProbeCallback(response, call.data as Map)
+    }
+    appScript.asyncCalls.findAll { it.cb == 'currentEndpointPreferenceCallback' }.each { Map call ->
+      appScript.currentEndpointPreferenceCallback(null, call.data as Map)
+    }
+
+    then:
+    probes.size() == 4
+    player.dataValues.deviceIp == '[2001:db8::42]'
+    owner.dataValues.secondaryDeviceIps == '[2001:db8::42]'
+    player.provisioningCalls == [true]
+    owner.provisioningCalls == [false]
+  }
+
+  void "a verified dual-stack alternate does not displace a working address or leave a stale verification badge"() {
+    given:
+    String id = 'RINCON_542A1B67195401400'
+    RecordingPlayerDevice player = new RecordingPlayerDevice(deviceNetworkId: '542A1B671954')
+    player.dataValues.putAll(id: id, deviceIp: '192.0.2.10')
+    appScript.children << player
+    AsyncResponse identity = new AsyncResponse(data: "<root><device><UDN>uuid:${id}</UDN></device></root>")
+
+    when:
+    appScript.observePlayerEndpoints([[id: id, ip: '[2001:db8::42]', port: 1400]])
+    appScript.playerEndpointProbeCallback(identity, appScript.asyncCalls.last().data as Map)
+    Map check = appScript.asyncCalls.last()
+    appScript.currentEndpointPreferenceCallback(identity, check.data as Map)
+
+    then:
+    check.params.uri == 'http://192.0.2.10:1400/xml/device_description.xml'
+    player.dataValues.deviceIp == '192.0.2.10'
+    player.provisioningCalls.empty
+    appScript.getProvisioningSnapshot().playerRows.find { it.id == id }.endpointCheck == null
+
+    when:
+    appScript.observePlayerEndpoints([[id: id, ip: '192.0.2.11', port: 1400]])
+    Map probe = appScript.asyncCalls.last().data as Map
+    player.dataValues.deviceIp = '192.0.2.12'
+    appScript.playerEndpointProbeCallback(identity, probe)
+
+    then:
+    player.dataValues.deviceIp == '192.0.2.12'
+    appScript.getProvisioningSnapshot().playerRows.find { it.id == id }.endpointCheck == null
+  }
+
+  void "endpoint recovery schedules one follow-up scan only when the original address is still installed"() {
+    given:
+    String id = 'RINCON_542A1B67195401400'
+    RecordingPlayerDevice player = new RecordingPlayerDevice(deviceNetworkId: '542A1B671954')
+    player.dataValues.putAll(id: id, deviceIp: '192.0.2.10')
+    appScript.children << player
+    appScript.reportPlayerEndpointFailure(player.deviceNetworkId, '192.0.2.10', 'transport HTTP 500')
+    Map clock = [millis: 1000L]
+    appScript.metaClass.now = { -> clock.millis as Long }
+    appScript.storedEndpointProbeCallback(null, appScript.asyncCalls.last().data as Map)
+
+    expect:
+    appScript.scheduled.any { it[1] == 'startEndpointDiscovery' }
+    !appScript.scheduled.any { it[1] == 'retryEndpointDiscovery' }
+
+    when:
+    clock.millis = 31000L
+    appScript.startEndpointDiscovery()
+    clock.millis = 61000L
+    appScript.retryEndpointDiscovery()
+
+    then:
+    appScript.hubCommands.size() == 2
+    appScript.scheduled.any { it[0] == 30 && it[1] == 'retryEndpointDiscovery' }
+
+    when:
+    player.dataValues.deviceIp = currentIp
+    clock.millis = 91000L
+    appScript.retryEndpointDiscovery()
+    clock.millis = 151000L
+    appScript.retryEndpointDiscovery()
+
+    then:
+    appScript.hubCommands.size() == 2 + commands
+
+    where:
+    currentIp    | commands
+    '192.0.2.10' | 2
+    '192.0.2.11' | 0
+  }
+
+  void "the Discovery table is redrawn when an endpoint check starts and after a verified address is written"() {
+    given:
+    String id = 'RINCON_542A1B67195401400'
+    RecordingPlayerDevice player = new RecordingPlayerDevice(deviceNetworkId: '542A1B671954')
+    player.dataValues.putAll(id: id, deviceIp: '192.0.2.10')
+    appScript.children << player
+    RecordingDiscoveryApp discovery = new RecordingDiscoveryApp(id: 900L, name: 'Sonos Advanced Controller - Discovery & Management')
+    appScript.app.childApps << discovery
+
+    when: 'a check starts'
+    appScript.observePlayerEndpoints([[id: id, ip: '192.0.2.11', port: 1400]], 'Discovery')
+    List refresh = appScript.scheduled.find { it[1] == 'refreshDiscoveryEndpointChecks' }
+    appScript.refreshDiscoveryEndpointChecks()
+
+    then:
+    refresh[0] == 1 && refresh[2].overwrite == true && refresh[2].data == null
+    discovery.endpointRefreshes == 1
+    appScript.getProvisioningSnapshot().playerRows.find { it.id == id }.endpointCheck.status == 'verifying'
+
+    when: 'the check verifies the speaker'
+    appScript.scheduled.clear()
+    Map probe = appScript.asyncCalls.find { it.cb == 'playerEndpointProbeCallback' }.data as Map
+    appScript.playerEndpointProbeCallback(new AsyncResponse(data: "<root><device><UDN>uuid:${id}</UDN></device></root>"), probe)
+    appScript.refreshDiscoveryEndpointChecks()
+
+    then:
+    appScript.scheduled.count { it[1] == 'refreshDiscoveryEndpointChecks' } == 1
+    discovery.endpointRefreshes == 2
+    Map row = appScript.getProvisioningSnapshot().playerRows.find { it.id == id }
+    row.ip == '192.0.2.11' && row.endpointCheck.status == 'verified'
+  }
+
+  void "failure at a stored address starts discovery only if identity cannot be confirmed"() {
+    given:
+    RecordingPlayerDevice player = new RecordingPlayerDevice(deviceNetworkId: '542A1B671954')
+    String id = 'RINCON_542A1B67195401400'
+    player.dataValues.putAll(deviceIp: '192.0.2.10', id: id)
+    appScript.children << player
+
+    when:
+    appScript.reportPlayerEndpointFailure(player.deviceNetworkId, '192.0.2.9', 'stale failure')
+
+    then:
+    !appScript.scheduled.any { it[1] == 'startEndpointDiscovery' }
+
+    when:
+    appScript.reportPlayerEndpointFailure(player.deviceNetworkId, '192.0.2.10', 'transport HTTP 500')
+
+    then:
+    !appScript.scheduled.any { it[1] == 'startEndpointDiscovery' }
+
+    when:
+    appScript.reportPlayerEndpointFailure(player.deviceNetworkId, '192.0.2.10', 'subscription HTTP 404')
+    List probes = appScript.asyncCalls.findAll { it.cb == 'storedEndpointProbeCallback' }
+    appScript.storedEndpointProbeCallback(reply, probes.first().data as Map)
+
+    then:
+    probes.size() == 1
+    appScript.scheduled.count { it[1] == 'startEndpointDiscovery' } == scans
+
+    where:
+    reply                                                                                                           | scans
+    new AsyncResponse(status: 200, data: '<root><device><UDN>uuid:RINCON_542A1B67195401400</UDN></device></root>') | 0
+    new AsyncResponse(status: 200, data: '<root><device><UDN>uuid:other</UDN></device></root>')                    | 1
+    new AsyncResponse(status: 200, data: 'not XML')                                                                | 1
+    new AsyncResponse(status: 500)                                                                                 | 1
+    null                                                                                                            | 1
+  }
+
+  void "a verified companion with a missing address is repaired without shifting other addresses"() {
+    given:
+    String missing = 'RINCON_AABBCCDDEE0101400'
+    String known = 'RINCON_AABBCCDDEE0201400'
+    String id = 'RINCON_542A1B67195401400'
+    RecordingPlayerDevice player = new RecordingPlayerDevice(deviceNetworkId: '542A1B671954')
+    player.dataValues.putAll(id: id, deviceIp: '192.0.2.10', secondaryIds: "${missing},${known}".toString(),
+        secondaryDeviceIps: ',192.0.2.12')
+    appScript.children << player
+
+    expect:
+    appScript.getProvisioningSnapshot().playerRows.find { it.id == id }.secondaries*.deviceIp == [null, '192.0.2.12']
+
+    when:
+    appScript.observePlayerEndpoints([[id: missing, ip: '192.0.2.11', port: 1400]])
+    appScript.playerEndpointProbeCallback(
+        new AsyncResponse(data: "<root><device><UDN>uuid:${missing}</UDN></device></root>"), appScript.asyncCalls.last().data as Map)
+
+    then:
+    player.dataValues.secondaryDeviceIps == '192.0.2.11,192.0.2.12'
+    player.provisioningCalls == [false]
+  }
+
+  void "verified companion moves repair only current membership including the stereo child address"() {
+    given:
+    String right = 'RINCON_AABBCCDDEE0101400'
+    String sub = 'RINCON_AABBCCDDEE0201400'
+    RecordingPlayerDevice player = new RecordingPlayerDevice(deviceNetworkId: '542A1B671954')
+    player.dataValues.putAll(id: 'RINCON_542A1B67195401400', deviceIp: '192.0.2.10', secondaryIds: "${right},${sub}".toString(),
+      secondaryDeviceIps: '192.0.2.11,192.0.2.12', rightChannelId: right, rightChannelDeviceIp: '192.0.2.11')
+    appScript.children << player
+
+    when:
+    appScript.observePlayerEndpoints([[id: right, ip: '192.0.2.21', port: 1400], [id: sub, ip: '192.0.2.22', port: 1400]])
+    appScript.asyncCalls.findAll { it.cb == 'playerEndpointProbeCallback' }.reverseEach { Map call ->
+      appScript.playerEndpointProbeCallback(new AsyncResponse(data: "<root><device><UDN>uuid:${call.data.id}</UDN></device></root>"), call.data)
+    }
+
+    then:
+    player.dataValues.secondaryDeviceIps == '192.0.2.21,192.0.2.22'
+    player.dataValues.rightChannelDeviceIp == '192.0.2.21'
+    player.provisioningCalls == [false, false]
+
+    when:
+    appScript.observePlayerEndpoints([[id: sub, ip: '192.0.2.30', port: 1400]])
+    Map pending = appScript.asyncCalls.last().data
+    player.dataValues.putAll(secondaryIds: right, secondaryDeviceIps: '192.0.2.21')
+    appScript.playerEndpointProbeCallback(new AsyncResponse(data: "<root><device><UDN>uuid:${sub}</UDN></device></root>"), pending)
+
+    then:
+    player.dataValues.secondaryDeviceIps == '192.0.2.21'
+    player.provisioningCalls == [false, false]
+  }
+
+  def "an SSDP root announcement verifies an installed zone at its own UPnP port"() {
+    given:
+    RecordingPlayerDevice player = new RecordingPlayerDevice(deviceNetworkId: '542A1B671954:1401')
+    player.dataValues.putAll(id: 'RINCON_542A1B67195401401', deviceIp: '192.0.2.10', upnpPort: '1401')
+    appScript.children << player
+
+    when:
+    2.times {
+      appScript.processEndpointSsdpReply([ssdpUSN: 'uuid:RINCON_542A1B67195401400::upnp:rootdevice', networkAddress: 'C000020B'])
+    }
+
+    then:
+    appScript.asyncCalls.findAll { it.cb == 'playerEndpointProbeCallback' }*.params*.uri ==
+      ['http://192.0.2.11:1401/xml/device_description.xml']
+    player.dataValues.deviceIp == '192.0.2.10'
   }
 
   def "a changed speaker address queues sequenced setup and a changed companion only reconciles its children"() {

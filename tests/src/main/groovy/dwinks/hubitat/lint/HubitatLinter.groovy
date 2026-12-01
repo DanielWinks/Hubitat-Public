@@ -16,6 +16,7 @@ import dwinks.hubitat.lint.rules.Rule
 import dwinks.hubitat.lint.rules.SandboxRule
 import dwinks.hubitat.lint.rules.StringLengthPropertyRule
 import dwinks.hubitat.lint.rules.SyntaxRule
+import dwinks.hubitat.lint.rules.SonosExplicitTypeRule
 import groovy.transform.CompileStatic
 
 import java.nio.file.FileVisitOption
@@ -63,6 +64,7 @@ class HubitatLinter {
 
     List<Rule> rules = [
       new SyntaxRule(),
+      new SonosExplicitTypeRule(),
       new MetadataRule(),
       ImportRule.fromResource(),
       new CompileStaticRule(),

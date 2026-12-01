@@ -4042,6 +4042,30 @@ class SonosAdvPlayerSpec extends Specification {
     driver.scheduled.any { List row -> row[1] == 'retryUpnpAvTransport' && row[0] == driver.UPNP_RETRY_BASE_DELAY_SECONDS }
   }
 
+  void "a rejected or unanswered subscription asks the app to check the address it was sent to"() {
+    given:
+    List<List> failures = []
+    driver.metaClass.getParent = { -> new Expando(reportPlayerEndpointFailure: { String dni, String host, String reason ->
+      failures << [dni, host, reason]
+    }) }
+
+    when: 'another device on the old address rejects the SUBSCRIBE'
+    driver.upnpSubscribeGeneric('subscribeToHtControlEvents', 'htControl', '/htcontrol', 'callback', '/HTControl/Event')
+    rawConnections[0].options.inputReader.call('HTTP/1.1 404 Not Found\r\n\r\n')
+
+    then:
+    failures.size() == 1
+    failures[0][1] == '192.168.1.50'
+    failures[0][2].contains('htControl') && failures[0][2].contains('404')
+
+    when: 'an accepted SUBSCRIBE is not a failure'
+    driver.upnpSubscribeGeneric('subscribeToAVTransport', 'avTransport', '/avt', 'callback', '/MediaRenderer/AVTransport/Event')
+    rawConnections.last().options.inputReader.call('HTTP/1.1 200 OK\r\nSID: uuid:avt\r\nTIMEOUT: Second-3600\r\n\r\n')
+
+    then:
+    failures.size() == 1
+  }
+
   def "HTControl subscription uses the service event URL accepted by Sonos"() {
     when:
     driver.subscribeToHtControlEvents()
@@ -4149,6 +4173,29 @@ class SonosAdvPlayerSpec extends Specification {
     rawConnections.size() == 1
   }
 
+  void "transport timeouts and server errors both request an identity check"() {
+    given:
+    List<List> failures = []
+    driver.metaClass.getParent = { -> new Expando(reportPlayerEndpointFailure: { String dni, String host, String reason ->
+      failures << [dni, host, reason]
+    }) }
+    Map request = [endpointHost: '192.0.2.10']
+
+    when:
+    driver.transportStatusSoapCallback(new AsyncResponse(status: 408), request)
+    driver.transportCommandSoapCallback(new AsyncResponse(status: 500), request)
+    driver.transportStatusSoapCallback(new AsyncResponse(status: 200, data: '<html/>'), request)
+    driver.transportCommandSoapCallback(new AsyncResponse(status: 200, data: '<html/>'), request + [action: 'Play'])
+    driver.transportCommandSoapCallback(new AsyncResponse(status: 200, data:
+        '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:PlayResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/></s:Body></s:Envelope>'),
+        request + [action: 'Play'])
+
+    then:
+    failures*.getAt(1) == ['192.0.2.10'] * 4
+    failures[0][2].contains('408') && failures[1][2].contains('500')
+    failures[2][2].contains('GetTransportInfo HTTP 200') && failures[3][2].contains('Play HTTP 200')
+  }
+
   def "ZGT XML guards reject blank outer and nested payloads"() {
     expect:
     !driver.isPlausibleXmlPayload(null)
@@ -4168,9 +4215,9 @@ class SonosAdvPlayerSpec extends Specification {
     given:
     String topology = '<ZoneGroupState><ZoneGroups><ZoneGroup ID="RINCON_A:1" Coordinator="RINCON_A">' +
       '<ZoneGroupMember UUID="RINCON_A" ZoneName="Living Room"/>' +
-      '<ZoneGroupMember UUID="RINCON_B" ZoneName="Kitchen"/>' +
+      '<ZoneGroupMember UUID="RINCON_B" ZoneName="Kitchen" Location="http://192.0.2.10:1400/xml/device_description.xml"/>' +
       '<ZoneGroupMember UUID="RINCON_HIDDEN" ZoneName="Hidden" Invisible="1"/>' +
-      '<ZoneGroupMember UUID="RINCON_BAR" ZoneName="Theater"><Satellite UUID="RINCON_SAT" ZoneName="Sub"/></ZoneGroupMember>' +
+      '<ZoneGroupMember UUID="RINCON_BAR" ZoneName="Theater"><Satellite UUID="RINCON_SAT" ZoneName="Sub" Location="http://192.0.2.12:1400/xml/device_description.xml"/></ZoneGroupMember>' +
       '</ZoneGroup></ZoneGroups></ZoneGroupState>'
     String escaped = topology.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
     String xml = '<propertyset><property><ZoneGroupState>' + escaped + '</ZoneGroupState></property></propertyset>'
@@ -4183,6 +4230,8 @@ class SonosAdvPlayerSpec extends Specification {
     !payload.followersByCoordinator.RINCON_A.contains('RINCON_HIDDEN')
     !payload.followersByCoordinator.RINCON_A.contains('RINCON_SAT')
     payload.groupNamesById['RINCON_A:1'] == 'Living Room'
+    payload.endpoints == [[id: 'RINCON_B', location: 'http://192.0.2.10:1400/xml/device_description.xml'],
+      [id: 'RINCON_SAT', location: 'http://192.0.2.12:1400/xml/device_description.xml']]
   }
 
   def "coordinator AVT parse sends sendEvent-ready events straight to the parent and publishes nothing itself"() {

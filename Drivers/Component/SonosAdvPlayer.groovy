@@ -4863,6 +4863,7 @@ Map<String, Object> zgtPayloadFromGroups(List<Map> groups) {
   Map<String, String> groupNamesById = [:]
   // Sonos keeps a group's ID when its coordinator changes, so the ID need not start with the coordinator's RINCON.
   Map<String, String> groupIdsByCoordinator = [:]
+  List<Map> endpoints = []
   groups.each { Map group ->
     String coordinator = group?.coordinatorId?.toString()
     String groupId = group?.groupId?.toString()
@@ -4871,6 +4872,10 @@ Map<String, Object> zgtPayloadFromGroups(List<Map> groups) {
     if(group.members instanceof List) {
       ((List<Map>)group.members).each { Map member ->
         String rincon = member?.playerId?.toString()
+        if(rincon && member.location) { endpoints << [id: rincon, location: member.location.toString()] }
+        member.secondaries?.each { Map satellite ->
+          if(satellite.playerId && satellite.location) { endpoints << [id: satellite.playerId, location: satellite.location] }
+        }
         Boolean invisible = member?.invisible == true || member?.invisible?.toString() == '1'
         if(rincon && rincon != coordinator && !invisible) { followers.add(rincon) }
       }
@@ -4881,7 +4886,7 @@ Map<String, Object> zgtPayloadFromGroups(List<Map> groups) {
     groupNamesById[groupId] = groupName
   }
   return [followersByCoordinator: followersByCoordinator, groupNamesById: groupNamesById,
-    groupIdsByCoordinator: groupIdsByCoordinator]
+    groupIdsByCoordinator: groupIdsByCoordinator, endpoints: endpoints]
 }
 
 /** Send the parsed ZGT snapshot straight to the parent app. */
@@ -6301,6 +6306,7 @@ void dispatchUpnpRequest(Map entry, Map request) {
   try {
     synchronized(entry.lock) {
       if(entry.active?.guid != guid || request.phase != 'dispatching') { return }
+      request.endpointHost = host
       entry.socket = interfaces.rawSocket
       dispatchOwned = true
     }
@@ -6468,6 +6474,7 @@ void completeUpnpCurrent(Map entry, Map request, Map response, String error) {
     closeDetachedUpnpSocket(socket, request)
     if(staleOwnerSid) { unsubscribeOrphanedSid(request.sidKey as String, staleOwnerSid) }
     completeStartupSubscription(request, startupSuccess, !retryScheduled)
+    if(response?.status != 200) { reportSubscriptionEndpointFailure(request, "HTTP ${response?.status} ${error ?: ''}") }
     Boolean released = false
     synchronized(entry.lock) {
       if(entry.active?.guid == request.guid && request.phase == 'complete') {
@@ -6611,12 +6618,49 @@ void upnpSubscriptionWatchdog(Map data) {
   }
   closeDetachedUpnpSocket(socket, request)
   if(!retryScheduled) { completeStartupSubscription(request, false, true) }
+  reportSubscriptionEndpointFailure(request, 'timeout')
   synchronized(entry.lock) {
     if(entry.active?.guid == guid && request.phase == 'expired') { entry.active = null }
     else { return }
   }
   dispatchNextUpnpRequest(entry)
 }
+
+void reportSubscriptionEndpointFailure(Map request, String reason) {
+  if(request.operation != 'unsubscribe') {
+    reportEndpointFailure(request.endpointHost as String, "subscription ${request.sidKey} request=${request.guid} ${reason}")
+  }
+}
+
+void reportEndpointFailure(String host, String reason) {
+  if(!host) { logDebug("Endpoint failure not reported (no host): ${reason}"); return }
+  logDebug("Reporting endpoint failure to the app: host=${host}, ${reason}")
+  try {
+    parent?.reportPlayerEndpointFailure(getDNI(), host, reason)
+  } catch(Exception e) {
+    logDebug("Could not report Sonos endpoint failure: ${e.message}")
+  }
+}
+
+void reportTransportEndpointFailure(AsyncResponse response, Map data) {
+  Integer status = response?.status
+  if(status == null || status < 200 || status >= 300 || response.hasError()) {
+    reportEndpointFailure(data?.endpointHost?.toString(), "transport ${data?.action ?: 'status'} HTTP ${status} request=${data?.transportCommandId}")
+  }
+}
+
+GPathResult transportSoapReply(AsyncResponse response, String action) {
+  if(response?.status != 200 || response.hasError() || !action) { return null }
+  try {
+    GPathResult envelope = new XmlSlurper().parseText(response.getData()?.toString() ?: '')
+    GPathResult body = findDirectXmlChild(envelope, 'Body')
+    return findDirectXmlChild(body, "${action}Response".toString())
+  } catch(Exception e) {
+    logDebug("Invalid UPnP ${action} response: ${e.message}")
+    return null
+  }
+}
+
 void socketStatus(String status) { logDebug("UPnP raw socket status (diagnostic only): ${status}") }
 
 void invalidateUpnpRequestsForDevice() {
@@ -7278,7 +7322,8 @@ void setDeviceIp(String ipAddress) {
   setDeviceDataValue('deviceIp', ipAddress)
 }
 List<String> getSecondaryDeviceIps() {
-  return splitTokens(getDeviceDataValue('secondaryDeviceIps')?.toString(), ',')
+  String addresses = getDeviceDataValue('secondaryDeviceIps')?.toString()
+  return addresses ? addresses.split(',', -1).toList() : []
 }
 void setSecondaryDeviceIps(List<String> ipAddresses) {
   setDeviceDataValue('secondaryDeviceIps', ipAddresses.join(','))
@@ -8254,10 +8299,16 @@ void getPlaybackStatus() {
   Map active = runtimeState[TRANSPORT_ACTIVE_KEY] instanceof Map
       ? (Map)runtimeState[TRANSPORT_ACTIVE_KEY] : null
   postAsyncHttp('transportStatusSoapCallback', params,
-      active != null && active.statusQueryPending == true ? [transportCommandId: active.id] : [:])
+      [endpointHost: getDeviceIp(), transportCommandId: active?.statusQueryPending == true ? active.id : null])
 }
 
 void transportStatusSoapCallback(AsyncResponse response, Map data = null) {
+  reportTransportEndpointFailure(response, data)
+  GPathResult reply = transportSoapReply(response, 'GetTransportInfo')
+  String transportState = findDirectXmlChild(reply, 'CurrentTransportState')?.text()?.trim()
+  if(response?.status == 200 && !response.hasError() && !transportState) {
+    reportEndpointFailure(data?.endpointHost?.toString(), 'transport GetTransportInfo HTTP 200 without a valid SOAP reply')
+  }
   String commandId = data?.transportCommandId?.toString()
   synchronized(getRuntimeState()) {
     Map active = runtimeState[TRANSPORT_ACTIVE_KEY] instanceof Map
@@ -8273,8 +8324,7 @@ void transportStatusSoapCallback(AsyncResponse response, Map data = null) {
       return
     }
     try {
-      GPathResult envelope = new XmlSlurper().parseText(response.getData()?.toString() ?: '')
-      String transportState = findSoapBodyField(envelope, 'CurrentTransportState')
+      if(!transportState) { throw new IllegalArgumentException('Missing GetTransportInfo response or CurrentTransportState') }
       String playbackState = transportState == 'PLAYING' ? 'PLAYBACK_STATE_PLAYING' :
           (transportState == 'PAUSED_PLAYBACK' ? 'PLAYBACK_STATE_PAUSED' :
           (transportState == 'STOPPED' ? 'PLAYBACK_STATE_IDLE' : 'PLAYBACK_STATE_BUFFERING'))
@@ -8401,7 +8451,7 @@ void sendTransportCommandAttempt(Map active) {
     logDebug("Sending UPnP transport command ${commandName} as ${action}, attempt ${active.attempts} (${active.id})")
     try {
       postSonosSoapAsync('transportCommandSoapCallback', params,
-          [transportCommandId: active.id, action: action, command: commandName])
+          [transportCommandId: active.id, action: action, command: commandName, endpointHost: getDeviceIp()])
       runIn(TRANSPORT_WATCHDOG_SECONDS, 'watchTransportCommand', [overwrite: true,
           data: [commandId: active.id]])
     } catch(Exception e) {
@@ -8413,17 +8463,24 @@ void sendTransportCommandAttempt(Map active) {
 }
 
 void transportCommandSoapCallback(AsyncResponse response, Map data = null) {
+  reportTransportEndpointFailure(response, data)
+  Boolean successStatus = response?.status == 200 && !response.hasError()
+  Boolean confirmed = successStatus && transportSoapReply(response, data?.action?.toString()) != null
+  if(successStatus && !confirmed) {
+    reportEndpointFailure(data?.endpointHost?.toString(), "transport ${data?.action} HTTP 200 without a valid SOAP reply")
+  }
   synchronized(getRuntimeState()) {
     String commandId = data?.transportCommandId?.toString()
     Map active = runtimeState[TRANSPORT_ACTIVE_KEY] instanceof Map
         ? (Map)runtimeState[TRANSPORT_ACTIVE_KEY] : null
     if(active == null || !commandId || active.id?.toString() != commandId) { return }
-    if(response?.status == 200 && !response.hasError()) {
+    if(confirmed) {
       transportCommandSoapAcknowledged(commandId, "UPnP ${data?.action}")
       return
     }
-    active.lastFailureReason = "UPnP ${data?.action} failed (HTTP ${response?.status}): ${response?.getErrorMessage()}"
-    active.rejected = true
+    active.lastFailureReason = successStatus ? "UPnP ${data?.action} returned an invalid SOAP reply" :
+        "UPnP ${data?.action} failed (HTTP ${response?.status}): ${response?.getErrorMessage()}"
+    active.rejected = !successStatus
     logWarn("Transport command ${data?.command} (${commandId}) failed: ${active.lastFailureReason}")
     retryUnconfirmedTransportCommand([commandId: commandId])
   }

@@ -1328,7 +1328,7 @@ String renderNewUiSpeakerTableMarkup() {
       String safeName = escapeNewUiHtml(row.name)
       String safeModel = escapeNewUiHtml(row.model)
       String safeId = escapeNewUiHtml(row.id)
-      String safeIp = escapeNewUiHtml(row.ip ?: 'Unknown')
+      String safeIp = renderEndpointAddress(row.ip, row.endpointCheck as Map)
       String childDeviceId = row.player?.id?.toString()
       if(row.created == true && childDeviceId) {
         safeName = deviceEditLink(childDeviceId, safeName)
@@ -1365,7 +1365,7 @@ String renderNewUiSpeakerMobileListMarkup() {
       String safeName = escapeNewUiHtml(row.name)
       String safeModel = escapeNewUiHtml(row.model)
       String safeId = escapeNewUiHtml(row.id)
-      String safeIp = escapeNewUiHtml(row.ip ?: 'Unknown')
+      String safeIp = renderEndpointAddress(row.ip, row.endpointCheck as Map)
       String childDeviceId = row.player?.id?.toString()
       if(row.created == true && childDeviceId) {
         safeName = deviceEditLink(childDeviceId, safeName)
@@ -1395,6 +1395,14 @@ String renderNewUiSpeakerMobileListMarkup() {
   return html.toString()
 }
 
+String renderEndpointAddress(Object address, Map check) {
+  String text = escapeNewUiHtml(address ?: 'Unknown')
+  if(check?.ip && check.ip != address && check.status in ['failed', 'verifying']) {
+    text += "<br><small>Found at ${escapeNewUiHtml(check.ip)} — ${check.status == 'failed' ? 'identity check failed' : 'verifying identity'}</small>"
+  }
+  return text
+}
+
 String renderNewUiSecondaryDevices(Map row) {
   List<Map> secondaries = row.secondaryDevices instanceof List
       ? (List<Map>)row.secondaryDevices
@@ -1409,9 +1417,8 @@ String renderNewUiSecondaryDevices(Map row) {
     String name = (secondary.modelDisplayName ?: secondary.modelName ?: 'Secondary speaker').toString()
     String id = secondary.id?.toString()
     String ip = secondary.deviceIp?.toString()
-    String detail = [ip, id]
-        .findAll { Object value -> value }
-        .collect { Object value -> escapeNewUiHtml(value) }
+    String detail = [ip ? renderEndpointAddress(ip, secondary.endpointCheck as Map) : '', escapeNewUiHtml(id)]
+        .findAll { String value -> value }
         .join(' &middot; ')
     html.append("<div class='new-ui-secondary-entry'><strong>${escapeNewUiHtml(name)}</strong>")
     if(detail) {
@@ -1855,7 +1862,7 @@ List<Map> buildNewUiSpeakerRows() {
       }
       rows[id] = [id: id, discoveryKey: row.deviceNetworkId?.toString() ?: id,
         name: row.name?.toString() ?: id, model: row.model?.toString(), ip: row.ip?.toString(),
-        secondaryDevices: secondaryDevices,
+        endpointCheck: row.endpointCheck, secondaryDevices: secondaryDevices,
         created: true, player: row.deviceId ? [id: row.deviceId.toString()] : null]
     }
   }
@@ -2348,6 +2355,13 @@ void quickTopologyCallback(AsyncResponse response, Map data) {
       List<Map<String, Object>> members = parseTopologyResponse(response.getData()?.toString())
       Map<String, Integer> counts = applyTopologyPlayers(members)
       logDebug("Sonos topology listed ${members.size()} member(s); discovered ${counts.primaries} player(s) and ${counts.secondaries} secondary device(s)")
+      try {
+        parent?.observePlayerEndpoints(members.collect { Map member ->
+          [id: member.rincon, ip: member.ip, port: member.upnpPort]
+        }, 'Discovery')
+      } catch(Exception e) {
+        logWarn("Could not reconcile discovered Sonos endpoints: ${e.message}")
+      }
       sendFoundSonosEvents([sessionId: atomicState.discoverySessionId])
     } catch(Exception e) {
       logWarn("Could not parse Sonos topology response: ${e.message}")
@@ -2623,6 +2637,12 @@ void sendFoundSonosEvents(Map data = [:]) {
   }
 }
 
+/** Called by the parent when an endpoint identity check starts or finishes; redraws the speaker table. */
+void endpointChecksChanged() {
+  logDebug('Endpoint check changed; refreshing the speaker table')
+  app.sendEvent(name: 'newUiSpeakerTable', value: UUID.randomUUID().toString())
+}
+
 String processServerSideRender(Map event) {
   if(event?.name == 'discoveryTimer') { return renderNewUiDiscoveryTimerMarkup() }
   if(event?.name == 'newUiSpeakerTable') {
@@ -2644,4 +2664,3 @@ void startNewUiDiscoverySession() {
   if(atomicState[DISCOVERY_RUNNING_KEY] == true) { stopDiscovery(); return }
   startDiscoverySession()
 }
-
