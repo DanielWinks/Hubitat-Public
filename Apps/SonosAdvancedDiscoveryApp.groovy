@@ -41,7 +41,7 @@ import org.apache.commons.lang3.StringEscapeUtils
 
 definition(
   name: 'Sonos Advanced Controller - Discovery & Management',
-  version: '0.20.0',
+  version: '0.20.1',
   namespace: 'dwinks',
   author: 'Daniel Winks',
   parent: 'dwinks:Sonos Advanced Controller',
