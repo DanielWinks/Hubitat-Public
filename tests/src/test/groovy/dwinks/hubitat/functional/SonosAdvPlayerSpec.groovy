@@ -42,6 +42,24 @@ class SonosAdvPlayerSpec extends Specification {
   }
 
 
+  void seedContainerFavorite(String favoriteId) {
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.getFavoritesMap()["container-${favoriteId}"] = [id: favoriteId, name: "Container ${favoriteId}",
+      upnpUri: "x-rincon-cpcontainer:1006206cplaylist%3apl.${favoriteId}?sid=204&flags=8300&sn=9",
+      upnpMetadata: '<DIDL-Lite><item id="1006206cplaylist%3apl.' + favoriteId + '"><dc:title>Container ' + favoriteId +
+        '</dc:title><upnp:class>object.container.playlistContainer</upnp:class></item></DIDL-Lite>']
+  }
+
+  /** Answer each queue-load step with success until the final SetAVTransportURI(queue) request is sent. */
+  Map driveQueueLoad() {
+    Map call = driver.asyncCalls.last()
+    while(call.cb == 'mediaQueueLoadSoapCallback') {
+      driver.mediaQueueLoadSoapCallback(new AsyncResponse(status: 200, data: ''), call.data)
+      call = driver.asyncCalls.last()
+    }
+    return call
+  }
+
   void seedGroupTopology(String coordinatorId, Map<String, String> hostByPlayer) {
     driver.zgtMemberHostByPlayerId.clear()
     hostByPlayer.each { String playerId, String host -> driver.zgtMemberHostByPlayerId[playerId] = "${host}:1400" }
@@ -5577,10 +5595,110 @@ class SonosAdvPlayerSpec extends Specification {
 
     when:
     driver.loadPlaylist()
+    driveQueueLoad()
 
     then:
-    driver.asyncCalls.any { it.params.headers.SOAPAction.endsWith('#SetAVTransportURI') &&
+    driver.asyncCalls.any { it.params.headers.SOAPAction.endsWith('#AddURIToQueue') &&
       (it.params.body.contains('SQ:playlist-2') || it.params.body.contains('SQ:playlist-10004')) }
+  }
+
+  def "a container favorite REPLACE is loaded through the queue instead of as the transport URI"() {
+    given:
+    seedContainerFavorite('22')
+
+    when:
+    driver.loadFavoriteFull('22', 'repeat all', 'replace', 'off', 'true', 'on')
+
+    then: 'the first request clears the queue; the container is never set as the transport URI'
+    driver.asyncCalls.size() == 1
+    driver.asyncCalls[0].params.headers.SOAPAction.endsWith('#RemoveAllTracksFromQueue')
+
+    when:
+    Map last = driveQueueLoad()
+
+    then:
+    driver.asyncCalls*.params*.headers*.SOAPAction*.tokenize('#')*.last() ==
+      ['RemoveAllTracksFromQueue', 'AddURIToQueue', 'SetAVTransportURI']
+    driver.asyncCalls[1].params.body.contains('<EnqueuedURI>x-rincon-cpcontainer:1006206cplaylist%3apl.22?sid=204&amp;flags=8300&amp;sn=9</EnqueuedURI>')
+    driver.asyncCalls[1].params.body.contains('object.container.playlistContainer')
+    last.cb == 'favoriteLoadSoapCallback'
+    last.params.body.contains('<CurrentURI>x-rincon-queue:RINCON_TEST#0</CurrentURI>')
+    !driver.asyncCalls.any { it.params.body.contains('<CurrentURI>x-rincon-cpcontainer:') }
+
+    when: 'Sonos accepts the queue selection'
+    driver.favoriteLoadSoapCallback(new AsyncResponse(status: 200, data: ''), last.data)
+    driver.drainTransportCommandQueue()
+
+    then: 'play modes and autoplay follow, as for any other favorite'
+    driver.asyncCalls.any { it.params.headers.SOAPAction.endsWith('#SetPlayMode') }
+    driver.asyncCalls.last().params.headers.SOAPAction.endsWith('#Play')
+    driver.runtimeState.favoriteLoadRequestId == null
+  }
+
+  def "a failed queue-load step stops the chain and reports the UPnP error code"() {
+    given:
+    seedContainerFavorite('28')
+    driver.loadFavorite('28')
+    if(failAt == 'enqueue') {
+      driver.mediaQueueLoadSoapCallback(new AsyncResponse(status: 200, data: ''), driver.asyncCalls.last().data)
+    }
+    Integer sent = driver.asyncCalls.size()
+
+    when:
+    driver.mediaQueueLoadSoapCallback(new AsyncResponse(status: 500, errorMessage:
+      '<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode>804</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>'),
+      driver.asyncCalls.last().data)
+
+    then:
+    driver.asyncCalls.size() == sent
+    driver.runtimeState.favoriteLoadRequestId == null
+    driver.logs.any { it.startsWith('WARN') && it.contains('favorite 28') && it.contains('UPnP error 804') }
+
+    where:
+    failAt << ['clear', 'enqueue']
+  }
+
+  def "a queue-load step from a superseded favorite load sends nothing"() {
+    given:
+    seedContainerFavorite('22')
+    seedContainerFavorite('28')
+    driver.loadFavorite('22')
+    Map stale = driver.asyncCalls.last()
+    driver.loadFavorite('28')
+    Integer sent = driver.asyncCalls.size()
+
+    when:
+    driver.mediaQueueLoadSoapCallback(new AsyncResponse(status: 200, data: ''), stale.data)
+
+    then:
+    driver.asyncCalls.size() == sent
+  }
+
+  def "a container favorite APPEND still enqueues it in a single request"() {
+    given:
+    seedContainerFavorite('22')
+
+    when:
+    driver.loadFavoriteFull('22', 'repeat all', 'append', 'off', 'false', 'on')
+
+    then:
+    driver.asyncCalls.size() == 1
+    driver.asyncCalls[0].cb == 'favoriteLoadSoapCallback'
+    driver.asyncCalls[0].params.headers.SOAPAction.endsWith('#AddURIToQueue')
+  }
+
+  def "a failed final favorite load reports the UPnP error code"() {
+    given:
+    seedUpnpFavorite('14')
+    driver.loadFavorite('14')
+
+    when:
+    driver.favoriteLoadSoapCallback(new AsyncResponse(status: 500, errorMessage:
+      '<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode>714</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>'),
+      driver.asyncCalls.last().data)
+
+    then:
+    driver.logs.any { it.startsWith('WARN') && it.contains('favorite 14') && it.contains('HTTP 500') && it.contains('UPnP error 714') }
   }
 
   def "random favorite load waits for the asynchronous favorites query when the cache is empty"() {
@@ -5761,7 +5879,7 @@ class SonosAdvPlayerSpec extends Specification {
 
     when:
     driver."${method}"(*arguments)
-    Map loadCall = driver.asyncCalls.find { it.params.headers.SOAPAction.endsWith('#SetAVTransportURI') }
+    Map loadCall = driveQueueLoad()
     String callback = method.toLowerCase(Locale.ROOT).contains('favorite') ? 'favoriteLoadSoapCallback' : 'playlistLoadSoapCallback'
     driver."${callback}"(new hubitat.scheduling.AsyncResponse(status: 200, data: ''), loadCall.data)
 

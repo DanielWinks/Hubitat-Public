@@ -9165,8 +9165,19 @@ void loadFavoriteOverUpnp(Map request) {
   if(!host) { logWarn("Cannot load favorite ${favoriteId}: local UPnP host is unavailable"); return }
   Map<String, Boolean> playModes = request.playModes instanceof Map
       ? (Map<String, Boolean>)request.playModes : [:]
+  Boolean queueLoad = action == 'REPLACE' && isQueueOnlyUri(uri)
+  String queueId = getId()
+  if(queueLoad && !queueId) {
+    logWarn("Cannot load favorite ${favoriteId}: this player's Sonos ID is unknown, so its queue cannot be selected")
+    return
+  }
   Map params
-  if(action == 'REPLACE') {
+  String callback = 'favoriteLoadSoapCallback'
+  if(queueLoad) {
+    // Sonos rejects a container (playlist/album) as the transport URI with HTTP 500; it must be queued.
+    params = getSoapActionParams(host, AVTransport, 'RemoveAllTracksFromQueue')
+    callback = 'mediaQueueLoadSoapCallback'
+  } else if(action == 'REPLACE') {
     params = getSoapActionParams(host, AVTransport, 'SetAVTransportURI',
         [CurrentURI: uri, CurrentURIMetaData: metadata])
   } else {
@@ -9176,15 +9187,83 @@ void loadFavoriteOverUpnp(Map request) {
   }
   String requestId = UUID.randomUUID().toString()
   runtimeState.favoriteLoadRequestId = requestId
-  logDebug("Loading Sonos favorite ${favoriteId} (${favorite.name ?: 'unnamed'}) through UPnP; action=${action}")
+  logDebug("Loading Sonos favorite ${favoriteId} (${favorite.name ?: 'unnamed'}) through UPnP; action=${action}, queueLoad=${queueLoad}")
+  Map data = [requestId: requestId,
+      favoriteId: favoriteId, action: action, playModes: playModes,
+      playModeRequestedAt: request.playModeRequestedAt,
+      playOnCompletion: request.playOnCompletion == true]
+  if(queueLoad) {
+    data.putAll([kind: 'favorite', mediaId: favoriteId, stage: 'clear', host: host, uri: uri,
+        metadata: metadata, queueId: queueId])
+  }
   try {
-    postSonosSoapAsync('favoriteLoadSoapCallback', params, [requestId: requestId,
-        favoriteId: favoriteId, action: action, playModes: playModes,
-        playModeRequestedAt: request.playModeRequestedAt,
-        playOnCompletion: request.playOnCompletion == true])
+    postSonosSoapAsync(callback, params, data)
   } catch(Exception e) {
     runtimeState.remove('favoriteLoadRequestId')
     logWarn("Could not send UPnP load for favorite ${favoriteId}: ${e.message}")
+  }
+}
+
+/** Container URIs (service playlists/albums, Sonos saved queues) can only be played from the queue. */
+@CompileStatic
+static Boolean isQueueOnlyUri(String uri) {
+  return uri != null && (uri.startsWith('x-rincon-cpcontainer:') || uri.startsWith('file:///jffs/settings/savedqueues.rsq'))
+}
+
+/** Describe a failed SOAP response, including the UPnP errorCode from the fault body when present. */
+String describeSoapFailure(AsyncResponse response) {
+  String detail = null
+  try { detail = response?.getErrorData()?.toString() } catch(Exception ignored) { detail = null }
+  String code = null
+  Integer start = detail != null ? detail.indexOf('errorCode>') : -1
+  if(start >= 0) {
+    Integer end = detail.indexOf('<', start)
+    if(end > start) { code = detail.substring(start + 'errorCode>'.length(), end).trim() }
+  }
+  return "HTTP ${response?.status}: ${response?.getErrorMessage()}${code ? ", UPnP error ${code}" : ''}".toString()
+}
+
+/** REPLACE of a container: RemoveAllTracksFromQueue -> AddURIToQueue -> SetAVTransportURI(queue) -> final callback. */
+void mediaQueueLoadSoapCallback(AsyncResponse response, Map data = null) {
+  String kind = data?.kind?.toString()
+  String requestKey = kind == 'playlist' ? 'playlistLoadRequestId' : 'favoriteLoadRequestId'
+  if(!kind || data?.requestId?.toString() != runtimeState[requestKey]?.toString()) { return }
+  String stage = data.stage?.toString()
+  if(response?.status != 200 || response.hasError()) {
+    runtimeState.remove(requestKey)
+    failMediaQueueLoad(data, "UPnP ${stage == 'clear' ? 'queue clear' : 'enqueue'} failed (${describeSoapFailure(response)})")
+    return
+  }
+  String host = data.host?.toString()
+  Map next = new LinkedHashMap(data)
+  Map params
+  String callback = 'mediaQueueLoadSoapCallback'
+  if(stage == 'clear') {
+    next.stage = 'enqueue'
+    params = getSoapActionParams(host, AVTransport, 'AddURIToQueue', [EnqueuedURI: data.uri?.toString(),
+        EnqueuedURIMetaData: data.metadata?.toString(), DesiredFirstTrackNumberEnqueued: 0,
+        EnqueueAsNext: false])
+  } else if(stage == 'enqueue') {
+    next.stage = 'select'
+    params = getSoapActionParams(host, AVTransport, 'SetAVTransportURI',
+        [CurrentURI: "x-rincon-queue:${data.queueId}#0".toString(), CurrentURIMetaData: ''])
+    callback = kind == 'playlist' ? 'playlistLoadSoapCallback' : 'favoriteLoadSoapCallback'
+  } else {
+    return
+  }
+  try {
+    postSonosSoapAsync(callback, params, next)
+  } catch(Exception e) {
+    runtimeState.remove(requestKey)
+    failMediaQueueLoad(data, "could not send the next UPnP queue step: ${e.message}")
+  }
+}
+
+void failMediaQueueLoad(Map data, String message) {
+  if(data?.kind == 'playlist') {
+    reportPlaylistLoadError(data.mediaId?.toString(), 'UPNP_LOAD_FAILED', message)
+  } else {
+    logWarn("UPnP load of favorite ${data?.mediaId} failed: ${message}")
   }
 }
 
@@ -9192,7 +9271,7 @@ void favoriteLoadSoapCallback(AsyncResponse response, Map data = null) {
   if(data?.requestId?.toString() != runtimeState.favoriteLoadRequestId?.toString()) { return }
   runtimeState.remove('favoriteLoadRequestId')
   if(response?.status != 200 || response.hasError()) {
-    logWarn("UPnP load of favorite ${data?.favoriteId} failed (HTTP ${response?.status}): ${response?.getErrorMessage()}")
+    logWarn("UPnP load of favorite ${data?.favoriteId} failed (${describeSoapFailure(response)})")
     return
   }
   logDebug("Sonos accepted UPnP load of favorite ${data?.favoriteId}")
@@ -9251,17 +9330,35 @@ void loadPlaylistOverUpnp(Map request) {
   if(!host) { reportPlaylistLoadError(playlistId, 'ERROR_OFFLINE', 'Local UPnP host is unavailable.'); return }
   Map<String, Boolean> playModes = request.playModes instanceof Map
       ? (Map<String, Boolean>)request.playModes : [:]
-  Map params = action == 'REPLACE'
-      ? getSoapActionParams(host, AVTransport, 'SetAVTransportURI', [CurrentURI: uri, CurrentURIMetaData: metadata])
-      : getSoapActionParams(host, AVTransport, 'AddURIToQueue', [EnqueuedURI: uri,
-          EnqueuedURIMetaData: metadata, DesiredFirstTrackNumberEnqueued: 0,
-          EnqueueAsNext: action == 'INSERT_NEXT'])
+  Boolean queueLoad = action == 'REPLACE' && isQueueOnlyUri(uri)
+  String queueId = getId()
+  if(queueLoad && !queueId) {
+    reportPlaylistLoadError(playlistId, 'ERROR_UNSUPPORTED', "This player's Sonos ID is unknown, so its queue cannot be selected.")
+    return
+  }
+  Map params
+  String callback = 'playlistLoadSoapCallback'
+  if(queueLoad) {
+    params = getSoapActionParams(host, AVTransport, 'RemoveAllTracksFromQueue')
+    callback = 'mediaQueueLoadSoapCallback'
+  } else if(action == 'REPLACE') {
+    params = getSoapActionParams(host, AVTransport, 'SetAVTransportURI', [CurrentURI: uri, CurrentURIMetaData: metadata])
+  } else {
+    params = getSoapActionParams(host, AVTransport, 'AddURIToQueue', [EnqueuedURI: uri,
+        EnqueuedURIMetaData: metadata, DesiredFirstTrackNumberEnqueued: 0,
+        EnqueueAsNext: action == 'INSERT_NEXT'])
+  }
   String requestId = UUID.randomUUID().toString()
   runtimeState.playlistLoadRequestId = requestId
-  postSonosSoapAsync('playlistLoadSoapCallback', params, [requestId: requestId,
+  Map data = [requestId: requestId,
       playlistId: playlistId, action: action, playModes: playModes,
       playModeRequestedAt: request.playModeRequestedAt,
-      playOnCompletion: request.playOnCompletion == true])
+      playOnCompletion: request.playOnCompletion == true]
+  if(queueLoad) {
+    data.putAll([kind: 'playlist', mediaId: playlistId, stage: 'clear', host: host, uri: uri,
+        metadata: metadata, queueId: queueId])
+  }
+  postSonosSoapAsync(callback, params, data)
 }
 
 void playlistLoadSoapCallback(AsyncResponse response, Map data = null) {
@@ -9269,7 +9366,7 @@ void playlistLoadSoapCallback(AsyncResponse response, Map data = null) {
   runtimeState.remove('playlistLoadRequestId')
   if(response?.status != 200 || response.hasError()) {
     reportPlaylistLoadError(data?.playlistId?.toString(), 'UPNP_LOAD_FAILED',
-        "UPnP load failed (HTTP ${response?.status}): ${response?.getErrorMessage()}")
+        "UPnP load failed (${describeSoapFailure(response)})")
     return
   }
   if(data?.playModes instanceof Map && !((Map)data.playModes).isEmpty()) {
