@@ -20,7 +20,7 @@
 metadata {
   definition(
     name: 'Sonos Advanced Queue',
-    version: '0.19.5',
+    version: '0.20.0',
     namespace: 'dwinks',
     author: 'Daniel Winks',
     component: true,
