@@ -391,7 +391,7 @@ preferences {
 // hubs (pruning, reinitialising children, rewriting stored data) and add a step to runCodeRevisionMigration().
 // updated() does not run when code is saved, so the first inbound child call after a code load notices the newer
 // revision (see checkCodeRevision) and schedules the migration once; the applied revision is kept in state.
-@Field static final Integer CODE_REVISION = 2
+@Field static final Integer CODE_REVISION = 3
 // Handlers of schedules registered by older versions; the methods no longer exist (see migrateCodeRevision2).
 @Field static final List<String> RETIRED_SCHEDULE_HANDLERS = [
   'refreshStaticDriverActivePlayerRoster',
@@ -421,6 +421,12 @@ preferences {
 // Volume recalculation requests merge into one pending request per burst.
 @Field static final String PENDING_VOLUME_RECALC_MEMORY_KEY = 'pendingVolumeRecalculation'
 @Field static final String PLAYER_STARTUP_SESSION_MEMORY_KEY = 'playerStartupSession'
+// DNIs of the players the last disabled check saw disabled; kept in state so a code save cannot hide a re-enable.
+@Field static final String DISABLED_PLAYERS_STATE_KEY = 'disabledPlayers'
+// Players a topology report queued that still have not been set up: dni -> [attempts, nextAt].
+@Field static final String PLAYER_STARTUP_RETRY_MEMORY_KEY = 'playerStartupRetry'
+// The wait after each topology-driven attempt; the last one repeats, so a speaker is never given up on.
+@Field static final List<Long> STARTUP_RETRY_DELAYS_MS = [120000L, 240000L, 480000L, 960000L, 1920000L, 3600000L].asImmutable()
 // The player's restore flow (SOAP calls at 5 s timeout, two URI retries, seek and play steps) ends well inside this.
 @Field static final Integer GROUP_ANNOUNCEMENT_RESTORE_TIMEOUT_SECONDS = 60
 // The margin covers a chime phase and synchronized release on top of the announced duration. An unknown (0) duration
@@ -591,6 +597,7 @@ preferences {
 @Field final Set<String> ACTIVE_APP_STATE_KEYS = Collections.unmodifiableSet(new HashSet<String>([
   ZGT_LAST_REPORT_STATE_KEY,
   CODE_REVISION_STATE_KEY,
+  DISABLED_PLAYERS_STATE_KEY,
   GROUP_DEVICE_COORDINATORS_STATE_KEY,
   GROUPING_CONTEXTS_STATE_KEY,
   LEGACY_DISCOVERY_SECONDARIES_STATE_KEY,
@@ -646,7 +653,7 @@ preferences {
   UNMUTE_RESTORE_LEVELS_MEMORY_KEY, HUB_SESSION_MEMORY_KEY, ZGT_RELEASE_REQUESTS_MEMORY_KEY,
   ZGT_ELECTION_SESSION_MEMORY_KEY, ZGT_GRANTED_MEMORY_KEY, ZGT_FAILED_CANDIDATES_MEMORY_KEY, ZGT_REELECTION_SWEEP_MEMORY_KEY,
   PENDING_VOLUME_RECALC_MEMORY_KEY, ZGT_DROP_LOG_MEMORY_KEY,
-  PLAYER_STARTUP_SESSION_MEMORY_KEY, CODE_REVISION_CHECKED_MEMORY_KEY
+  PLAYER_STARTUP_SESSION_MEMORY_KEY, PLAYER_STARTUP_RETRY_MEMORY_KEY, CODE_REVISION_CHECKED_MEMORY_KEY
 ]
 @Field final List<String> ATOMIC_MIGRATED_STATE_KEYS = [
   ZGT_PAYLOAD_STATE_KEY,
@@ -957,6 +964,12 @@ void migrateCodeRevision2() {
   RETIRED_SCHEDULE_HANDLERS.each { String handler -> unschedule(handler) }
 }
 
+/** Revision 3: start the disabled-player check on hubs that do not re-save the app, and record what it sees now. */
+void migrateCodeRevision3() {
+  schedulePlayerDisabledCheck()
+  checkPlayerDisabledChanges()
+}
+
 // =============================================================================
 // Code revision migration — runs once after a code save or hub start when CODE_REVISION is newer
 // =============================================================================
@@ -984,6 +997,7 @@ void runCodeRevisionMigration() {
   // Add one guarded step per revision. A step may call configure(false), initialize(), or a child method.
   if(applied < 1) { migrateCodeRevision1() }
   if(applied < 2) { migrateCodeRevision2() }
+  if(applied < 3) { migrateCodeRevision3() }
   state[CODE_REVISION_STATE_KEY] = CODE_REVISION
   logInfo("Code revision ${CODE_REVISION} migration complete")
 }
@@ -1904,6 +1918,7 @@ void configure(Boolean startup = false) {
   unsubscribe()
   unschedule('drainAnnouncementPolicyRefreshQueue')
   subscribe(location, 'systemStart', 'systemStartHandler')
+  schedulePlayerDisabledCheck()
   scheduleUpdateCheck()
   checkForUpdates()
 
@@ -2066,8 +2081,10 @@ void beginPlayerStartupSession(String reason, Boolean boot = false) {
 }
 
 /** App-internal route for a new player or a changed endpoint. */
-void enqueuePlayerStartupRequest(String dni, String reason) {
-  if(!dni) { return }
+Boolean enqueuePlayerStartupRequest(String dni, String reason) {
+  if(!dni || isPlayerDisabled(getChildDevice(dni))) { return false }
+  if(reason != 'zgtArrival') { clearStartupRetry(dni) }
+  Boolean queued = false
   String token = null
   synchronized(appLock('startup')) {
     Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
@@ -2084,6 +2101,7 @@ void enqueuePlayerStartupRequest(String dni, String reason) {
     if(!registered.containsKey(dni) || registered[dni]?.status == 'skipped') {
       registered[dni] = [reason: reason, status: 'queued', requestedAt: now(), registeredAt: now(), acks: [:]]
       startupAdmitLatePlayer(session, dni)
+      queued = true
     }
     if(session.stage in ['settle', 'collect']) {
       session.collectStartedAt = session.collectStartedAt ?: now()
@@ -2093,6 +2111,48 @@ void enqueuePlayerStartupRequest(String dni, String reason) {
     token = session.token?.toString()
   }
   if(token) { runInMillis(1, 'startupSequencerCallback', [data: [token: token, action: 'request'], overwrite: false]) }
+  return queued
+}
+
+/** A disabled device runs no driver code, so it can neither be set up nor hold the ZGT subscription. */
+Boolean isPlayerDisabled(ChildDeviceWrapper player) {
+  return player?.isDisabled() == true
+}
+
+void schedulePlayerDisabledCheck() {
+  runEvery5Minutes('checkPlayerDisabledChanges')
+}
+
+/**
+ * Hubitat raises no event when a device is disabled or enabled, so look. A disabled ZGT owner is evicted, which elects
+ * another; a player enabled again is reconnected and queued, since its driver may still count itself set up.
+ */
+void checkPlayerDisabledChanges() {
+  List<String> before = state[DISABLED_PLAYERS_STATE_KEY] instanceof List ? (List<String>)state[DISABLED_PLAYERS_STATE_KEY] : []
+  List<String> disabled = []
+  getCurrentPlayerDevices().each { ChildDeviceWrapper player ->
+    String dni = player.getDeviceNetworkId()?.toString()
+    if(isPlayerDisabled(player)) {
+      disabled.add(dni)
+      evictZgtSubscriber(dni, 'player is disabled')
+    } else if(before.contains(dni)) {
+      logInfo("${dni} was enabled again; reconnecting it")
+      try {
+        player.provisioningDataChanged(true)
+        enqueuePlayerStartupRequest(dni, 'enabled')
+      } catch(Exception e) {
+        logWarn("Could not reconnect ${dni}; the next disabled check tries again: ${e.message}")
+        disabled.add(dni)
+      }
+    }
+  }
+  disabled.sort()
+  if(disabled != before) { state[DISABLED_PLAYERS_STATE_KEY] = disabled }
+}
+
+/** Forget a player's failed startup attempts, so the next topology report can queue it at once. */
+void clearStartupRetry(String dni) {
+  withMemoryMap(PLAYER_STARTUP_RETRY_MEMORY_KEY) { Map<String, Map> retries -> retries.remove(dni) }
 }
 
 /**
@@ -2120,6 +2180,7 @@ void playerInitRequested(String dni, String reason) {
 
 void playerInitRequestedBody(String dni, String reason) {
   if(!dni) { return }
+  clearStartupRetry(dni)
   String token = null
   Boolean dropManual = false
   synchronized(appLock('startup')) {
@@ -2668,7 +2729,8 @@ void startupRunElection(String token) {
     participantDnis.findAll { String dni ->
       ChildDeviceWrapper player = playersByDni[dni]
       Map registeredPlayer = registered[dni] instanceof Map ? (Map)registered[dni] : [:]
-      player != null && player.getDataValue(HAS_BATTERY_DEVICE_DATA_KEY)?.toString()?.equalsIgnoreCase(hasBatteryValue) &&
+      player != null && !isPlayerDisabled(player) &&
+          player.getDataValue(HAS_BATTERY_DEVICE_DATA_KEY)?.toString()?.equalsIgnoreCase(hasBatteryValue) &&
           registeredPlayer.status != 'skipped'
     }
   }
@@ -3083,8 +3145,8 @@ void startupStartCurrentPlayer(String token) {
   }
   String dni = queue[index]
   ChildDeviceWrapper player = dni ? getChildDevice(dni) : null
-  if(player == null) {
-    logWarn("Skipping startup for ${dni ?: 'unknown'} because the player device is unavailable")
+  if(player == null || isPlayerDisabled(player)) {
+    logWarn("Skipping startup for ${dni ?: 'unknown'} because the player device is unavailable or disabled")
     startupFinishCurrentPlayer(token, dni, true, 'device unavailable')
     return
   }
@@ -5518,11 +5580,11 @@ String zgtPlayerIp(String dni) {
   return getChildDevice(dni)?.getDataValue('deviceIp')?.toString()?.trim()
 }
 
-/** True while the elected player still exists, keeps its IP, and has delivered (or still may deliver) a payload. */
+/** True while the elected player exists, is enabled, keeps its IP, and has delivered (or still may deliver) a payload. */
 Boolean zgtSubscriberAlive(Map election, Long nowMs) {
   String dni = election.dni?.toString()
   ChildDeviceWrapper player = dni ? getChildDevice(dni) : null
-  if(player == null) { return false }
+  if(player == null || isPlayerDisabled(player)) { return false }
   String recordedIp = election.deviceIp?.toString()
   if(recordedIp && recordedIp != player.getDataValue('deviceIp')?.toString()?.trim()) { return false }
   if(election.lastPayloadAt == null) {
@@ -5585,7 +5647,7 @@ void requestZgtReelection(Map data) {
   String excludeDni = data?.excludeDni?.toString()
   List<ChildDeviceWrapper> players = getCurrentPlayerDevices().findAll { ChildDeviceWrapper child ->
     String dni = child.getDeviceNetworkId()
-    dni && dni != excludeDni
+    dni && dni != excludeDni && !isPlayerDisabled(child)
   }
   List<String> candidates = players.sort { ChildDeviceWrapper child ->
     child.getDataValue(HAS_BATTERY_DEVICE_DATA_KEY)?.equalsIgnoreCase('true') ? 1 : 0
@@ -9241,24 +9303,83 @@ void processUpnpNotification(Map notification) {
 }
 
 /**
- * A speaker that could not be reached when startup ran is skipped, and nothing retries it. When it comes back,
- * Sonos sends the ZGT owner a new topology that lists it. Queue startup for every listed player that has not been
- * set up since its driver loaded, unless the running session is already starting it. Runs from
- * publishZgtPlayerAttributes, a scheduled callback, so it may call child devices; it holds no app lock while doing so.
+ * A speaker that could not be reached when startup ran is skipped, and nothing else retries it. When it comes back,
+ * Sonos sends the ZGT owner a new topology that lists it. Queue startup for every listed, enabled player that has not
+ * been set up since its driver loaded, unless the running session is already starting it. Reports queue a player that
+ * stays unset up no more often than STARTUP_RETRY_DELAYS_MS allows; a report that arrives during a wait schedules one
+ * recheck, since no later report may come. Runs from scheduled callbacks, so it may call child devices; it holds no app lock
+ * while doing so.
  */
 void startupQueueUnstartedPlayers(Collection<String> listedRincons) {
   Set<String> rincons = new LinkedHashSet<String>((listedRincons ?: []).findAll { String id -> id })
+  List<Long> waits = []
   rincons.each { String rincon ->
     ChildDeviceWrapper player = findPlayerBySonosId(rincon)
     String dni = player?.getDeviceNetworkId()?.toString()
-    if(!dni || playerStartupStatusBody(dni) in ['queued', 'active']) { return }
+    if(!dni) { return }
+    if(isPlayerDisabled(player)) {
+      // Re-enabling starts over rather than serving out an old wait.
+      clearStartupRetry(dni)
+      return
+    }
+    if(playerStartupStatusBody(dni) in ['queued', 'active']) { return }
     Boolean setUp = true
     try { setUp = player.playerSetUpThisLoad() == true }
     catch(Exception e) { logDebug("Could not read setup state for ${dni}: ${e.message}") }
-    if(setUp) { return }
-    logDebug("Queuing startup for ${dni}; it is in the Sonos topology but has not been set up since it loaded")
-    enqueuePlayerStartupRequest(dni, 'zgtArrival')
+    if(setUp) {
+      clearStartupRetry(dni)
+      return
+    }
+    Long waitMs = startupRetryWaitMs(dni)
+    if(waitMs > 0L) {
+      waits.add(waitMs)
+      return
+    }
+    // Not queued when the running session already finished with this player; ask again once it can have closed.
+    if(!enqueuePlayerStartupRequest(dni, 'zgtArrival')) {
+      waits.add(STARTUP_RETRY_DELAYS_MS[0])
+      return
+    }
+    recordStartupRetry(dni)
   }
+  if(waits) { runInMillis(waits.min(), 'recheckUnstartedPlayers', [overwrite: true]) }
+}
+
+/** Milliseconds until a topology report may queue this player again; zero when it may now. */
+Long startupRetryWaitMs(String dni) {
+  Long nowMs = now()
+  return (Long)withMemoryMap(PLAYER_STARTUP_RETRY_MEMORY_KEY) { Map<String, Map> retries ->
+    Math.max(0L, ((retries[dni]?.nextAt ?: 0L) as Long) - nowMs)
+  }
+}
+
+/** Count a topology-driven startup attempt and set the wait before the next one. */
+void recordStartupRetry(String dni) {
+  Long nowMs = now()
+  Integer attempts = (Integer)withMemoryMap(PLAYER_STARTUP_RETRY_MEMORY_KEY) { Map<String, Map> retries ->
+    Integer count = ((retries[dni]?.attempts ?: 0) as Integer) + 1
+    Long delayMs = STARTUP_RETRY_DELAYS_MS[Math.min(count, STARTUP_RETRY_DELAYS_MS.size()) - 1]
+    retries[dni] = [attempts: count, nextAt: nowMs + delayMs]
+    return count
+  }
+  Long minutes = STARTUP_RETRY_DELAYS_MS[Math.min(attempts, STARTUP_RETRY_DELAYS_MS.size()) - 1].intdiv(60000L)
+  String message = "Queuing startup for ${dni}; it is in the Sonos topology but has not been set up since it loaded " +
+      "(attempt ${attempts}, next no sooner than ${minutes} minutes)"
+  if(attempts == STARTUP_RETRY_DELAYS_MS.size()) {
+    logWarn("${dni} keeps failing startup; retries are now ${minutes} minutes apart. ${message}")
+  } else if(attempts > 1) {
+    logInfo(message)
+  } else {
+    logDebug(message)
+  }
+}
+
+/** Deferred look at the stored topology for players a report listed while their retry wait was still running. */
+void recheckUnstartedPlayers() {
+  Map payload = atomicState[ZGT_PAYLOAD_STATE_KEY] instanceof Map ? (Map)atomicState[ZGT_PAYLOAD_STATE_KEY] : [:]
+  Map<String, List<String>> followers = payload.followersByCoordinator instanceof Map
+      ? (Map<String, List<String>>)payload.followersByCoordinator : [:]
+  startupQueueUnstartedPlayers(zgtCoordinatorByPlayer(followers).keySet())
 }
 
 // =============================================================================

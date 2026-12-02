@@ -71,6 +71,8 @@ class SonosAppPlayerDouble extends ChildDeviceWrapper {
   Boolean startupResponsive() { startupResponsiveCalls++; startupResponsiveHook?.call(); return true }
   Boolean playerSetUpValue = true
   Boolean playerSetUpThisLoad() { return playerSetUpValue }
+  List<Boolean> provisioningCalls = []
+  void provisioningDataChanged(Boolean endpointChanged) { provisioningCalls << endpointChanged }
   List<Map> loggingOverrides = []
   void setLoggingOverride(Map override) { loggingOverrides << override }
 
@@ -6351,6 +6353,256 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.playerStartupStatus(extra.deviceNetworkId) == 'queued'
   }
 
+
+  def "a player that stays unset up is retried with growing waits that stop at an hour"() {
+    given:
+    Map clock = installStartupClock()
+    appScript.appMemory().remove(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+    extra.playerSetUpValue = false
+    List<Long> waits = []
+
+    when:
+    8.times {
+      appScript.startupQueueUnstartedPlayers(topologyListingAllPlayers())
+      Long wait = appScript.startupRetryWaitMs(extra.deviceNetworkId)
+      waits << wait
+      appScript.appMemory().remove(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+      clock.millis += wait
+    }
+
+    then:
+    waits == [120000L, 240000L, 480000L, 960000L, 1920000L, 3600000L, 3600000L, 3600000L]
+    appScript.logs.count { String line -> line.startsWith('WARN') && line.contains('keeps failing startup') } == 1
+  }
+
+  def "a report during a retry wait starts nothing and schedules a recheck that queues the player later"() {
+    given:
+    Map clock = installStartupClock()
+    appScript.appMemory().remove(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+    extra.playerSetUpValue = false
+    appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId, epoch: 1L, sequence: 1L,
+      followersByCoordinator: ['RINCON_COORD': ['RINCON_FOLLOW'], 'RINCON_EXTRA': []],
+      groupNamesById: ['RINCON_COORD:1': 'Downstairs', 'RINCON_EXTRA:2': 'Office']])
+    appScript.startupQueueUnstartedPlayers(topologyListingAllPlayers())
+    appScript.appMemory().remove(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+    appScript.scheduled.clear()
+    clock.millis += 30000L
+
+    when:
+    appScript.startupQueueUnstartedPlayers(topologyListingAllPlayers())
+
+    then:
+    appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY) == null
+    appScript.scheduled.find { List job -> job[1] == 'recheckUnstartedPlayers' }[0] == 90000L
+
+    when:
+    clock.millis += 90000L
+    appScript.recheckUnstartedPlayers()
+
+    then:
+    ((Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)).registered.keySet() as List ==
+        [extra.deviceNetworkId]
+  }
+
+  def "one player waiting to retry does not hold back another"() {
+    given:
+    installStartupClock()
+    appScript.appMemory().remove(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+    extra.playerSetUpValue = false
+    appScript.startupQueueUnstartedPlayers(topologyListingAllPlayers())
+    appScript.appMemory().remove(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+
+    when:
+    coordinator.playerSetUpValue = false
+    appScript.startupQueueUnstartedPlayers(topologyListingAllPlayers())
+
+    then:
+    ((Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)).registered.keySet() as List ==
+        [coordinator.deviceNetworkId]
+  }
+
+  def "a retry wait is forgotten after #event"() {
+    given:
+    installStartupClock()
+    appScript.appMemory().remove(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+    extra.playerSetUpValue = false
+    appScript.startupQueueUnstartedPlayers(topologyListingAllPlayers())
+
+    when:
+    reset.call(appScript, extra)
+
+    then:
+    appScript.startupRetryWaitMs(extra.deviceNetworkId) == 0L
+
+    where:
+    event                        | reset
+    'the player is set up'       | { app, player -> app.appMemory().remove(app.PLAYER_STARTUP_SESSION_MEMORY_KEY); player.playerSetUpValue = true; app.startupQueueUnstartedPlayers(['RINCON_EXTRA']) }
+    'its endpoint changes'       | { app, player -> app.enqueuePlayerStartupRequest(player.deviceNetworkId, 'endpointChanged') }
+    'its driver asks to start'   | { app, player -> app.playerInitRequested(player.deviceNetworkId, 'manual') }
+    'it is seen disabled'        | { app, player -> player.disabled = true; app.startupQueueUnstartedPlayers(['RINCON_EXTRA']) }
+  }
+
+  def "a disabled player is never queued, and is queued by the first report after it is enabled"() {
+    given:
+    installStartupClock()
+    appScript.appMemory().remove(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+    extra.playerSetUpValue = false
+    extra.disabled = true
+    appScript.scheduled.clear()
+
+    when:
+    appScript.startupQueueUnstartedPlayers(topologyListingAllPlayers())
+    appScript.enqueuePlayerStartupRequest(extra.deviceNetworkId, 'endpointChanged')
+
+    then:
+    appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY) == null
+    appScript.scheduled.isEmpty()
+
+    when:
+    extra.disabled = false
+    appScript.startupQueueUnstartedPlayers(topologyListingAllPlayers())
+
+    then:
+    appScript.playerStartupStatus(extra.deviceNetworkId) == 'queued'
+  }
+
+  def "a player disabled after it was queued is retired by its session instead of carried into another"() {
+    given:
+    Map clock = installStartupClock()
+    appScript.metaClass.recalculateVolumeState = { Collection<String> p, Collection<String> g, Boolean all -> }
+    Map session = createStartupSession('disabled-queued-token', 'collect', [extra.deviceNetworkId])
+    session.collectQuietAt = clock.millis
+    extra.disabled = true
+
+    when:
+    clock.millis += appScript.STARTUP_SHORT_COLLECT_QUIET_MS
+    appScript.startupCollectPlayers('disabled-queued-token', 'collectQuiet')
+    appScript.startupBeginPlayerSequence('disabled-queued-token', false)
+    appScript.startupStartCurrentPlayer('disabled-queued-token')
+    session.stage = 'opening'
+    appScript.startupOpenSession('disabled-queued-token')
+
+    then:
+    extra.startupCalls.isEmpty()
+    session.status == 'done'
+    ((Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)).token == 'disabled-queued-token'
+  }
+
+  def "the disabled check reconnects and queues a player only once after it is enabled again"() {
+    given:
+    installStartupClock()
+    appScript.appMemory().remove(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+    extra.disabled = true
+
+    when:
+    appScript.checkPlayerDisabledChanges()
+
+    then:
+    appScript.state.disabledPlayers == [extra.deviceNetworkId]
+    extra.provisioningCalls.isEmpty()
+
+    when: 'a code save empties app memory before the player is enabled'
+    appScript.resetAppRuntimeMemory()
+    extra.disabled = false
+    appScript.checkPlayerDisabledChanges()
+    appScript.checkPlayerDisabledChanges()
+
+    then:
+    extra.provisioningCalls == [true]
+    [coordinator, follower].every { SonosAppPlayerDouble player -> player.provisioningCalls.isEmpty() }
+    appScript.playerStartupStatus(extra.deviceNetworkId) == 'queued'
+    appScript.state.disabledPlayers == []
+  }
+
+  def "a player that fails to reconnect does not stop the disabled check and is tried again"() {
+    given:
+    installStartupClock()
+    appScript.state.disabledPlayers = [coordinator.deviceNetworkId, extra.deviceNetworkId]
+    coordinator.metaClass.provisioningDataChanged = { Boolean changed -> throw new IllegalStateException('boom') }
+
+    when:
+    appScript.checkPlayerDisabledChanges()
+
+    then:
+    extra.provisioningCalls == [true]
+    appScript.state.disabledPlayers == [coordinator.deviceNetworkId]
+  }
+
+  def "the disabled check evicts a disabled ZGT owner and asks for another election"() {
+    given:
+    installStartupClock()
+    appScript.startupWriteZgtElection(coordinator.deviceNetworkId)
+    coordinator.disabled = true
+    appScript.scheduled.clear()
+
+    when:
+    appScript.checkPlayerDisabledChanges()
+
+    then:
+    appScript.atomicState[appScript.READY_FOR_ZGT_STATE_KEY] == null
+    appScript.scheduled.any { List job -> job[1] == 'requestZgtReelection' && job[2].data.excludeDni == coordinator.deviceNetworkId }
+  }
+
+  def "the disabled check leaves an enabled ZGT owner alone"() {
+    given:
+    installStartupClock()
+    appScript.startupWriteZgtElection(coordinator.deviceNetworkId)
+    extra.disabled = true
+    appScript.scheduled.clear()
+
+    when:
+    appScript.checkPlayerDisabledChanges()
+
+    then:
+    appScript.atomicState[appScript.READY_FOR_ZGT_STATE_KEY].dni == coordinator.deviceNetworkId
+    !appScript.scheduled.any { List job -> job[1] == 'requestZgtReelection' }
+  }
+
+  def "the revision migration starts the disabled check without the app being re-saved"() {
+    given:
+    appScript.state.codeRevisionApplied = 2
+    appScript.recurring.clear()
+    extra.disabled = true
+
+    when:
+    appScript.runCodeRevisionMigration()
+
+    then:
+    appScript.recurring == [['5m', 'checkPlayerDisabledChanges']]
+    appScript.state.disabledPlayers == [extra.deviceNetworkId]
+  }
+
+  def "a disabled player is not asked to hold the ZGT subscription"() {
+    given:
+    installStartupClock()
+    clearZgtElection()
+    coordinator.disabled = true
+    createStartupSession('disabled-token', 'elect', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+
+    when:
+    appScript.startupRunElection('disabled-token')
+    Map session = (Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+
+    then:
+    !session.zgt.candidates.contains(coordinator.deviceNetworkId)
+    session.zgt.candidates.contains(follower.deviceNetworkId)
+    !coordinator.startupCalls.any { Map call -> call.phase == 'zgt' }
+  }
+
+  def "a disabled ZGT owner is no longer treated as alive"() {
+    given:
+    installStartupClock()
+    Map election = [dni: coordinator.deviceNetworkId, electedAt: appScript.now(), lastPayloadAt: appScript.now()]
+
+    expect:
+    appScript.zgtSubscriberAlive(election, appScript.now())
+
+    when:
+    coordinator.disabled = true
+
+    then:
+    !appScript.zgtSubscriberAlive(election, appScript.now())
+  }
 
   def "entering the election stage arms a watchdog that continues without ZGT when the election never runs"() {
     given:

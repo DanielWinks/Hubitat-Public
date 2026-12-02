@@ -11,6 +11,8 @@ class DeviceWrapper {
   Map<String, String> dataValues = [:]
   Map<String, Object> updatedSettings = [:]
   List<Map> events = []
+  boolean disabled = false
+  boolean isDisabled() { disabled }
   Object currentValue(String n)                   { currentValues[n] }
   Object currentValue(String n, boolean fresh)    { currentValues[n] }
   void on() { currentValues['switch'] = 'on' }
