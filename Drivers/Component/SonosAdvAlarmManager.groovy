@@ -99,7 +99,7 @@ void setLoggingOverride(Map override) {
 metadata {
   definition(
     name: 'Sonos Advanced Alarm Manager',
-    version: '0.20.1',
+    version: '0.20.2',
     namespace: 'dwinks',
     author: 'Daniel Winks',
     component: true,
