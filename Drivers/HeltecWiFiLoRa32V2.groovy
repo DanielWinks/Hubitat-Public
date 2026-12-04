@@ -17,7 +17,6 @@
  * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
  */
 
-import groovy.json.JsonOutput
 import groovy.transform.CompileStatic
 import groovy.transform.Field
 
@@ -39,6 +38,7 @@ metadata {
     attribute 'deviceMac', 'STRING'
     attribute 'lastSeen', 'STRING'
     attribute 'messageCount', 'NUMBER'
+    attribute 'trackedPhoneCount', 'NUMBER'
   }
 
   preferences {
@@ -123,12 +123,77 @@ void parse(String message) {
   sendEvent(name: 'messageCount', value: count + 1)
   sendEvent(name: 'lastSeen', value: now)
   sendEvent(name: 'status', value: 'online')
+  if (payload.phones instanceof List) {
+    processPhonePresence((List) payload.phones)
+  }
   runIn(180, OFFLINE_CHECK_METHOD, [overwrite: true])
-  logDebug("Received heartbeat: ${JsonOutput.toJson(payload)}")
+  logDebug("Received heartbeat with ${(payload.phones instanceof List) ? ((List) payload.phones).size() : 0} tracked phone entries")
 }
 
 void markOffline() {
   sendEvent(name: 'status', value: 'offline')
+  getChildDevices().each { Object child ->
+    child.sendEvent(name: 'presence', value: 'not present')
+  }
+}
+
+private void processPhonePresence(List phones) {
+  Integer count = 0
+  Set<String> reportedChildDnis = new HashSet<String>()
+  phones.each { Object item ->
+    if (!(item instanceof Map)) {
+      return
+    }
+    Map phone = (Map) item
+    String phoneId = normalizePhoneId(phone.id?.toString())
+    if (!phoneId || !(phone.present instanceof Boolean)) {
+      logWarn('Ignoring tracked phone entry with invalid id or presence')
+      return
+    }
+    String phoneLabel = phone.label?.toString()
+    if (!phoneLabel || phoneLabel.length() > 48) {
+      phoneLabel = phoneId
+    }
+    Object child = getOrCreatePhoneChild(phoneId, phoneLabel)
+    reportedChildDnis.add(child.deviceNetworkId)
+    String presenceValue = phone.present ? 'present' : 'not present'
+    child.sendEvent(name: 'presence', value: presenceValue)
+    child.sendEvent(name: 'phoneId', value: phoneId)
+
+    if (phone.rssiDbm instanceof Number) {
+      child.sendEvent(name: 'rssi', value: ((Number) phone.rssiDbm).intValue(), unit: 'dBm')
+    }
+    if (phone.lastSeenSecondsAgo instanceof Number) {
+      long ageSeconds = Math.max(0L, ((Number) phone.lastSeenSecondsAgo).longValue())
+      Date phoneLastSeen = new Date(now() - (ageSeconds * 1000L))
+      child.sendEvent(name: 'lastSeen', value: phoneLastSeen.format(
+        "yyyy-MM-dd'T'HH:mm:ssZ",
+        location?.timeZone ?: TimeZone.getTimeZone('UTC')
+      ))
+    }
+    count++
+  }
+  String childPrefix = "${device.deviceNetworkId}-ble-"
+  getChildDevices().each { Object child ->
+    if (child.deviceNetworkId?.startsWith(childPrefix) && !reportedChildDnis.contains(child.deviceNetworkId)) {
+      child.sendEvent(name: 'presence', value: 'not present')
+    }
+  }
+  sendEvent(name: 'trackedPhoneCount', value: count)
+}
+
+private Object getOrCreatePhoneChild(String phoneId, String phoneLabel) {
+  String childDni = "${device.deviceNetworkId}-ble-${phoneId.toLowerCase()}"
+  Object child = getChildDevice(childDni)
+  if (child == null) {
+    child = addChildDevice(
+      'dwinks',
+      'Heltec BLE Phone Presence',
+      childDni,
+      [name: phoneLabel, label: phoneLabel]
+    )
+  }
+  return child
 }
 
 private void emitStringAttribute(Map payload, String key, String attributeName) {
@@ -152,6 +217,14 @@ private static String normalizeMac(String macAddress) {
   }
   String normalized = macAddress.replaceAll('[^0-9A-Fa-f]', '').toUpperCase()
   return normalized.length() == 12 ? normalized : null
+}
+
+@CompileStatic
+private static String normalizePhoneId(String phoneId) {
+  if (!phoneId || phoneId.length() > 32 || !(phoneId ==~ /[A-Za-z0-9_-]+/)) {
+    return null
+  }
+  return phoneId
 }
 
 private String configuredLogLevel() {

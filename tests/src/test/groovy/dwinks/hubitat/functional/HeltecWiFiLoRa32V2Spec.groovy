@@ -19,8 +19,10 @@ class HeltecWiFiLoRa32V2Spec extends Specification {
     driver.settings.clear()
     driver.events.clear()
     driver.scheduled.clear()
+    driver.children.clear()
+    driver.addedChildProperties.clear()
     driver.device.currentValues.clear()
-    driver.device.deviceNetworkId = ''
+    driver.device.deviceNetworkId = 'TEST-DNI'
   }
 
   def "valid heartbeat updates the Hubitat device attributes"() {
@@ -55,6 +57,46 @@ class HeltecWiFiLoRa32V2Spec extends Specification {
 
     then:
     driver.device.deviceNetworkId == 'A1B2C3D4E5F6'
+  }
+
+  def "phone reports create stable presence children and update their states"() {
+    when:
+    driver.parse('{"device":"heltec-wifi-lora-32-v2","phones":[{"id":"alex-iphone","label":"Alex iPhone","present":true,"rssiDbm":-63,"lastSeenSecondsAgo":4},{"id":"sam_phone","label":"Sam Phone","present":true,"rssiDbm":-58,"lastSeenSecondsAgo":1}]}')
+
+    then:
+    driver.children.size() == 2
+    driver.children.find { it.deviceNetworkId == 'TEST-DNI-ble-alex-iphone' }?.currentValue('presence') == 'present'
+    driver.children.find { it.deviceNetworkId == 'TEST-DNI-ble-alex-iphone' }?.currentValue('rssi') == -63
+    driver.children.find { it.deviceNetworkId == 'TEST-DNI-ble-sam_phone' }?.currentValue('presence') == 'present'
+    eventValue('trackedPhoneCount') == 2
+
+    when:
+    driver.parse('{"device":"heltec-wifi-lora-32-v2","phones":[{"id":"alex-iphone","label":"Alex iPhone","present":false,"rssiDbm":-81,"lastSeenSecondsAgo":125}]}')
+
+    then:
+    driver.children.size() == 2
+    driver.children.find { it.deviceNetworkId == 'TEST-DNI-ble-alex-iphone' }?.currentValue('presence') == 'not present'
+    driver.children.find { it.deviceNetworkId == 'TEST-DNI-ble-alex-iphone' }?.currentValue('rssi') == -81
+    driver.children.find { it.deviceNetworkId == 'TEST-DNI-ble-sam_phone' }?.currentValue('presence') == 'not present'
+  }
+
+  def "invalid phone identifiers are ignored"() {
+    when:
+    driver.parse('{"device":"heltec-wifi-lora-32-v2","phones":[{"id":"bad/phone","label":"Bad","present":true}]}')
+
+    then:
+    driver.children.empty
+    eventValue('trackedPhoneCount') == 0
+  }
+
+  def "parent offline timeout clears child presence"() {
+    when:
+    driver.parse('{"device":"heltec-wifi-lora-32-v2","phones":[{"id":"alex-iphone","label":"Alex iPhone","present":true}]}')
+    driver.markOffline()
+
+    then:
+    driver.children.find { it.deviceNetworkId == 'TEST-DNI-ble-alex-iphone' }?.currentValue('presence') == 'not present'
+    eventValue('status') == 'offline'
   }
 
   private Object eventValue(String name) {

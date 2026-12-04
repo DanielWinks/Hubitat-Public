@@ -10,10 +10,34 @@ radio is not initialized or used.
 2. Copy `include/credentials.h.example` to `include/credentials.h`.
 3. Set the Wi-Fi SSID/password, a unique OTA password, and Hubitat IP address
    in `credentials.h`. OTA is disabled if `OTA_PASSWORD` is empty.
-4. Build and upload with the `heltec_wifi_lora_32_V2` environment.
-5. Open the serial monitor at 115200 baud. The board prints its MAC address.
+4. (Optional) Copy `include/tracked_phones.h.example` to
+   `include/tracked_phones.h` and add the phones' aliases and 128-bit IRKs.
+5. Build and upload with the `heltec_wifi_lora_32_V2` environment.
+6. Open the serial monitor at 115200 baud. The board prints its MAC address.
 
-`credentials.h` is intentionally ignored by Git.
+`credentials.h` and `tracked_phones.h` are intentionally ignored by Git. IRKs
+are compiled into the firmware image; they are not sent to Hubitat, but anyone
+with access to the firmware binary or device can potentially recover them.
+
+## BLE phone tracking
+
+Configure phones in the ignored `include/tracked_phones.h` as a JSON array:
+
+```cpp
+#define TRACKED_PHONES_JSON R"json([{"id":"alex-iphone","label":"Alex iPhone","irk":"0123456789ABCDEF0123456789ABCDEF"}])json"
+```
+
+Each IRK is 32 hex characters. The firmware passively scans and resolves
+resolvable private addresses locally using the IRK. It reports only the
+configured `id`/`label`, presence, last-seen age, and RSSI. A phone is
+considered present for 120 seconds after its last matching advertisement;
+presence reports are sent every 15 seconds while tracking is configured.
+
+Install `Drivers/HeltecBLEPhonePresence.groovy` before creating the parent
+device. The parent creates one Presence Sensor child per configured phone.
+Some iPhone Bluetooth activity is intermittent or unavailable while the phone
+is idle, so verify that each phone is visible in your environment before
+depending on absence reports for automation.
 
 ## OTA updates
 
@@ -50,10 +74,19 @@ routes it to the matching DNI, and the driver parses the JSON request body.
 ```json
 {
   "device": "heltec-wifi-lora-32-v2",
-  "firmwareVersion": "0.1.0",
+  "firmwareVersion": "0.2.0",
   "uptimeSeconds": 123,
   "wifiRssiDbm": -54,
   "ipAddress": "192.168.1.42",
-  "macAddress": "A1:B2:C3:D4:E5:F6"
+  "macAddress": "A1:B2:C3:D4:E5:F6",
+  "phones": [
+    {
+      "id": "alex-iphone",
+      "label": "Alex iPhone",
+      "present": true,
+      "rssiDbm": -63,
+      "lastSeenSecondsAgo": 4
+    }
+  ]
 }
 ```

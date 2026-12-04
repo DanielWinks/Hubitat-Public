@@ -1,0 +1,6 @@
+#pragma once
+
+// Copy this file to tracked_phones.h. Use a unique, short ID for each phone.
+// Keep the IRKs local: this header is ignored by Git and keys are never sent
+// to Hubitat. Each IRK must be 32 hexadecimal characters (16 bytes).
+#define TRACKED_PHONES_JSON R"json([{"id":"phone-one","label":"Phone One","irk":"00112233445566778899AABBCCDDEEFF"}])json"

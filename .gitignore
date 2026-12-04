@@ -10,6 +10,7 @@ scripts/hubitat_publish.log
 .mcp.json
 __pycache__
 Firmware/HeltecWiFiLoRa32V2/include/credentials.h
+Firmware/HeltecWiFiLoRa32V2/include/tracked_phones.h
 .opencode/*
 !.opencode/agents
 !.opencode/skills
