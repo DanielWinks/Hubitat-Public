@@ -5231,6 +5231,27 @@ class SonosAdvPlayerSpec extends Specification {
     driver.asyncCalls[0].params.headers.SOAPAction.endsWith('#BecomeCoordinatorOfStandaloneGroup')
   }
 
+  def "a coordinator removed in favour of an outside player delegates without rejoining"() {
+    given:
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.device.dataValues.id = 'RINCON_TEST'
+    driver.device.currentValues.groupPlayerIds = 'RINCON_TEST,RINCON_B'
+    driver.device.currentValues.groupCoordinatorId = 'RINCON_TEST'
+    seedGroupTopology('RINCON_TEST', [RINCON_TEST: '192.168.1.50', RINCON_B: '192.168.1.51'])
+
+    when:
+    driver.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [[], ['RINCON_TEST'], [
+      RINCON_TEST: [coordinatorId: 'RINCON_TEST', memberIds: ['RINCON_TEST']],
+      RINCON_B: [coordinatorId: 'RINCON_B', memberIds: ['RINCON_B']]
+    ]]]))
+
+    then:
+    driver.asyncCalls.size() == 1
+    driver.asyncCalls[0].params.headers.SOAPAction.endsWith('#DelegateGroupCoordinationTo')
+    driver.asyncCalls[0].params.body.contains('<NewCoordinator>RINCON_B</NewCoordinator>')
+    driver.asyncCalls[0].params.body =~ '<RejoinGroup>(false|0)</RejoinGroup>'
+  }
+
   def "groups websocket messages are ignored because topology arrives over UPnP"() {
     given:
     driver.device.currentValues.groupCoordinatorId = 'RINCON_OLD_COORD'

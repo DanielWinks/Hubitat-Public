@@ -1,6 +1,8 @@
 ---
-description: Reviews Hubitat Groovy code for defects and produces evidence-based MCP test and resolution plans without editing files or changing live hub state.
-mode: subagent
+description: Reviews Hubitat Groovy code for defects and produces evidence-based
+  MCP test and resolution plans without editing files or changing live hub
+  state.
+mode: primary
 permissions:
   - action: edit
     resource: "*"

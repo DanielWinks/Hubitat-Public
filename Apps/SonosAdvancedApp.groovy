@@ -515,8 +515,11 @@ preferences {
   currentRepeatOneMode: 'off', currentRepeatAllMode: 'off', currentCrossfadeMode: 'off', currentShuffleMode: 'off'
 ]
 @Field static final Integer GROUP_STATE_DRAIN_MAX_ITEMS = 8
-// Wait between a detach request and re-reading topology to assemble the group; the retry count bounds the loop.
-@Field static final Long GROUP_ASSEMBLY_RETRY_DELAY_MS = 500L
+// on() and joinPlayersToCoordinator() wait for topology events after a detach. These timers only cover a change
+// that never arrives: an unanswered detach is resent at each check-up, and the assembly is forced at the deadline.
+@Field static final Long GROUP_ASSEMBLY_CHECK_MS = 8000L
+@Field static final Long GROUP_ASSEMBLY_DEADLINE_MS = 24000L
+@Field static final String PENDING_GROUP_ASSEMBLIES_MEMORY_KEY = 'pendingGroupAssemblies'
 @Field static final String DEVICE_COMMAND_CLEAR_TIMES_STATE_KEY = 'deviceCommandClearTimes'
 @Field static final String AVT_EVENTS_BY_DNI_STATE_KEY = 'avtEventsByDni'
 @Field static final String GROUP_DEVICE_COORDINATORS_STATE_KEY = 'groupDeviceCoordinatorsByDni'
@@ -653,7 +656,8 @@ preferences {
   UNMUTE_RESTORE_LEVELS_MEMORY_KEY, HUB_SESSION_MEMORY_KEY, ZGT_RELEASE_REQUESTS_MEMORY_KEY,
   ZGT_ELECTION_SESSION_MEMORY_KEY, ZGT_GRANTED_MEMORY_KEY, ZGT_FAILED_CANDIDATES_MEMORY_KEY, ZGT_REELECTION_SWEEP_MEMORY_KEY,
   PENDING_VOLUME_RECALC_MEMORY_KEY, ZGT_DROP_LOG_MEMORY_KEY,
-  PLAYER_STARTUP_SESSION_MEMORY_KEY, PLAYER_STARTUP_RETRY_MEMORY_KEY, CODE_REVISION_CHECKED_MEMORY_KEY
+  PLAYER_STARTUP_SESSION_MEMORY_KEY, PLAYER_STARTUP_RETRY_MEMORY_KEY, CODE_REVISION_CHECKED_MEMORY_KEY,
+  PENDING_GROUP_ASSEMBLIES_MEMORY_KEY
 ]
 @Field final List<String> ATOMIC_MIGRATED_STATE_KEYS = [
   ZGT_PAYLOAD_STATE_KEY,
@@ -7008,6 +7012,7 @@ void clearPendingCommandsForDevice(String deviceDni) {
     List<Map> deferredGroups = atomicState[DEFERRED_GROUP_COMMANDS_STATE_KEY] instanceof List
         ? (List<Map>)atomicState[DEFERRED_GROUP_COMMANDS_STATE_KEY] : []
     withMemoryMap(GROUP_COMMAND_INBOX_MEMORY_KEY) { Map<String, Map> inbox -> inbox.remove(deviceDni) }
+    cancelPendingGroupAssemblies(deviceDni, [])
     deferredGroups = deferredGroups.findAll { Map request -> request.groupDni?.toString() != deviceDni }
     if(deferredGroups.isEmpty()) { atomicState.remove(DEFERRED_GROUP_COMMANDS_STATE_KEY) }
     else { atomicState[DEFERRED_GROUP_COMMANDS_STATE_KEY] = deferredGroups }
@@ -7166,6 +7171,7 @@ void processGroupCommandRequest(Map data) {
       List<String> followerIds = playerIds.findAll { String id -> id != resolvedCoordinatorId }
       List<ChildDeviceWrapper> playerDevices = playerIds.collect { String id -> rinconMap[id] }.findAll { it != null }
       ChildDeviceWrapper currentMediaCoordinator
+      if(isGroupOperationCommand(command)) { cancelPendingGroupAssemblies(groupDni, playerIds) }
 
       switch(command) {
         case 'on':
@@ -7544,19 +7550,162 @@ Map getDeviceDataExactTarget(DeviceWrapper groupDevice) {
   return [coordinatorId: coordinatorId, requiredPlayerIds: required, followerIds: followers]
 }
 
-void handleOnExactGroupImmediate(ChildDeviceWrapper groupDevice, Integer retry = 0) {
+void handleOnExactGroupImmediate(ChildDeviceWrapper groupDevice) {
+  startGroupAssembly(groupDevice, GROUPING_MODE_EXPLICIT)
+}
+
+void handleJoinAdditiveGroupImmediate(ChildDeviceWrapper groupDevice) {
+  startGroupAssembly(groupDevice, GROUPING_MODE_ADDITIVE)
+}
+
+/**
+ * Assemble a group at once, or record it as pending when a detach has to happen first. Pending assemblies advance on
+ * topology publication (evaluatePendingGroupAssemblies); checkPendingGroupAssembly covers changes that never arrive.
+ */
+void startGroupAssembly(ChildDeviceWrapper groupDevice, String mode) {
+  synchronized(appLock('work')) {
+    String groupDni = groupDevice.getDeviceNetworkId()
+    List<String> requiredIds = (List<String>)getDeviceDataExactTarget(groupDevice).requiredPlayerIds
+    cancelPendingGroupAssemblies(groupDni, requiredIds)
+    Map assembly = [token: UUID.randomUUID().toString(), mode: mode, startedAt: now(),
+      requiredPlayerIds: requiredIds, preservedPlayerIds: [], detachSentAt: [:], detachRequests: 0]
+    if(!advanceGroupAssembly(groupDevice, assembly, false)) { return }
+    appMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)[groupDni] = assembly
+    scheduleGroupAssemblyCheck(groupDni, assembly)
+  }
+}
+
+Boolean advanceGroupAssembly(ChildDeviceWrapper groupDevice, Map assembly, Boolean resend) {
+  return assembly.mode == GROUPING_MODE_ADDITIVE
+      ? assembleAdditiveGroup(groupDevice, assembly, resend)
+      : assembleExactGroup(groupDevice, assembly, resend)
+}
+
+/** Send a detach for players not yet asked to leave sourceId; resend repeats requests a full check-up old. */
+void sendAssemblyDetach(Map assembly, ChildDeviceWrapper detachDevice, String sourceId, List<String> playerIds,
+    Map<String, Map> finalExpectation, Boolean resend) {
+  assembly.waitingForSourceId = sourceId
+  assembly.waitingForPlayerIds = playerIds
+  Map sentAt = (Map)assembly.detachSentAt
+  Long nowMs = now()
+  List<String> due = playerIds.findAll { String pid ->
+    Long last = sentAt["${sourceId}>${pid}".toString()] as Long
+    last == null || (resend && nowMs - last >= GROUP_ASSEMBLY_CHECK_MS)
+  }
+  if(due.isEmpty()) { return }
+  due.each { String pid -> sentAt["${sourceId}>${pid}".toString()] = nowMs }
+  assembly.detachRequests = (assembly.detachRequests as Integer) + 1
+  List args = finalExpectation == null ? [[], due] : [[], due, finalExpectation]
+  detachDevice.playerModifyGroupMembersRequest(JsonOutput.toJson([args: args]))
+}
+
+void scheduleGroupAssemblyCheck(String groupDni, Map assembly) {
+  Long remaining = (assembly.startedAt as Long) + GROUP_ASSEMBLY_DEADLINE_MS - now()
+  runInMillis(Math.max(1L, Math.min(GROUP_ASSEMBLY_CHECK_MS, remaining)), 'checkPendingGroupAssembly',
+      [data: [groupDni: groupDni, token: assembly.token], overwrite: false])
+}
+
+/** Newest grouping command wins: drop pending assemblies for this group or any of these players. */
+void cancelPendingGroupAssemblies(String groupDni, Collection<String> playerIds) {
+  synchronized(appLock('work')) {
+    Map<String, Map> pending = appMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)
+    List<String> superseded = pending.findAll { String dni, Map assembly ->
+      dni == groupDni || ((List<String>)assembly.requiredPlayerIds + (List<String>)assembly.preservedPlayerIds +
+          (List<String>)assembly.waitingForPlayerIds).any { String pid -> playerIds?.contains(pid) }
+    }.keySet().toList()
+    superseded.each { String dni ->
+      pending.remove(dni)
+      logDebug("Pending group assembly for ${dni} superseded by a newer command")
+    }
+    saveAppMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY, pending)
+  }
+}
+
+void removePendingGroupAssembly(String groupDni) {
+  Map<String, Map> pending = appMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)
+  pending.remove(groupDni)
+  saveAppMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY, pending)
+}
+
+/** New topology was published: take the next step for every assembly it unblocks. Never resends. */
+void evaluatePendingGroupAssemblies() {
+  synchronized(appLock('work')) {
+    new LinkedHashMap<String, Map>(appMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)).each { String groupDni, Map assembly ->
+      // Past the deadline only the timed check-up may act, so a late event cannot revive an old command.
+      if(now() - (assembly.startedAt as Long) >= GROUP_ASSEMBLY_DEADLINE_MS) { return }
+      ChildDeviceWrapper groupDevice = getChildDevice(groupDni)
+      if(groupDevice == null || !advanceGroupAssembly(groupDevice, assembly, false)) {
+        removePendingGroupAssembly(groupDni)
+      }
+    }
+  }
+}
+
+/** Timed check-up. A token that no longer matches belongs to a finished or superseded assembly. */
+void checkPendingGroupAssembly(Map data = [:]) {
+  synchronized(appLock('work')) {
+    String groupDni = data?.groupDni as String
+    Map assembly = appMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)[groupDni]
+    if(assembly == null || assembly.token != data?.token) { return }
+    ChildDeviceWrapper groupDevice = getChildDevice(groupDni)
+    Boolean expired = now() - (assembly.startedAt as Long) >= GROUP_ASSEMBLY_DEADLINE_MS
+    if(groupDevice == null || !advanceGroupAssembly(groupDevice, assembly, !expired)) {
+      removePendingGroupAssembly(groupDni)
+      return
+    }
+    if(!expired) {
+      scheduleGroupAssemblyCheck(groupDni, assembly)
+      return
+    }
+    removePendingGroupAssembly(groupDni)
+    forceGroupAssembly(groupDevice, assembly)
+  }
+}
+
+void forceGroupAssembly(ChildDeviceWrapper groupDevice, Map assembly) {
+  Map<String, Object> target = getDeviceDataExactTarget(groupDevice)
+  String coordinatorId = target.coordinatorId as String
+  List<String> requiredIds = (List<String>)target.requiredPlayerIds
+  Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
+  ChildDeviceWrapper desiredDevice = coordinatorId ? rinconMap[coordinatorId] : null
+  Boolean additive = assembly.mode == GROUPING_MODE_ADDITIVE
+  List<String> observed = ((List<String>)assembly.waitingForPlayerIds).collect { String pid ->
+    ChildDeviceWrapper player = rinconMap[pid]
+    "${pid}: coordinator=${getGroupOperationChildValue(player, 'groupCoordinatorId')}, members=${getGroupOperationChildValue(player, 'groupPlayerIds')}".toString()
+  }
+  logWarn("${additive ? 'joinPlayersToCoordinator()' : 'on()'} assembly timed out after " +
+      "${GROUP_ASSEMBLY_DEADLINE_MS.intdiv(1000L)}s for ${groupDevice.getDeviceNetworkId()} " +
+      "(${assembly.detachRequests} detach request(s)); still waiting for ${assembly.waitingForPlayerIds} to leave " +
+      "${assembly.waitingForSourceId}; observed ${observed.join('; ')}; forcing the group")
+  if(desiredDevice == null) { return }
+  List<String> ordered = additive
+      ? additiveRoster(coordinatorId, requiredIds, assembly)
+      : [coordinatorId] + requiredIds.findAll { String pid -> pid != coordinatorId }
+  if(ordered.size() > 1) {
+    desiredDevice.playerCreateGroupRequest(JsonOutput.toJson([args: [ordered, null]]))
+  }
+}
+
+/** Configured players plus the extras recorded before a coordinator transfer, coordinator first. */
+List<String> additiveRoster(String coordinatorId, List<String> requiredIds, Map assembly) {
+  List<String> all = new TreeSet<String>(requiredIds + (List<String>)assembly.preservedPlayerIds).toList()
+  return [coordinatorId] + all.findAll { String pid -> pid != coordinatorId }
+}
+
+/** Take the next exact-assembly step. Returns true while a detach must be confirmed by topology first. */
+Boolean assembleExactGroup(ChildDeviceWrapper groupDevice, Map assembly, Boolean resend) {
   Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
   Map<String, Object> target = getDeviceDataExactTarget(groupDevice)
   String coordinatorId = target.coordinatorId as String
   List<String> requiredIds = (List<String>)target.requiredPlayerIds
   if(!coordinatorId) {
     logWarn("on() ignored for ${groupDevice.getDeviceNetworkId()}: no groupCoordinatorId in device data")
-    return
+    return false
   }
   ChildDeviceWrapper desiredDevice = rinconMap[coordinatorId]
   if(desiredDevice == null) {
     logWarn("on() ignored for ${groupDevice.getDeviceNetworkId()}: could not resolve coordinator ${coordinatorId}")
-    return
+    return false
   }
   logDebug("on() exact target coordinator=${coordinatorId} required=${requiredIds} for ${groupDevice.getDeviceNetworkId()}")
   String groupId = getGroupOperationChildValue(desiredDevice, 'groupId')?.toString()
@@ -7571,12 +7720,11 @@ void handleOnExactGroupImmediate(ChildDeviceWrapper groupDevice, Integer retry =
         finalExpectation[pid] = [coordinatorId: coordinatorId, memberIds: requiredIds]
       }
       logDebug("on() removing coordinator ${coordinatorId} from ${coordinatorOfDesired} before exact assembly for ${groupDevice.getDeviceNetworkId()}")
-      prevCoordinator.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [[], [coordinatorId], finalExpectation]]))
-      runInMillis(GROUP_ASSEMBLY_RETRY_DELAY_MS, 'onAssemblyAfterDetach', [data: [groupDni: groupDevice.getDeviceNetworkId(), retry: retry + 1]])
-      return
+      sendAssemblyDetach(assembly, prevCoordinator, coordinatorOfDesired, [coordinatorId], finalExpectation, resend)
+      return true
     }
     logWarn("on() could not resolve previous coordinator ${coordinatorOfDesired} to detach ${coordinatorId}")
-    return
+    return false
   }
   List<String> requiredSet = normalizeGroupPlayerIds(requiredIds)
   List<String> attachedFollowerIds = []
@@ -7603,10 +7751,15 @@ void handleOnExactGroupImmediate(ChildDeviceWrapper groupDevice, Integer retry =
     List<String> toDetach = followersByOldCoordinator[oldCoordId].unique()
     ChildDeviceWrapper detachDevice = rinconMap[oldCoordId]
     if(detachDevice != null) {
-      logDebug("on() detaching requested followers ${toDetach} from old group ${oldCoordId} before exact assembly for ${groupDevice.getDeviceNetworkId()}")
-      detachDevice.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [[], toDetach]]))
-      runInMillis(GROUP_ASSEMBLY_RETRY_DELAY_MS, 'onAssemblyAfterDetach', [data: [groupDni: groupDevice.getDeviceNetworkId(), retry: retry + 1]])
-      return
+      if(toDetach.contains(oldCoordId)) {
+        // A required follower leads a group with outside players, and a coordinator cannot simply leave. Any other
+        // followers in that group are detached once its new coordinator is reported.
+        releaseLeadingFollower(assembly, detachDevice, oldCoordId, requiredSet, rinconMap, resend)
+      } else {
+        logDebug("on() detaching requested followers ${toDetach} from old group ${oldCoordId} before exact assembly for ${groupDevice.getDeviceNetworkId()}")
+        sendAssemblyDetach(assembly, detachDevice, oldCoordId, toDetach, null, resend)
+      }
+      return true
     }
   }
   Boolean isSolo = !groupId || membersOfDesired.isEmpty() || (membersOfDesired.size() == 1 && membersOfDesired[0] == coordinatorId)
@@ -7618,19 +7771,19 @@ void handleOnExactGroupImmediate(ChildDeviceWrapper groupDevice, Integer retry =
     } else {
       logDebug("on() already exact singleton for ${groupDevice.getDeviceNetworkId()}")
     }
-    return
+    return false
   }
   if(!desiredIsCoordinator) {
     // coordinator claims coordinatorId but isGroupCoordinator still off — treat as detached, assemble by create
     List<String> ordered = [coordinatorId] + requiredIds.findAll { String pid -> pid != coordinatorId }
     logDebug("on() creating exact group ${ordered} with coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
     desiredDevice.playerCreateGroupRequest(JsonOutput.toJson([args: [ordered, null]]))
-    return
+    return false
   }
   List<String> extras = membersOfDesired.findAll { String m -> !requiredSet.contains(m) }
   List<String> missing = requiredIds.findAll { String pid -> !membersOfDesired.contains(pid) }
   if(extras.isEmpty() && missing.isEmpty()) {
-    return
+    return false
   }
   if(extras && missing) {
     logDebug("on() evicting ${extras} and adding ${missing} in one step for ${groupDevice.getDeviceNetworkId()}")
@@ -7642,46 +7795,49 @@ void handleOnExactGroupImmediate(ChildDeviceWrapper groupDevice, Integer retry =
     logDebug("on() adding missing ${missing} for ${groupDevice.getDeviceNetworkId()}")
     desiredDevice.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [missing, []]]))
   }
+  return false
 }
 
-void onAssemblyAfterDetach(Map data = [:]) {
-  ChildDeviceWrapper groupDevice = getChildDevice(data?.groupDni as String)
-  if(groupDevice == null) { return }
-  Integer retry = (data?.retry ?: 0) as Integer
-  if(retry > 10) {
-    logWarn("on() assembly exceeded detach retries for ${groupDevice.getDeviceNetworkId()}, forcing exact create")
-    Map<String, Object> target = getDeviceDataExactTarget(groupDevice)
-    String coordinatorId = target.coordinatorId as String
-    List<String> requiredIds = (List<String>)target.requiredPlayerIds
-    Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
-    ChildDeviceWrapper desiredDevice = coordinatorId ? rinconMap[coordinatorId] : null
-    if(desiredDevice != null && requiredIds.size() > 1) {
-      List<String> ordered = [coordinatorId] + requiredIds.findAll { String pid -> pid != coordinatorId }
-      desiredDevice.playerCreateGroupRequest(JsonOutput.toJson([args: [ordered, null]]))
-    }
+/**
+ * Free a required follower that coordinates a group with outside players. Preferably hand coordination to an outside
+ * player so that group carries on without it; with no outside player device to take over, remove the outsiders.
+ */
+void releaseLeadingFollower(Map assembly, ChildDeviceWrapper leader, String leaderId, List<String> requiredIds,
+    Map<String, ChildDeviceWrapper> rinconMap, Boolean resend) {
+  List<String> members = normalizeGroupPlayerIds(getGroupOperationChildValue(leader, 'groupPlayerIds'))
+  List<String> outsiders = members.findAll { String id -> !requiredIds.contains(id) }
+  String successorId = outsiders.find { String id -> rinconMap[id] != null }
+  if(successorId == null) {
+    logDebug("on() removing outside players ${outsiders} from the group led by ${leaderId}; none can take over")
+    sendAssemblyDetach(assembly, leader, leaderId, outsiders, null, resend)
     return
   }
-  handleOnExactGroupImmediate(groupDevice, retry)
+  List<String> remaining = members.findAll { String id -> id != leaderId }
+  Map<String, Map> expected = [(leaderId): [coordinatorId: leaderId, memberIds: [leaderId]]]
+  remaining.each { String id -> expected[id] = [coordinatorId: successorId, memberIds: remaining] }
+  logDebug("on() passing coordination from ${leaderId} to outside player ${successorId} before exact assembly")
+  sendAssemblyDetach(assembly, leader, leaderId, [leaderId], expected, resend)
 }
 
-void handleJoinAdditiveGroupImmediate(ChildDeviceWrapper groupDevice, Integer retry = 0) {
+/** Take the next additive-join step. Returns true while the coordinator transfer must be confirmed first. */
+Boolean assembleAdditiveGroup(ChildDeviceWrapper groupDevice, Map assembly, Boolean resend) {
   Map<String, Object> target = getDeviceDataExactTarget(groupDevice)
   String coordinatorId = target.coordinatorId as String
   List<String> requiredIds = (List<String>)target.requiredPlayerIds
   List<String> followerIds = (List<String>)target.followerIds
   if(!coordinatorId) {
     logWarn("joinPlayersToCoordinator() ignored for ${groupDevice.getDeviceNetworkId()}: no groupCoordinatorId in device data")
-    return
+    return false
   }
   if(followerIds.isEmpty()) {
     logDebug("joinPlayersToCoordinator() no followers for ${groupDevice.getDeviceNetworkId()}")
-    return
+    return false
   }
   Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
   ChildDeviceWrapper desiredDevice = rinconMap[coordinatorId]
   if(desiredDevice == null) {
     logWarn("joinPlayersToCoordinator() ignored for ${groupDevice.getDeviceNetworkId()}: could not resolve coordinator ${coordinatorId}")
-    return
+    return false
   }
   logDebug("joinPlayersToCoordinator() adaptive target coordinator=${coordinatorId} required=${requiredIds} for ${groupDevice.getDeviceNetworkId()}")
   String groupId = getGroupOperationChildValue(desiredDevice, 'groupId')?.toString()
@@ -7691,60 +7847,40 @@ void handleJoinAdditiveGroupImmediate(ChildDeviceWrapper groupDevice, Integer re
   if(coordinatorOfDesired != coordinatorId && groupId && membersOfDesired.contains(coordinatorId) && !desiredIsCoordinator) {
     ChildDeviceWrapper prevCoordinator = coordinatorOfDesired ? rinconMap[coordinatorOfDesired] : null
     if(prevCoordinator != null) {
-      List<String> preservedMembers = normalizeGroupPlayerIds(membersOfDesired)
-      if(preservedMembers.isEmpty()) { preservedMembers = requiredIds }
-      preservedMembers = new TreeSet<String>(preservedMembers + requiredIds).toList()
+      // Re-read every time: the coordinator may have been regrouped since the last step.
+      List<String> preservedMembers = new TreeSet<String>(membersOfDesired + requiredIds).toList()
+      assembly.preservedPlayerIds = preservedMembers
       Map<String, Map> finalExpectation = [:]
       preservedMembers.each { String pid ->
         finalExpectation[pid] = [coordinatorId: coordinatorId, memberIds: preservedMembers]
       }
       logDebug("joinPlayersToCoordinator() removing coordinator ${coordinatorId} from ${coordinatorOfDesired} before join for ${groupDevice.getDeviceNetworkId()}")
-      prevCoordinator.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [[], [coordinatorId], finalExpectation]]))
-      runInMillis(GROUP_ASSEMBLY_RETRY_DELAY_MS, 'joinAssemblyAfterDetach', [data: [groupDni: groupDevice.getDeviceNetworkId(), retry: retry + 1]])
-      return
+      sendAssemblyDetach(assembly, prevCoordinator, coordinatorOfDesired, [coordinatorId], finalExpectation, resend)
+      return true
     }
     logWarn("joinPlayersToCoordinator() could not resolve previous coordinator ${coordinatorOfDesired}")
-    return
+    return false
   }
   List<String> missing = requiredIds.findAll { String pid -> pid != coordinatorId && !membersOfDesired.contains(pid) }
   if(missing.isEmpty()) {
-    return
+    return false
   }
   Boolean isSolo = !groupId || membersOfDesired.isEmpty() || (membersOfDesired.size() == 1 && membersOfDesired[0] == coordinatorId)
   if(isSolo) {
-    List<String> ordered = [coordinatorId] + requiredIds.findAll { String pid -> pid != coordinatorId }
+    List<String> ordered = additiveRoster(coordinatorId, requiredIds, assembly)
     logDebug("joinPlayersToCoordinator() creating group ${ordered} with coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
     desiredDevice.playerCreateGroupRequest(JsonOutput.toJson([args: [ordered, null]]))
-    return
+    return false
   }
   if(!desiredIsCoordinator) {
-    List<String> ordered = [coordinatorId] + requiredIds.findAll { String pid -> pid != coordinatorId }
+    List<String> ordered = additiveRoster(coordinatorId, requiredIds, assembly)
     logDebug("joinPlayersToCoordinator() creating group ${ordered} with coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
     desiredDevice.playerCreateGroupRequest(JsonOutput.toJson([args: [ordered, null]]))
-    return
+    return false
   }
   logDebug("joinPlayersToCoordinator() adding ${missing} to coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
   desiredDevice.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [missing, []]]))
-}
-
-void joinAssemblyAfterDetach(Map data = [:]) {
-  ChildDeviceWrapper groupDevice = getChildDevice(data?.groupDni as String)
-  if(groupDevice == null) { return }
-  Integer retry = (data?.retry ?: 0) as Integer
-  if(retry > 10) {
-    logWarn("joinPlayersToCoordinator() assembly exceeded detach retries for ${groupDevice.getDeviceNetworkId()}, forcing create")
-    Map<String, Object> target = getDeviceDataExactTarget(groupDevice)
-    String coordinatorId = target.coordinatorId as String
-    List<String> requiredIds = (List<String>)target.requiredPlayerIds
-    Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
-    ChildDeviceWrapper desiredDevice = coordinatorId ? rinconMap[coordinatorId] : null
-    if(desiredDevice != null && requiredIds.size() > 1) {
-      List<String> ordered = [coordinatorId] + requiredIds.findAll { String pid -> pid != coordinatorId }
-      desiredDevice.playerCreateGroupRequest(JsonOutput.toJson([args: [ordered, null]]))
-    }
-    return
-  }
-  handleJoinAdditiveGroupImmediate(groupDevice, retry)
+  return false
 }
 
 Map buildGroupOperationTarget(ChildDeviceWrapper groupDevice, String groupingMode) {
@@ -7854,6 +7990,9 @@ void startGroupTopologyOperation(ChildDeviceWrapper groupDevice, String grouping
       logWarn("Group operation for ${groupDni} is missing child devices for ${target.missingPlayerIds}")
     }
 
+    if(normalizedMode != GROUPING_MODE_CURRENT) {
+      cancelPendingGroupAssemblies(groupDni, normalizeGroupPlayerIds(target.requiredPlayerIds))
+    }
     Map operation = buildNewGroupOperation(groupDevice, normalizedMode, target)
     operation.evictUnlistedOnly = args?.evictUnlistedOnly == true ||
         args?.evictUnlistedOnly?.toString() == 'true'
@@ -9177,6 +9316,10 @@ void publishZgtPlayerAttributes() {
     if(!isPlayerStartupMode()) { publishZgtGroupAttributes(followers) }
     // Every accepted topology delivery ends here, so this is where a returning speaker is noticed.
     startupQueueUnstartedPlayers(coordinatorByPlayer.keySet())
+    // A new execution reads the attributes just sent.
+    if(appMemory().get(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)) {
+      runInMillis(1, 'evaluatePendingGroupAssemblies', [overwrite: true])
+    }
   }
 }
 
@@ -10497,6 +10640,7 @@ void processPlayerCommandRequest(Map data) {
       Map<String, Map> expected = [:]
       oldMembers.each { String memberId -> expected[memberId] = [coordinatorId: memberId, memberIds: [memberId]] }
       if(playerId && !expected.containsKey(playerId)) { expected[playerId] = [coordinatorId: playerId, memberIds: [playerId]] }
+      cancelPendingGroupAssemblies(null, [playerId])
       source.playerCreateNewGroup()
       return
     }

@@ -1554,8 +1554,9 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.getActiveGroupOperation().evictUnlistedOnly == true
   }
 
-  def "on() detaches a follower from its live old group, then schedules the assembly callback with a counted retry"() {
-    given:
+  /** The follower sits in the extra player's group, so on() must detach it before assembling. */
+  private Map arrangeFollowerInOldGroup() {
+    Map clock = installStartupClock()
     group.dataValues.groupCoordinatorId = 'RINCON_COORD'
     group.dataValues.playerIds = 'RINCON_FOLLOW'
     coordinator.currentValues.groupId = 'GROUP-C'
@@ -1567,53 +1568,293 @@ class SonosAdvancedAppSpec extends Specification {
       player.currentValues.groupPlayerIds = 'RINCON_EXTRA,RINCON_FOLLOW'
     }
     appScript.scheduled.clear()
-    extra.commands.clear()
+    [coordinator, follower, extra].each { it.commands.clear() }
+    return clock
+  }
+
+  private void makeFollowerSolo() {
+    follower.currentValues.groupId = 'GROUP-F'
+    follower.currentValues.groupCoordinatorId = 'RINCON_FOLLOW'
+    follower.currentValues.groupPlayerIds = 'RINCON_FOLLOW'
+  }
+
+  private List<Map> detaches() { extra.commands.findAll { it.name == 'playerModifyGroupMembers' } }
+
+  private List<Map> creates() { coordinator.commands.findAll { it.name == 'playerCreateGroup' } }
+
+  private List assemblyChecks() { appScript.scheduled.findAll { List job -> job[1] == 'checkPendingGroupAssembly' } }
+
+  /** Advance the clock and fire the oldest pending check-up. */
+  private void checkAfter(Map clock, long millis) {
+    clock.millis += millis
+    List job = assemblyChecks().first()
+    appScript.scheduled.remove(job)
+    appScript.checkPendingGroupAssembly(job[2].data)
+  }
+
+  def "on() detaches a follower from its live old group and schedules one check-up at 8 seconds"() {
+    given:
+    arrangeFollowerInOldGroup()
 
     when:
     appScript.processGroupCommandRequest([request: request('on')])
 
-    then: 'the follower is detached from the group it is really in'
-    extra.commands.find { it.name == 'playerModifyGroupMembers' }?.remove == ['RINCON_FOLLOW']
-
-    and: 'the assembly callback is scheduled with the retry advanced and the command does not fail'
-    appScript.scheduled.find { List job -> job[1] == 'onAssemblyAfterDetach' }[2].data.retry == 1
+    then:
+    detaches()*.remove == [['RINCON_FOLLOW']]
+    assemblyChecks()*.get(0) == [8000L]
+    assemblyChecks()[0][2].overwrite == false
+    creates().isEmpty()
     appScript.logs.every { !it.toString().contains('Group command on failed') }
   }
 
-  def "the on() assembly callback carries its retry count forward"() {
+  def "a topology publication completes a pending assembly after a single detach"() {
     given:
-    group.dataValues.groupCoordinatorId = 'RINCON_COORD'
-    group.dataValues.playerIds = 'RINCON_FOLLOW'
-    coordinator.currentValues.groupId = 'GROUP-C'
-    coordinator.currentValues.groupCoordinatorId = 'RINCON_COORD'
-    coordinator.currentValues.groupPlayerIds = 'RINCON_COORD'
-    [follower, extra].each { SonosAppPlayerDouble player ->
-      player.currentValues.groupId = 'GROUP-OLD'
-      player.currentValues.groupCoordinatorId = 'RINCON_EXTRA'
-      player.currentValues.groupPlayerIds = 'RINCON_EXTRA,RINCON_FOLLOW'
-    }
-    appScript.scheduled.clear()
+    Map clock = arrangeFollowerInOldGroup()
+    appScript.processGroupCommandRequest([request: request('on')])
 
-    when:
-    appScript.onAssemblyAfterDetach([groupDni: group.deviceNetworkId, retry: 3])
+    when: 'an unrelated publication arrives before the detach is visible'
+    clock.millis += 500L
+    appScript.evaluatePendingGroupAssemblies()
 
     then:
-    appScript.scheduled.find { List job -> job[1] == 'onAssemblyAfterDetach' }[2].data.retry == 4
+    detaches().size() == 1
+    creates().isEmpty()
+
+    when: 'the detach shows up two seconds in'
+    clock.millis += 1500L
+    makeFollowerSolo()
+    appScript.evaluatePendingGroupAssemblies()
+    appScript.evaluatePendingGroupAssemblies()
+    checkAfter(clock, 6000L)
+
+    then: 'the group is created once and the late timer does nothing'
+    detaches().size() == 1
+    creates()*.playerIds == [['RINCON_COORD', 'RINCON_FOLLOW']]
+    assemblyChecks().isEmpty()
   }
 
-  def "the on() assembly forces an exact create once the detach retries are used up"() {
+  def "ZGT publication queues an evaluation only while an assembly is pending"() {
+    when:
+    appScript.publishZgtPlayerAttributes()
+
+    then:
+    appScript.scheduled.every { List job -> job[1] != 'evaluatePendingGroupAssemblies' }
+
+    when:
+    arrangeFollowerInOldGroup()
+    appScript.processGroupCommandRequest([request: request('on')])
+    appScript.publishZgtPlayerAttributes()
+
+    then:
+    appScript.scheduled.any { List job -> job[1] == 'evaluatePendingGroupAssemblies' }
+  }
+
+  def "an unanswered detach is resent at 8 and 16 seconds and the group is forced at 24"() {
     given:
+    Map clock = arrangeFollowerInOldGroup()
+    appScript.processGroupCommandRequest([request: request('on')])
+
+    when:
+    checkAfter(clock, 8000L)
+    checkAfter(clock, 8000L)
+
+    then:
+    detaches().size() == 3
+    creates().isEmpty()
+
+    when:
+    checkAfter(clock, 8000L)
+
+    then:
+    detaches().size() == 3
+    creates()*.playerIds == [['RINCON_COORD', 'RINCON_FOLLOW']]
+    assemblyChecks().isEmpty()
+    appScript.logs.any { it.toString().contains('assembly timed out after 24s') &&
+        it.toString().contains('3 detach request(s)') && it.toString().contains('RINCON_EXTRA') }
+  }
+
+  def "off() cancels a pending assembly"() {
+    given:
+    Map clock = arrangeFollowerInOldGroup()
+    appScript.processGroupCommandRequest([request: request('on')])
+
+    when:
+    appScript.processGroupCommandRequest([request: request('off', [:], 2)])
+    makeFollowerSolo()
+    appScript.evaluatePendingGroupAssemblies()
+    checkAfter(clock, 8000L)
+
+    then:
+    creates().isEmpty()
+    assemblyChecks().isEmpty()
+  }
+
+  def "independent groups stay pending together and an overlapping group supersedes"() {
+    given:
+    Map clock = arrangeFollowerInOldGroup()
+    SonosAppGroupDouble second = new SonosAppGroupDouble(deviceNetworkId: 'GROUP-2-DNI', displayName: 'Second')
+    second.dataValues.groupCoordinatorId = secondCoordinator
+    second.dataValues.playerIds = secondFollower
+    appScript.children << second
+    SonosAppPlayerDouble other = createPlayer('RINCON_OTHER', 'GROUP-X', 'RINCON_X', 'RINCON_X,RINCON_OTHER', false)
+    SonosAppPlayerDouble otherLead = createPlayer('RINCON_X', 'GROUP-X', 'RINCON_X', 'RINCON_X,RINCON_OTHER', true)
+    SonosAppPlayerDouble solo = createPlayer('RINCON_SOLO', 'GROUP-S', 'RINCON_SOLO', 'RINCON_SOLO', true)
+    appScript.children.addAll([other, otherLead, solo])
+
+    when:
+    appScript.handleOnExactGroupImmediate(group)
+    appScript.handleOnExactGroupImmediate(second)
+
+    then:
+    appScript.appMemoryMap('pendingGroupAssemblies').keySet() == pending as Set
+
+    where:
+    secondCoordinator | secondFollower  || pending
+    'RINCON_SOLO'     | 'RINCON_OTHER'  || ['GROUP-DNI', 'GROUP-2-DNI']
+    'RINCON_SOLO'     | 'RINCON_FOLLOW' || ['GROUP-2-DNI']
+  }
+
+  def "a join that times out keeps extra members"() {
+    given:
+    Map clock = installStartupClock()
     group.dataValues.groupCoordinatorId = 'RINCON_COORD'
     group.dataValues.playerIds = 'RINCON_FOLLOW'
+    [coordinator, follower, extra].each { SonosAppPlayerDouble player ->
+      player.currentValues.groupId = 'GROUP-2'
+      player.currentValues.groupCoordinatorId = 'RINCON_FOLLOW'
+      player.currentValues.groupPlayerIds = 'RINCON_COORD,RINCON_FOLLOW,RINCON_EXTRA'
+    }
+    appScript.scheduled.clear()
+    appScript.handleJoinAdditiveGroupImmediate(group)
     coordinator.commands.clear()
+
+    when: 'the transfer never shows'
+    checkAfter(clock, 8000L)
+    checkAfter(clock, 8000L)
+    if(coordinatorLeads) {
+      coordinator.currentValues.groupCoordinatorId = 'RINCON_COORD'
+      coordinator.currentValues.groupPlayerIds = members
+    }
+    checkAfter(clock, 8000L)
+
+    then:
+    creates()*.playerIds == created
+    coordinator.commands.findAll { it.name == 'playerModifyGroupMembers' }*.add == added
+
+    where:
+    coordinatorLeads | members                                     || created | added
+    false            | null                                        || [['RINCON_COORD', 'RINCON_EXTRA', 'RINCON_FOLLOW']] | []
+    true             | 'RINCON_COORD,RINCON_EXTRA'                 || []      | [['RINCON_FOLLOW']]
+    true             | 'RINCON_COORD,RINCON_EXTRA,RINCON_FOLLOW'   || []      | []
+  }
+
+  /** The required follower leads a group whose other member is not part of the target. */
+  private void arrangeFollowerLeadingOutsideGroup() {
+    arrangeFollowerInOldGroup()
+    [follower, extra].each { SonosAppPlayerDouble player ->
+      player.currentValues.groupCoordinatorId = 'RINCON_FOLLOW'
+      player.currentValues.groupPlayerIds = 'RINCON_FOLLOW,RINCON_EXTRA'
+    }
+  }
+
+  def "a required follower that leads an outside group passes coordination to an outside player"() {
+    given:
+    arrangeFollowerLeadingOutsideGroup()
+
+    when:
+    appScript.processGroupCommandRequest([request: request('on')])
+
+    then: 'the leader is asked to hand over without rejoining, and the outsider is left alone'
+    follower.commands.findAll { it.name == 'playerModifyGroupMembers' } == [[
+      name: 'playerModifyGroupMembers', add: [], remove: ['RINCON_FOLLOW'],
+      expectedTopology: [
+        RINCON_FOLLOW: [coordinatorId: 'RINCON_FOLLOW', memberIds: ['RINCON_FOLLOW']],
+        RINCON_EXTRA: [coordinatorId: 'RINCON_EXTRA', memberIds: ['RINCON_EXTRA']]
+      ]
+    ]]
+    detaches().isEmpty()
+
+    when:
+    makeFollowerSolo()
+    appScript.evaluatePendingGroupAssemblies()
+
+    then:
+    creates()*.playerIds == [['RINCON_COORD', 'RINCON_FOLLOW']]
+  }
+
+  def "a leading follower removes outsiders when none has a player device to take over"() {
+    given:
+    arrangeFollowerLeadingOutsideGroup()
+    follower.currentValues.groupPlayerIds = 'RINCON_FOLLOW,RINCON_UNMANAGED'
+
+    when:
+    appScript.processGroupCommandRequest([request: request('on')])
+
+    then:
+    follower.commands.findAll { it.name == 'playerModifyGroupMembers' } ==
+        [[name: 'playerModifyGroupMembers', add: [], remove: ['RINCON_UNMANAGED']]]
+  }
+
+  def "a newer command for an outsider being removed supersedes the pending assembly"() {
+    given:
+    arrangeFollowerLeadingOutsideGroup()
+    follower.currentValues.groupPlayerIds = 'RINCON_FOLLOW,RINCON_UNMANAGED'
+    appScript.processGroupCommandRequest([request: request('on')])
+
+    when:
+    appScript.cancelPendingGroupAssemblies('OTHER-GROUP', ['RINCON_UNMANAGED'])
+
+    then:
+    appScript.appMemoryMap('pendingGroupAssemblies').isEmpty()
+  }
+
+  def "late callbacks after off() do not leave ZGT publication queuing evaluations"() {
+    given:
+    Map clock = arrangeFollowerInOldGroup()
+    appScript.processGroupCommandRequest([request: request('on')])
+    appScript.processGroupCommandRequest([request: request('off', [:], 2)])
+    appScript.evaluatePendingGroupAssemblies()
+    checkAfter(clock, 8000L)
     appScript.scheduled.clear()
 
     when:
-    appScript.onAssemblyAfterDetach([groupDni: group.deviceNetworkId, retry: 11])
+    appScript.publishZgtPlayerAttributes()
 
     then:
-    coordinator.commands.any { it.name == 'playerCreateGroup' }
-    appScript.scheduled.every { List job -> job[1] != 'onAssemblyAfterDetach' }
+    appScript.scheduled.every { List job -> job[1] != 'evaluatePendingGroupAssemblies' }
+  }
+
+  def "a pending join follows the coordinator's current group when preserving extras"() {
+    given:
+    Map clock = installStartupClock()
+    group.dataValues.groupCoordinatorId = 'RINCON_COORD'
+    group.dataValues.playerIds = 'RINCON_FOLLOW'
+    [coordinator, follower, extra].each { SonosAppPlayerDouble player ->
+      player.currentValues.groupId = 'GROUP-A'
+      player.currentValues.groupCoordinatorId = 'RINCON_FOLLOW'
+      player.currentValues.groupPlayerIds = 'RINCON_COORD,RINCON_FOLLOW,RINCON_EXTRA'
+    }
+    SonosAppPlayerDouble newLeader = createPlayer('RINCON_NEW', 'GROUP-B', 'RINCON_NEW', 'RINCON_NEW,RINCON_COORD', true)
+    appScript.children << newLeader
+    appScript.scheduled.clear()
+    appScript.handleJoinAdditiveGroupImmediate(group)
+
+    when: 'the coordinator is moved to another group while the transfer is pending'
+    coordinator.currentValues.groupId = 'GROUP-B'
+    coordinator.currentValues.groupCoordinatorId = 'RINCON_NEW'
+    coordinator.currentValues.groupPlayerIds = 'RINCON_NEW,RINCON_COORD'
+    appScript.evaluatePendingGroupAssemblies()
+
+    then: 'the new leader is asked to hand over, keeping only its group and the configured players'
+    newLeader.commands.find { it.name == 'playerModifyGroupMembers' }.expectedTopology.RINCON_COORD.memberIds ==
+        ['RINCON_COORD', 'RINCON_FOLLOW', 'RINCON_NEW']
+
+    when:
+    coordinator.commands.clear()
+    3.times { checkAfter(clock, 8000L) }
+
+    then:
+    creates()*.playerIds == [['RINCON_COORD', 'RINCON_FOLLOW', 'RINCON_NEW']]
   }
 
   def "grouping decisions ignore stale group device data on a player and use its live attributes"() {
@@ -1638,7 +1879,7 @@ class SonosAdvancedAppSpec extends Specification {
 
     then: 'no detach from the stale group; the group is created directly'
     extra.commands.every { it.name != 'playerModifyGroupMembers' }
-    appScript.scheduled.every { List job -> job[1] != 'onAssemblyAfterDetach' }
+    appScript.scheduled.every { List job -> job[1] != 'checkPendingGroupAssembly' }
     coordinator.commands.any { it.name == 'playerCreateGroup' }
   }
 
@@ -2008,7 +2249,7 @@ class SonosAdvancedAppSpec extends Specification {
     ]
     follower.commands.every { it.name != 'playerCreateGroup' }
     appScript.getActiveGroupOperation() == null
-    appScript.scheduled.any { List job -> job[1] == 'joinAssemblyAfterDetach' }
+    appScript.scheduled.any { List job -> job[1] == 'checkPendingGroupAssembly' }
   }
 
   def "additive coordinator transfer recreates the preserved roster with configured coordinator first"() {
