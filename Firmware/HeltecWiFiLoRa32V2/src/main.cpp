@@ -18,6 +18,7 @@
  */
 
 #include <Arduino.h>
+#include <ArduinoOTA.h>
 #include <HTTPClient.h>
 #include <WiFi.h>
 #include <ArduinoJson.h>
@@ -27,14 +28,20 @@
 #else
 #define WIFI_SSID ""
 #define WIFI_PASSWORD ""
+#define OTA_PASSWORD ""
 #define HUBITAT_HOST "192.168.1.4"
 #define HUBITAT_PORT 39501
 #define HEARTBEAT_INTERVAL_MS 60000UL
 #endif
 
+#ifndef OTA_PASSWORD
+#define OTA_PASSWORD ""
+#endif
+
 namespace {
 
 constexpr char FIRMWARE_VERSION[] = "0.1.0";
+constexpr char OTA_HOSTNAME[] = "heltec-wifi-lora32-v2";
 constexpr unsigned long WIFI_RETRY_INTERVAL_MS = 10000UL;
 constexpr unsigned long HEARTBEAT_RETRY_INTERVAL_MS = 15000UL;
 constexpr unsigned long HTTP_TIMEOUT_MS = 5000UL;
@@ -43,6 +50,7 @@ unsigned long lastHeartbeatMs = 0;
 unsigned long lastWifiAttemptMs = 0;
 bool heartbeatAttempted = false;
 bool heartbeatSent = false;
+bool otaReady = false;
 
 void connectToWifi() {
   if (WiFi.status() == WL_CONNECTED || strlen(WIFI_SSID) == 0) {
@@ -97,6 +105,35 @@ bool postHeartbeat() {
   return success;
 }
 
+void configureOta() {
+  if (otaReady || WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+  if (strlen(OTA_PASSWORD) == 0) {
+    Serial.println("OTA disabled: configure OTA_PASSWORD in include/credentials.h.");
+    return;
+  }
+
+  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.onStart([]() {
+    Serial.println("OTA update started");
+  });
+  ArduinoOTA.onEnd([]() {
+    Serial.println("\nOTA update complete; rebooting");
+  });
+  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+    const unsigned int percent = total == 0 ? 0 : (progress * 100U) / total;
+    Serial.printf("OTA progress: %u%%\r", percent);
+  });
+  ArduinoOTA.onError([](ota_error_t error) {
+    Serial.printf("OTA error: %u\n", static_cast<unsigned int>(error));
+  });
+  ArduinoOTA.begin();
+  otaReady = true;
+  Serial.printf("OTA ready at %s.local (%s)\n", OTA_HOSTNAME, WiFi.localIP().toString().c_str());
+}
+
 } // namespace
 
 void setup() {
@@ -106,12 +143,17 @@ void setup() {
   Serial.println("Heltec WiFi LoRa 32 V2 Hubitat bridge");
   Serial.printf("Firmware version: %s\n", FIRMWARE_VERSION);
   Serial.printf("Board MAC: %s\n", WiFi.macAddress().c_str());
+  WiFi.setHostname(OTA_HOSTNAME);
   connectToWifi();
 }
 
 void loop() {
   connectToWifi();
   if (WiFi.status() == WL_CONNECTED) {
+    configureOta();
+    if (otaReady) {
+      ArduinoOTA.handle();
+    }
     const unsigned long now = millis();
     const unsigned long interval = heartbeatSent
         ? HEARTBEAT_INTERVAL_MS

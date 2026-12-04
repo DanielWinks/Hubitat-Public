@@ -8,11 +8,30 @@ radio is not initialized or used.
 
 1. Install PlatformIO and open this directory as the project.
 2. Copy `include/credentials.h.example` to `include/credentials.h`.
-3. Set the Wi-Fi SSID/password and Hubitat IP address in `credentials.h`.
+3. Set the Wi-Fi SSID/password, a unique OTA password, and Hubitat IP address
+   in `credentials.h`. OTA is disabled if `OTA_PASSWORD` is empty.
 4. Build and upload with the `heltec_wifi_lora_32_V2` environment.
 5. Open the serial monitor at 115200 baud. The board prints its MAC address.
 
 `credentials.h` is intentionally ignored by Git.
+
+## OTA updates
+
+The firmware starts authenticated ArduinoOTA after joining Wi-Fi and advertises
+the hostname `heltec-wifi-lora32-v2.local`. The OTA PlatformIO environment is
+separate from the USB environment, so the original USB upload path remains
+available:
+
+```bash
+pio run -e heltec_wifi_lora_32_V2_ota
+pio run -e heltec_wifi_lora_32_V2_ota --target upload
+```
+
+The OTA uploader reads `OTA_PASSWORD` from the ignored local `credentials.h`
+and supplies it to PlatformIO automatically.
+The computer and board must be on the same LAN with mDNS traffic allowed. If
+name resolution is unavailable, set the OTA environment's `upload_port` to the
+board's current IP address in `platformio.ini`.
 
 ## Hubitat setup
 
