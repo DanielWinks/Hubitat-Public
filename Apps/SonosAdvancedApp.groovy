@@ -7171,7 +7171,13 @@ void processGroupCommandRequest(Map data) {
       List<String> followerIds = playerIds.findAll { String id -> id != resolvedCoordinatorId }
       List<ChildDeviceWrapper> playerDevices = playerIds.collect { String id -> rinconMap[id] }.findAll { it != null }
       ChildDeviceWrapper currentMediaCoordinator
-      if(isGroupOperationCommand(command)) { cancelPendingGroupAssemblies(groupDni, playerIds) }
+      if(isGroupOperationCommand(command)) {
+        // Removal commands speak for other groups only while their own group is on. Eviction never cancels its own
+        // group's assembly, which still has to form.
+        Boolean assembles = command in ['on', 'groupPlayers', 'joinPlayersToCoordinator']
+        Boolean claimsPlayers = assembles || getGroupOperationChildValue(groupDevice, 'switch') == 'on'
+        cancelPendingGroupAssemblies(groupDni, claimsPlayers ? playerIds : [], command != 'evictUnlistedPlayers')
+      }
 
       switch(command) {
         case 'on':
@@ -7605,12 +7611,12 @@ void scheduleGroupAssemblyCheck(String groupDni, Map assembly) {
       [data: [groupDni: groupDni, token: assembly.token], overwrite: false])
 }
 
-/** Newest grouping command wins: drop pending assemblies for this group or any of these players. */
-void cancelPendingGroupAssemblies(String groupDni, Collection<String> playerIds) {
+/** Newest grouping command wins: drop this group's pending assembly (unless kept) and others using these players. */
+void cancelPendingGroupAssemblies(String groupDni, Collection<String> playerIds, Boolean cancelOwn = true) {
   synchronized(appLock('work')) {
     Map<String, Map> pending = appMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)
     List<String> superseded = pending.findAll { String dni, Map assembly ->
-      dni == groupDni || ((List<String>)assembly.requiredPlayerIds + (List<String>)assembly.preservedPlayerIds +
+      dni == groupDni ? cancelOwn : ((List<String>)assembly.requiredPlayerIds + (List<String>)assembly.preservedPlayerIds +
           (List<String>)assembly.waitingForPlayerIds).any { String pid -> playerIds?.contains(pid) }
     }.keySet().toList()
     superseded.each { String dni ->
@@ -7990,9 +7996,6 @@ void startGroupTopologyOperation(ChildDeviceWrapper groupDevice, String grouping
       logWarn("Group operation for ${groupDni} is missing child devices for ${target.missingPlayerIds}")
     }
 
-    if(normalizedMode != GROUPING_MODE_CURRENT) {
-      cancelPendingGroupAssemblies(groupDni, normalizeGroupPlayerIds(target.requiredPlayerIds))
-    }
     Map operation = buildNewGroupOperation(groupDevice, normalizedMode, target)
     operation.evictUnlistedOnly = args?.evictUnlistedOnly == true ||
         args?.evictUnlistedOnly?.toString() == 'true'

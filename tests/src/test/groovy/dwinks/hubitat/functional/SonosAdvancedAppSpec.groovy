@@ -1689,6 +1689,50 @@ class SonosAdvancedAppSpec extends Specification {
     assemblyChecks().isEmpty()
   }
 
+  def "eviction on the same group leaves its pending assembly to finish"() {
+    given:
+    arrangeFollowerInOldGroup()
+    appScript.processGroupCommandRequest([request: request('on')])
+    group.currentValues.switch = switchValue
+
+    when:
+    appScript.processGroupCommandRequest([request: request('evictUnlistedPlayers', [:], 2)])
+    makeFollowerSolo()
+    appScript.evaluatePendingGroupAssemblies()
+
+    then:
+    creates()*.playerIds == [['RINCON_COORD', 'RINCON_FOLLOW']]
+
+    where:
+    switchValue << ['off', 'on']
+  }
+
+  def "a removal command from another group cancels a pending assembly only while that group is on"() {
+    given:
+    arrangeFollowerInOldGroup()
+    SonosAppGroupDouble other = new SonosAppGroupDouble(deviceNetworkId: 'GROUP-2-DNI', displayName: 'Other')
+    other.dataValues.groupCoordinatorId = 'RINCON_COORD'
+    other.dataValues.playerIds = 'RINCON_EXTRA'
+    other.currentValues.switch = switchValue
+    appScript.children << other
+    appScript.processGroupCommandRequest([request: request('on')])
+
+    when:
+    appScript.processGroupCommandRequest([request: request(command, [:], 2) + [groupDni: 'GROUP-2-DNI']])
+
+    then:
+    appScript.appMemoryMap('pendingGroupAssemblies').containsKey('GROUP-DNI') == kept
+
+    where:
+    command                         | switchValue || kept
+    'off'                           | 'off'       || true
+    'off'                           | 'on'        || false
+    'ungroupPlayers'                | 'off'       || true
+    'removePlayersFromCoordinator'  | 'on'        || false
+    'evictUnlistedPlayers'          | 'off'       || true
+    'evictUnlistedPlayers'          | 'on'        || false
+  }
+
   def "independent groups stay pending together and an overlapping group supersedes"() {
     given:
     Map clock = arrangeFollowerInOldGroup()
