@@ -8,6 +8,7 @@ class Event {
   String unit
   String descriptionText
   Object device
+  Long deviceId
   Date date = new Date()
   String getName() { name }
   Object getValue() { value }
