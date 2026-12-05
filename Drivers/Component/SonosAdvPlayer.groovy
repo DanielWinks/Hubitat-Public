@@ -7909,7 +7909,8 @@ Long claimCatalogBrowse(String catalogType, String requestId, Boolean shared) {
  * Swap in a finished catalog in one step and mark it loaded, so readers never see a half-built catalog. A browse
  * started before the catalog was invalidated stores nothing: a late response cannot undo a newer refresh.
  */
-Boolean storeCatalog(String catalogType, ConcurrentHashMap<String, LinkedHashMap> entries, Long generation, String requestId) {
+Boolean storeCatalog(String catalogType, ConcurrentHashMap<String, LinkedHashMap> entries, Long generation,
+    String requestId, String replacementId = null, List<String> orderedIds = null) {
   String key = catalogKey()
   Boolean stored = (Boolean)withCatalogState(catalogType) { Map catalog ->
     Map claim = (Map)catalog.claim
@@ -7917,6 +7918,9 @@ Boolean storeCatalog(String catalogType, ConcurrentHashMap<String, LinkedHashMap
     if(generation == null || generation != (Long)catalog.generation) { return false }
     householdCatalogs(catalogType).put(key, entries)
     catalog.loadedGeneration = generation
+    catalog.replacementId = replacementId ?: UUID.randomUUID().toString()
+    if(orderedIds != null) { catalog.orderedIds = new ArrayList<String>(orderedIds) }
+    catalog.remove('artRequestId')
     return true
   }
   if(stored) { removeDriverStateValue("${catalogType}BrowseFailedAt".toString()) }
@@ -7932,6 +7936,8 @@ void invalidateCatalog(String catalogType) {
 void invalidateCatalogState(String catalogType, String key, Map catalog) {
   catalog.generation = (Long)catalog.generation + 1L
   householdCatalogs(catalogType).put(key, new ConcurrentHashMap<String, LinkedHashMap>())
+  catalog.replacementId = UUID.randomUUID().toString()
+  catalog.remove('artRequestId')
 }
 
 /**
@@ -8941,12 +8947,7 @@ Boolean cacheUpnpFavorites(List<Map> favorites, Long generation, String requestI
     if(favoriteId) {
       String onclick = buildHubitatRunMethodOnclick(device.getIdAsLong(), 'loadFavorite', [favoriteId])
       String name = StringEscapeUtils.escapeHtml4(favorite?.name?.toString() ?: "Favorite ${favoriteId}")
-      String image = favorite?.imageUrl?.toString()
-      if(image && (image =~ /["'<>]/ || !(image.startsWith('http://') || image.startsWith('https://')))) {
-        // The URL goes into src="..." unescaped; a quote or angle bracket, or a non-http(s) scheme, can break the tile markup.
-        logDebug("Favorite ${favoriteId} imageUrl needs escaping or has an unexpected scheme: ${image}")
-      }
-      html += "<div onclick=\"${onclick}\">${image ? '<img src=\"' + image + '\" width=\"120\" />' : ''}<span>Favorite #${favoriteId} ${name}</span></div>"
+      html += renderCatalogCard(onclick, "Favorite #${favoriteId}".toString(), favorite?.imageUrl?.toString(), name)
     }
   }
   html += '</div></body></html>'
@@ -9023,7 +9024,7 @@ void playlistsBrowseCallback(AsyncResponse response, Map data = null) {
         String uri = findQueueXmlText(item, 'res')
         String metadata = findQueueXmlText(item, 'resMD')
         String name = findQueueXmlText(item, 'title')
-        String imageUrl = findQueueXmlText(item, 'albumArtURI')
+        String imageUrl = resolvePlaylistArtUrl(findQueueXmlText(item, 'albumArtURI'), getLocalUpnpUrl())
         page.add([id: playlistId, objectId: objectId, name: name,
             imageUrl: imageUrl, upnpUri: uri, upnpMetadata: metadata,
             details: [id: playlistId, name: name, imageUrl: imageUrl, objectId: objectId,
@@ -9048,8 +9049,10 @@ void playlistsBrowseCallback(AsyncResponse response, Map data = null) {
     // Store and mark the catalog loaded first, end the request, then publish. The rematch never starts a browse.
     ConcurrentHashMap<String, LinkedHashMap> entries = new ConcurrentHashMap<String, LinkedHashMap>()
     accumulated.each { Map playlist -> entries[playlist.id.toString()] = (LinkedHashMap)playlist }
+    String replacementId = UUID.randomUUID().toString()
+    List<String> orderedIds = accumulated.collect { Map playlist -> playlist.id.toString() }
     Boolean stored = storeCatalog('playlists', entries, data.generation != null ? (data.generation as Long) : null,
-        data.requestId?.toString())
+        data.requestId?.toString(), replacementId, orderedIds)
     if(!stored) {
       removeDriverStateValue('playlistsBrowseRequestId')
       removeDriverStateValue('playlistsBrowseItems')
@@ -9061,14 +9064,7 @@ void playlistsBrowseCallback(AsyncResponse response, Map data = null) {
       finishStartupCatalogBrowse(data, 'playlists', true)
       return
     }
-    String html = '<html><body><div class="playlists-container">'
-    accumulated.each { Map playlist ->
-      String playlistId = playlist.id?.toString()
-      String onclick = buildHubitatRunMethodOnclick(device.getIdAsLong(), 'loadPlaylist', [playlistId])
-      html += "<div onclick=\"${onclick}\"><span>${StringEscapeUtils.escapeHtml4(playlist.name?.toString() ?: "Playlist ${playlistId}")}</span></div>"
-    }
-    html += '</div></body></html>'
-    setChildPlaylists(html)
+    setChildPlaylists(renderPlaylistsHtml(accumulated))
     removeDriverStateValue('playlistsBrowseRequestId')
     removeDriverStateValue('playlistsBrowseItems')
     logDebug("Loaded ${accumulated.size()} Sonos Playlists through UPnP (total=${total}, updateId=${findSoapBodyField(envelope, 'UpdateID') ?: 'unknown'})")
@@ -9076,10 +9072,172 @@ void playlistsBrowseCallback(AsyncResponse response, Map data = null) {
     rematchLatestUpnpPlaybackSnapshot()
     completePendingRandomMediaLoads('playlist')
     finishStartupCatalogBrowse(data, 'playlists', false)
+    startPlaylistArtPass(data.host?.toString(), data.generation as Long, accumulated, replacementId)
   } catch(Exception e) {
     recordCatalogBrowseFailure('playlists', data?.requestId?.toString())
     logWarn("Could not parse Sonos Playlists UPnP Browse response: ${e.message}")
     finishStartupCatalogBrowse(data, 'playlists', true)
+  }
+}
+
+/** Absolute http(s) artwork passes through, a player-relative path resolves against upnpBase, anything else is null. */
+@CompileStatic
+static String resolvePlaylistArtUrl(String raw, String upnpBase) {
+  String url = raw?.trim()
+  if(!url) { return null }
+  while(url.contains('&amp;')) { url = url.replace('&amp;', '&') }
+  String lower = url.toLowerCase(Locale.ROOT)
+  if(lower.startsWith('http://') || lower.startsWith('https://')) { return url }
+  if(url.startsWith('/') && !url.startsWith('//') && upnpBase) { return "${upnpBase}${url}".toString() }
+  return null
+}
+
+/** One favorite or playlist tile, stacked: number, artwork, name. */
+@CompileStatic
+static String renderCatalogCard(String onclick, String label, String image, String escapedName) {
+  String imageTag = image ? "<img src=\"${StringEscapeUtils.escapeHtml4(image)}\" width=\"120\" style=\"display:block\" />".toString() : ''
+  return "<div onclick=\"${onclick}\" style=\"margin-bottom:12px\"><div>${StringEscapeUtils.escapeHtml4(label ?: '')}</div>${imageTag}<div>${escapedName}</div></div>".toString()
+}
+
+String renderPlaylistsHtml(List<Map> playlists) {
+  StringBuilder html = new StringBuilder('<html><body><div class="playlists-container">')
+  playlists?.each { Map playlist ->
+    String playlistId = playlist.id?.toString()
+    String onclick = buildHubitatRunMethodOnclick(device.getIdAsLong(), 'loadPlaylist', [playlistId])
+    String name = StringEscapeUtils.escapeHtml4(playlist.name?.toString() ?: "Playlist ${playlistId}".toString())
+    html.append(renderCatalogCard(onclick, "Playlist #${playlistId}".toString(), playlist.imageUrl?.toString(), name))
+  }
+  html.append('</div></body></html>')
+  return html.toString()
+}
+
+/**
+ * Saved playlists carry no usable artwork of their own, so borrow the first track's. One Browse at a time, after
+ * the catalog is already published; a newer pass or catalog generation makes an older pass drop out.
+ */
+void startPlaylistArtPass(String host, Long generation, List<Map> playlists, String replacementId) {
+  List<String> ids = []
+  Boolean needsArtwork = false
+  playlists?.each { Map playlist ->
+    if(playlist?.id) {
+      ids.add(playlist.id.toString())
+      if(!playlist.imageUrl) { needsArtwork = true }
+    }
+  }
+  if(!needsArtwork) {
+    return
+  }
+  if(!host || generation == null || ids.isEmpty()) {
+    return
+  }
+  String artRequestId = UUID.randomUUID().toString()
+  Boolean claimed = (Boolean)withCatalogState('playlists') { Map catalog ->
+    if(generation != (Long)catalog.generation ||
+        replacementId != catalog.replacementId?.toString()) { return false }
+    catalog.artRequestId = artRequestId
+    return true
+  }
+  if(!claimed) { return }
+  requestPlaylistFirstTrack([artRequestId: artRequestId, replacementId: replacementId,
+      host: host, generation: generation, ids: ids, index: 0])
+}
+
+void requestPlaylistFirstTrack(Map data) {
+  String playlistId = ((List)data.ids)[data.index as Integer]?.toString()
+  Map playlist = (Map)getPlaylistsMap().get(playlistId)
+  if(playlist?.imageUrl) {
+    advancePlaylistArtPass(data)
+    return
+  }
+  String objectId = playlist?.objectId?.toString() ?: "SQ:${playlistId}".toString()
+  try {
+    Map params = getSoapActionParams(data.host.toString(), ContentDirectory, 'Browse', [ObjectID: objectId,
+        BrowseFlag: 'BrowseDirectChildren', Filter: '*', StartingIndex: 0, RequestedCount: 1, SortCriteria: ''])
+    postAsyncHttp('playlistArtBrowseCallback', params, data)
+  } catch(Exception e) {
+    logDebug("Could not request artwork for Sonos Playlist ${playlistId}: ${e.message}")
+    advancePlaylistArtPass(data)
+  }
+}
+
+void playlistArtBrowseCallback(AsyncResponse response, Map data = null) {
+  if(!isCurrentPlaylistArtPass(data)) { return }
+  List ids = (List)data.ids
+  Integer index = data.index as Integer
+  String playlistId = ids[index]?.toString()
+  try {
+    if(response?.status != 200 || response.hasError()) {
+      logDebug("Artwork Browse for Sonos Playlist ${playlistId} failed (HTTP ${response?.status})")
+    } else {
+      GPathResult envelope = new XmlSlurper().parseText(response.getData()?.toString() ?: '')
+      String resultXml = findSoapBodyField(envelope, 'Result')
+      GPathResult didl = resultXml ? new XmlSlurper().parseText(resultXml) : null
+      if(didl != null) {
+        for(GPathResult item : (GPathResult)didl.children()) {
+          if(item.name()?.toString() != 'item') { continue }
+          String art = resolvePlaylistArtUrl(findQueueXmlText(item, 'albumArtURI'), getLocalUpnpUrl())
+          if(art) { storePlaylistArt(playlistId, art, data.generation as Long,
+              data.artRequestId?.toString(), data.replacementId?.toString()) }
+          break
+        }
+      }
+    }
+  } catch(Exception e) {
+    logDebug("Could not parse artwork for Sonos Playlist ${playlistId}: ${e.message}")
+  }
+  advancePlaylistArtPass(data)
+}
+
+void advancePlaylistArtPass(Map data) {
+  if(!isCurrentPlaylistArtPass(data)) { return }
+  List ids = (List)data.ids
+  Integer index = data.index as Integer
+  if(index + 1 < ids.size()) { requestPlaylistFirstTrack(data + [index: index + 1]) }
+  else { publishPlaylistArt(data.artRequestId?.toString(), data.replacementId?.toString(), data.generation as Long) }
+}
+
+Boolean isCurrentPlaylistArtPass(Map data) {
+  if(!data?.artRequestId || !data?.replacementId) { return false }
+  return (Boolean)withCatalogState('playlists') { Map catalog ->
+    data.artRequestId.toString() == catalog.artRequestId?.toString() &&
+        data.replacementId.toString() == catalog.replacementId?.toString() &&
+        (Long)data.generation == (Long)catalog.generation
+  }
+}
+
+/** Replace one catalog entry with a copy carrying the artwork; shared maps are never edited in place. */
+void storePlaylistArt(String playlistId, String imageUrl, Long generation, String artRequestId, String replacementId) {
+  String key = catalogKey()
+  withCatalogState('playlists') { Map catalog ->
+    if(generation != (Long)catalog.generation || replacementId != catalog.replacementId?.toString() ||
+        artRequestId != catalog.artRequestId?.toString()) { return }
+    ConcurrentHashMap<String, LinkedHashMap> entries = householdCatalogs('playlists').get(key)
+    LinkedHashMap entry = entries?.get(playlistId)
+    if(entry == null) { return }
+    LinkedHashMap updated = new LinkedHashMap(entry)
+    updated.imageUrl = imageUrl
+    if(updated.details instanceof Map) { updated.details = new LinkedHashMap((Map)updated.details) + [imageUrl: imageUrl] }
+    entries.put(playlistId, updated)
+  }
+}
+
+void publishPlaylistArt(String artRequestId, String replacementId, Long generation) {
+  synchronized(catalogStates) {
+    Map catalog = catalogStates.get("${catalogKey()}:playlists".toString())
+    if(catalog == null || artRequestId != catalog.artRequestId?.toString() ||
+        replacementId != catalog.replacementId?.toString() || generation != (Long)catalog.generation) { return }
+    catalog.remove('artRequestId')
+    Map<String, LinkedHashMap> currentEntries = getPlaylistsMap()
+    List<String> orderedIds = catalog.orderedIds instanceof List
+        ? new ArrayList<String>((List<String>)catalog.orderedIds) : new ArrayList<String>(currentEntries.keySet())
+    List<Map> playlists = []
+    orderedIds.each { String id ->
+      LinkedHashMap entry = currentEntries.get(id)
+      if(entry != null) { playlists.add(entry) }
+    }
+    if(playlists.isEmpty()) { return }
+    setChildPlaylists(renderPlaylistsHtml(playlists))
+    sendCatalogSnapshotToParent('playlists', playlists)
   }
 }
 

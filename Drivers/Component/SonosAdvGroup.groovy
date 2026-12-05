@@ -271,6 +271,9 @@ metadata {
     attribute 'coordinatorActive', 'string'
     attribute 'followers', 'string'
     attribute 'currentlyJoinedPlayers', 'string'
+    attribute 'groupCoordinatorId', 'string'
+    attribute 'groupCoordinatorName', 'string'
+    attribute 'groupId', 'string'
 
     // Extended playback attributes forwarded from coordinator
     attribute 'currentTrackDuration', 'string'
@@ -1314,4 +1317,3 @@ List<String> splitTokens(String value, String delimiters) {
   String[] parts = StringUtils.split(value, delimiters)
   return parts == null ? [] : parts.toList()
 }
-

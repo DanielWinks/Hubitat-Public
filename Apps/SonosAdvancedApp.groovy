@@ -3343,7 +3343,7 @@ void startupOpenSession(String token) {
     Map payload = atomicState[ZGT_PAYLOAD_STATE_KEY] instanceof Map ? (Map)atomicState[ZGT_PAYLOAD_STATE_KEY] : [:]
     Map<String, List<String>> followers = payload.followersByCoordinator instanceof Map
         ? (Map<String, List<String>>)payload.followersByCoordinator : [:]
-    publishZgtGroupAttributes(sortedZgtFollowers(followers))
+    publishZgtGroupAttributes(sortedZgtFollowers(followers), payload)
   }
 
   startupTransitionStage(token, 'open')
@@ -9313,7 +9313,7 @@ void publishZgtPlayerAttributes() {
       ]
       sendChildAttributeEvents(player, changedChildAttributes(player, attributes))
     }
-    if(!isPlayerStartupMode()) { publishZgtGroupAttributes(followers) }
+    if(!isPlayerStartupMode()) { publishZgtGroupAttributes(followers, payload) }
     // Every accepted topology delivery ends here, so this is where a returning speaker is noticed.
     startupQueueUnstartedPlayers(coordinatorByPlayer.keySet())
     // A new execution reads the attributes just sent.
@@ -9339,7 +9339,7 @@ Map<String, List<String>> sortedZgtFollowers(Map<String, List<String>> followers
  * GROUPING_CONTEXT_TTL_SECONDS is on when the live group contains its configured players; otherwise the live group
  * must match them exactly. Either way the configured coordinator must lead it.
  */
-void publishZgtGroupAttributes(Map<String, List<String>> followersByCoordinator) {
+void publishZgtGroupAttributes(Map<String, List<String>> followersByCoordinator, Map topologySnapshot = null) {
   Map<String, String> coordinatorByPlayer = zgtCoordinatorByPlayer(followersByCoordinator)
   Map<String, ChildDeviceWrapper> playersById = zgtPlayersById()
   List<ChildDeviceWrapper> groupDevices = getCurrentGroupDevices().findAll { ChildDeviceWrapper child ->
@@ -9347,7 +9347,7 @@ void publishZgtGroupAttributes(Map<String, List<String>> followersByCoordinator)
     dni.contains(GROUP_DEVICE_DNI_MARKER) || child?.getDataValue('groupCoordinatorId') != null
   }
   groupDevices.each { ChildDeviceWrapper groupDevice ->
-    publishZgtGroupAttributesFor(groupDevice, followersByCoordinator, coordinatorByPlayer, playersById)
+    publishZgtGroupAttributesFor(groupDevice, followersByCoordinator, coordinatorByPlayer, playersById, topologySnapshot)
   }
 }
 
@@ -9371,7 +9371,7 @@ Map<String, ChildDeviceWrapper> zgtPlayersById() {
 
 /** Publish live membership (currentlyJoinedPlayers, switch) to one group device from one topology snapshot. */
 void publishZgtGroupAttributesFor(ChildDeviceWrapper groupDevice, Map<String, List<String>> followersByCoordinator,
-    Map<String, String> coordinatorByPlayer, Map<String, ChildDeviceWrapper> playersById) {
+    Map<String, String> coordinatorByPlayer, Map<String, ChildDeviceWrapper> playersById, Map topologySnapshot = null) {
   String configuredCoordinator = groupDevice?.getDataValue('groupCoordinatorId')?.toString()
   String activeCoordinator = configuredCoordinator ? coordinatorByPlayer[configuredCoordinator] : null
   List<String> activeMembers = activeCoordinator
@@ -9393,7 +9393,16 @@ void publishZgtGroupAttributesFor(ChildDeviceWrapper groupDevice, Map<String, Li
     player?.getDataValue('name')?.toString() ?: player?.label?.toString() ?: id
   }
   String joinedPlayers = memberNames.join(', ')
+  Map topology = topologySnapshot != null ? topologySnapshot :
+      (atomicState[ZGT_PAYLOAD_STATE_KEY] instanceof Map ? (Map)atomicState[ZGT_PAYLOAD_STATE_KEY] : [:])
+  String activeGroupId = activeCoordinator ? zgtGroupIdForCoordinator(topology, activeCoordinator) : ''
+  ChildDeviceWrapper activeCoordinatorDevice = activeCoordinator ? playersById[activeCoordinator] : null
+  String activeCoordinatorName = activeCoordinatorDevice?.getDataValue('name')?.toString() ?:
+      activeCoordinatorDevice?.label?.toString() ?: activeCoordinator ?: ''
   Map<String, Object> groupChanges = changedChildAttributes(groupDevice, [
+    groupCoordinatorId: activeCoordinator ?: '',
+    groupCoordinatorName: activeCoordinatorName,
+    groupId: activeGroupId,
     currentlyJoinedPlayers: joinedPlayers,
     switch: exactMatch ? 'on' : 'off'
   ])

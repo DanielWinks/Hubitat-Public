@@ -8,6 +8,7 @@ import groovy.util.XmlSlurper
 import groovy.util.slurpersupport.GPathResult
 import hubitat.scheduling.AsyncResponse
 import java.io.ByteArrayInputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.time.Instant
 import org.apache.commons.lang3.StringEscapeUtils
 import spock.lang.Shared
@@ -532,6 +533,195 @@ class SonosAdvPlayerSpec extends Specification {
     received[0].type == 'playlists'
     received[0].dni == driver.device.deviceNetworkId
     received[0].records == [[id: '7', name: 'Morning & Evening', imageUrl: 'http://192.168.1.50:1400/art.jpg']]
+  }
+
+  private List<String> stubPlaylistArtOutputs(List<Map> snapshots) {
+    List<String> rendered = []
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.device.metaClass.getIdAsLong = { -> 1L }
+    driver.metaClass.buildHubitatRunMethodOnclick = { Long id, String method, List args -> "${method}(${args[0]})".toString() }
+    driver.metaClass.setChildPlaylists = { String html -> rendered << html }
+    driver.metaClass.getParent = { -> new Expando(
+      putCatalogSnapshot: { String dni, String type, List<Map> records -> snapshots << [type: type, records: records] }) }
+    return rendered
+  }
+
+  private String savedQueuesDidl(Map<String, String> containers) {
+    return '<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" ' +
+      'xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/">' + containers.collect { String id, String name ->
+        '<container id="SQ:' + id + '"><dc:title>' + name + '</dc:title></container>'
+      }.join('') + '</DIDL-Lite>'
+  }
+
+  private String trackDidl(String art) {
+    return '<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" ' +
+      'xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"><item id="S:1"><dc:title>Track</dc:title>' +
+      (art ? '<upnp:albumArtURI>' + art + '</upnp:albumArtURI>' : '') + '</item></DIDL-Lite>'
+  }
+
+  def "playlist cards show numbers at once and then borrow each first track's artwork in order"() {
+    given:
+    List<Map> snapshots = []
+    List<String> rendered = stubPlaylistArtOutputs(snapshots)
+
+    when:
+    driver.getPlaylists()
+    Map browse = driver.asyncCalls.last()
+    driver.asyncCalls.clear()
+    driver.playlistsBrowseCallback(new AsyncResponse(status: 200,
+      data: browseResponse(savedQueuesDidl(['7': 'Morning &amp; Evening', '8': 'Night']), 2, 2)), browse.data)
+
+    then: 'names and numbers publish without waiting for artwork, and only one lookup is in flight'
+    rendered.size() == 1
+    rendered[0].contains('<div onclick="loadPlaylist(7)" style="margin-bottom:12px"><div>Playlist #7</div><div>Morning &amp; Evening</div></div>')
+    !rendered[0].contains('<img')
+    driver.asyncCalls*.cb == ['playlistArtBrowseCallback']
+    driver.asyncCalls[0].params.body.toString().contains('SQ:7')
+
+    when:
+    Map first = driver.asyncCalls.remove(0)
+    driver.playlistArtBrowseCallback(new AsyncResponse(status: 200,
+      data: browseResponse(trackDidl('/getaa?s=1&amp;u=x'), 3, 1)), first.data)
+
+    then:
+    rendered.size() == 1
+    driver.asyncCalls*.cb == ['playlistArtBrowseCallback']
+    driver.asyncCalls[0].params.body.toString().contains('SQ:8')
+
+    when:
+    Map second = driver.asyncCalls.remove(0)
+    driver.playlistArtBrowseCallback(new AsyncResponse(status: 200,
+      data: browseResponse(trackDidl('https://example.test/night.jpg'), 1, 1)), second.data)
+
+    then:
+    driver.asyncCalls.isEmpty()
+    rendered.size() == 2
+    rendered[1].contains('<div>Playlist #7</div><img src="http://192.168.1.50:1400/getaa?s=1&amp;u=x" width="120" style="display:block" /><div>Morning &amp; Evening</div>')
+    rendered[1].contains('<div>Playlist #8</div><img src="https://example.test/night.jpg" width="120" style="display:block" /><div>Night</div>')
+    snapshots.size() == 2
+    snapshots[1].records*.imageUrl == ['http://192.168.1.50:1400/getaa?s=1&u=x', 'https://example.test/night.jpg']
+    driver.getPlaylistsMap()['7'].details.imageUrl == 'http://192.168.1.50:1400/getaa?s=1&u=x'
+  }
+
+  def "a failed or empty playlist lookup moves on and leaves that card without artwork"() {
+    given:
+    List<Map> snapshots = []
+    List<String> rendered = stubPlaylistArtOutputs(snapshots)
+    driver.getPlaylists()
+    Map browse = driver.asyncCalls.last()
+    driver.asyncCalls.clear()
+    driver.playlistsBrowseCallback(new AsyncResponse(status: 200,
+      data: browseResponse(savedQueuesDidl(['7': 'A', '8': 'B']), 2, 2)), browse.data)
+
+    when:
+    driver.playlistArtBrowseCallback(new AsyncResponse(status: 500, data: ''), driver.asyncCalls.remove(0).data)
+    driver.playlistArtBrowseCallback(new AsyncResponse(status: 200, data: browseResponse(emptyDidl(), 0, 0)),
+      driver.asyncCalls.remove(0).data)
+
+    then:
+    driver.asyncCalls.isEmpty()
+    rendered.size() == 2
+    !rendered[1].contains('<img')
+    snapshots.size() == 2
+  }
+
+  def "an artwork pass stops once the playlist catalog changes"() {
+    given:
+    List<Map> snapshots = []
+    List<String> rendered = stubPlaylistArtOutputs(snapshots)
+    driver.getPlaylists()
+    Map browse = driver.asyncCalls.last()
+    driver.asyncCalls.clear()
+    driver.playlistsBrowseCallback(new AsyncResponse(status: 200,
+      data: browseResponse(savedQueuesDidl(['7': 'A']), 1, 1)), browse.data)
+    Map lookup = driver.asyncCalls.remove(0)
+
+    when:
+    driver.advanceCatalogToken('playlists', 'RINCON_A,99')
+    driver.playlistArtBrowseCallback(new AsyncResponse(status: 200,
+      data: browseResponse(trackDidl('https://example.test/old.jpg'), 1, 1)), lookup.data)
+
+    then:
+    driver.asyncCalls.isEmpty()
+    rendered.size() == 1
+    snapshots.size() == 1
+    driver.getPlaylistsMap().isEmpty()
+  }
+
+  def "an artwork callback that lost ownership cannot mutate or finish the newer pass"() {
+    given:
+    List<Map> snapshots = []
+    stubPlaylistArtOutputs(snapshots)
+    driver.getPlaylists()
+    Map browse = driver.asyncCalls.last()
+    driver.playlistsBrowseCallback(new AsyncResponse(status: 200,
+      data: browseResponse(savedQueuesDidl(['7': 'A']), 1, 1)), browse.data)
+    Map artRequest = driver.asyncCalls.last()
+    Long generation = artRequest.data.generation as Long
+    ConcurrentHashMap<String, LinkedHashMap> replacement = new ConcurrentHashMap<String, LinkedHashMap>()
+    replacement.put('8', [id: '8', name: 'New playlist', imageUrl: null])
+    driver.storeCatalog('playlists', replacement, generation, 'new-catalog')
+
+    when:
+    driver.storePlaylistArt('7', 'https://example.test/old.jpg', generation,
+      artRequest.data.artRequestId.toString(), artRequest.data.replacementId.toString())
+    driver.publishPlaylistArt(artRequest.data.artRequestId.toString(),
+      artRequest.data.replacementId.toString(), generation)
+
+    then:
+    driver.getPlaylistsMap().keySet() == ['8'] as Set
+    snapshots.size() == 1
+  }
+
+  def "a late browse cannot claim the replacement or cancel its artwork pass"() {
+    given:
+    stubPlaylistArtOutputs([])
+    driver.getPlaylists()
+    Map browse = driver.asyncCalls.last()
+    Long generation = browse.data.generation as Long
+    ConcurrentHashMap<String, LinkedHashMap> current = new ConcurrentHashMap<String, LinkedHashMap>()
+    current.put('8', [id: '8', name: 'Current playlist', imageUrl: null])
+    driver.storeCatalog('playlists', current, generation, 'current-browse', 'replacement-B', ['8'])
+    driver.startPlaylistArtPass('192.168.1.50', generation, [[id: '8', imageUrl: null]], 'replacement-B')
+    String currentArtRequestId = (String)driver.withCatalogState('playlists') { Map catalog ->
+      catalog.artRequestId?.toString()
+    }
+    Integer requestCount = driver.asyncCalls.count { Map call -> call.cb == 'playlistArtBrowseCallback' }
+
+    when:
+    driver.startPlaylistArtPass('192.168.1.50', generation, [[id: '7', imageUrl: null]], 'replacement-A')
+
+    then:
+    driver.withCatalogState('playlists') { Map catalog -> catalog.artRequestId?.toString() } == currentArtRequestId
+    driver.asyncCalls.count { Map call -> call.cb == 'playlistArtBrowseCallback' } == requestCount
+    driver.asyncCalls.find { Map call -> call.cb == 'playlistArtBrowseCallback' }.data.ids == ['8']
+  }
+
+  def "favorite and playlist tiles stack the number, artwork and name"() {
+    expect:
+    driver.renderCatalogCard('go()', 'Favorite #28', 'https://x.test/a.jpg?s=1&u=2', 'Baroque &amp; Co') ==
+      '<div onclick="go()" style="margin-bottom:12px"><div>Favorite #28</div>' +
+      '<img src="https://x.test/a.jpg?s=1&amp;u=2" width="120" style="display:block" /><div>Baroque &amp; Co</div></div>'
+  }
+
+  def "catalog tile labels escape playlist IDs before rendering HTML"() {
+    expect:
+    driver.renderCatalogCard('go()', 'Playlist #<img src=x onerror=alert(1)>', null, 'Name') ==
+      '<div onclick="go()" style="margin-bottom:12px"><div>Playlist #&lt;img src=x onerror=alert(1)&gt;</div><div>Name</div></div>'
+  }
+
+  def "playlist artwork URLs resolve only to http artwork"() {
+    expect:
+    driver.resolvePlaylistArtUrl(raw, base) == expected
+
+    where:
+    raw                      | base                  | expected
+    'https://x.test/a.jpg'   | null                  | 'https://x.test/a.jpg'
+    '/getaa?s=1&amp;u=y'     | 'http://10.0.0.2:1400' | 'http://10.0.0.2:1400/getaa?s=1&u=y'
+    '/getaa?s=1'             | null                  | null
+    '//evil.test/a.jpg'      | 'http://10.0.0.2:1400' | null
+    'javascript:alert(1)'    | 'http://10.0.0.2:1400' | null
+    ''                       | 'http://10.0.0.2:1400' | null
   }
 
   String browseResponse(String didl, int total, int returned) {

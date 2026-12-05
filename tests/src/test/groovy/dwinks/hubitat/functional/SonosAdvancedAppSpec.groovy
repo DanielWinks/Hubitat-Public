@@ -4153,6 +4153,9 @@ class SonosAdvancedAppSpec extends Specification {
     then:
     group.emittedAttributes().switch == 'on'
     group.emittedAttributes().currentlyJoinedPlayers == "Arc, Kids' Room"
+    group.emittedAttributes().groupCoordinatorId == 'RINCON_COORD'
+    group.emittedAttributes().groupCoordinatorName == 'Arc'
+    group.emittedAttributes().groupId == 'RINCON_COORD:1'
   }
 
   def "a refreshed group device is off when the stored topology is not its configured group"() {
