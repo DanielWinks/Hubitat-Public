@@ -98,15 +98,17 @@ jobs:
               ["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{base_tag}"],
               check=False,
           ).returncode == 0
+          sonos_advanced_paths = [
+              "Apps/SonosAdvanced*.groovy",
+              "Drivers/Component/SonosAdv*.groovy",
+              "PackageManifests/SonosAdvancedController/",
+          ]
+          git_log_args = ["git", "log"]
           if base_exists:
-              commit_range = f"{base_tag}..HEAD"
-              commits = subprocess.check_output(
-                  ["git", "log", commit_range, "--no-merges", "--pretty=format:%s"], text=True
-              )
-          else:
-              commits = subprocess.check_output(
-                  ["git", "log", "--no-merges", "--pretty=format:%s"], text=True
-              )
+              git_log_args.append(f"{base_tag}..HEAD")
+          git_log_args.extend(["--no-merges", "--pretty=format:%s", "--"])
+          git_log_args.extend(sonos_advanced_paths)
+          commits = subprocess.check_output(git_log_args, text=True)
 
           manifest = json.loads(Path("PackageManifests/SonosAdvancedController/packageManifest.json").read_text())
           existing_minor_notes = []
