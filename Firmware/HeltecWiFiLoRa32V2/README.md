@@ -27,11 +27,25 @@ Configure phones in the ignored `include/tracked_phones.h` as a JSON array:
 #define TRACKED_PHONES_JSON R"json([{"id":"alex-iphone","label":"Alex iPhone","irk":"0123456789ABCDEF0123456789ABCDEF"}])json"
 ```
 
-Each IRK is 32 hex characters. The firmware passively scans and resolves
+Each IRK is 32 hex characters. A Base64-decoded macOS Keychain "Remote IRK"
+can be used as-is: the Keychain stores the key least-significant byte first,
+and the resolver tries both that order and the Bluetooth specification order.
+The firmware passively scans and resolves
 resolvable private addresses locally using the IRK. It reports only the
 configured `id`/`label`, presence, last-seen age, and RSSI. A phone is
 considered present for 120 seconds after its last matching advertisement;
 presence reports are sent every 15 seconds while tracking is configured.
+
+At startup the firmware prints whether `tracked_phones.h` was included, which
+aliases loaded, and the resolver self-test result (Bluetooth Core `ah` sample
+data). Every 15 seconds it prints aggregate BLE diagnostics: advertisement
+counts by address type, RPA candidates, IRK matches, completed scan cycles,
+and observed RSSI range. It also logs the first match for each configured
+phone and which key byte order matched. No addresses or IRKs are printed.
+Zero advertisements suggests a scanner/radio issue; advertisements with
+zero RPA candidates suggests no resolvable private addresses are visible;
+RPA candidates with zero matches points to the IRK or to the phone not
+advertising nearby.
 
 Install `Drivers/HeltecBLEPhonePresence.groovy` before creating the parent
 device. The parent creates one Presence Sensor child per configured phone.
@@ -74,7 +88,7 @@ routes it to the matching DNI, and the driver parses the JSON request body.
 ```json
 {
   "device": "heltec-wifi-lora-32-v2",
-  "firmwareVersion": "0.2.0",
+  "firmwareVersion": "0.9.0",
   "uptimeSeconds": 123,
   "wifiRssiDbm": -54,
   "ipAddress": "192.168.1.42",

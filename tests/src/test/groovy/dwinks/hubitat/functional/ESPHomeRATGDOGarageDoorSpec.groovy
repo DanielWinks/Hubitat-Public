@@ -132,15 +132,44 @@ class ESPHomeRATGDOGarageDoorSpec extends Specification {
     then:
     driver.children.size() == 1
     driver.children[0].displayName == 'Test Device - daniel_iphone'
-    driver.childEvents == [[device: driver.children[0], name: 'presence', value: 'present',
-                            descriptionText: 'daniel_iphone is home']]
+    driver.children[0].currentValue('presence') == 'present'
+    driver.children[0].events.last() == [name: 'presence', value: 'present',
+                                         descriptionText: 'daniel_iphone is home']
 
     when: 'the same tracker reports away'
     driver.parse('{"id":"device-tracker-daniel_iphone","value":false}')
 
     then:
     driver.children.size() == 1
-    driver.childEvents.last() == [device: driver.children[0], name: 'presence', value: 'not present',
-                                  descriptionText: 'daniel_iphone is away']
+    driver.children[0].currentValue('presence') == 'not present'
+    driver.children[0].events.last() == [name: 'presence', value: 'not present',
+                                         descriptionText: 'daniel_iphone is away']
+  }
+
+  def "presence processing logs trace and debug breadcrumbs when enabled"() {
+    given:
+    driver.settings.logLevel = 'trace'
+
+    when:
+    driver.parse('{"id":"device-tracker-daniel_iphone","value":true}')
+
+    then:
+    driver.logs.any { String line -> line.contains('Received RATGDO LAN message') }
+    driver.logs.any { String line -> line.contains('Processing RATGDO event id=device-tracker-daniel_iphone') }
+    driver.logs.any { String line -> line.contains("Presence child lookup: tracker='daniel_iphone'") }
+    driver.logs.any { String line -> line.contains("Sending presence event: tracker='daniel_iphone'") }
+    driver.logs.any { String line -> line.contains("Presence event sent: tracker='daniel_iphone'") }
+  }
+
+  def "component refresh requests for presence children are handled"() {
+    given:
+    driver.settings.logLevel = 'debug'
+    driver.parse('{"id":"device-tracker-daniel_iphone","value":true}')
+
+    when:
+    driver.componentRefresh(driver.children[0])
+
+    then:
+    driver.logs.any { String line -> line.contains('Presence child refresh requested') }
   }
 }

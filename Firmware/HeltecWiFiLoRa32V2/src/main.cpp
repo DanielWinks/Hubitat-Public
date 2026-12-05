@@ -45,8 +45,10 @@
 
 #if __has_include("tracked_phones.h")
 #include "tracked_phones.h"
+#define TRACKED_PHONES_HEADER_PRESENT 1
 #else
 #define TRACKED_PHONES_JSON R"json([])json"
+#define TRACKED_PHONES_HEADER_PRESENT 0
 #endif
 
 #ifndef OTA_PASSWORD
@@ -55,16 +57,18 @@
 
 namespace {
 
-constexpr char FIRMWARE_VERSION[] = "0.2.0";
+constexpr char FIRMWARE_VERSION[] = "0.9.0";
 constexpr char OTA_HOSTNAME[] = "heltec-wifi-lora32-v2";
 constexpr unsigned long PRESENCE_REPORT_INTERVAL_MS = 15000UL;
 constexpr unsigned long PHONE_PRESENCE_TIMEOUT_MS = 120000UL;
+constexpr unsigned long BLE_DIAGNOSTIC_INTERVAL_MS = 15000UL;
 constexpr unsigned long WIFI_RETRY_INTERVAL_MS = 10000UL;
 constexpr unsigned long HEARTBEAT_RETRY_INTERVAL_MS = 15000UL;
 constexpr unsigned long HTTP_TIMEOUT_MS = 5000UL;
 constexpr size_t MAX_TRACKED_PHONES = 8;
 
 unsigned long lastHeartbeatMs = 0;
+unsigned long lastBleDiagnosticMs = 0;
 unsigned long lastWifiAttemptMs = 0;
 bool heartbeatAttempted = false;
 bool heartbeatSent = false;
@@ -72,6 +76,14 @@ bool otaReady = false;
 volatile bool scanCycleComplete = false;
 BLEScan* bleScanner = nullptr;
 portMUX_TYPE phoneStateMux = portMUX_INITIALIZER_UNLOCKED;
+uint32_t advertisementsSeen = 0;
+uint32_t rpaCandidatesSeen = 0;
+uint32_t rpaMatchesSeen = 0;
+uint32_t addressTypeCounts[4] = {};
+uint32_t completedScanCount = 0;
+uint32_t lastScanResultCount = 0;
+int strongestAdvertisementRssi = -127;
+int weakestAdvertisementRssi = 20;
 
 struct TrackedPhone {
   char id[33];
@@ -152,23 +164,29 @@ void loadTrackedPhones() {
     phone.lastRssiDbm = 0;
     phone.seen = false;
     trackedPhones.push_back(phone);
+    Serial.printf("Loaded BLE tracking entry '%s'; IRK hidden.\n", phone.id);
   }
   Serial.printf("Loaded %u BLE tracking entries; IRKs remain on-device.\n",
                 static_cast<unsigned int>(trackedPhones.size()));
 }
 
-bool resolveResolvablePrivateAddress(const uint8_t address[6], const uint8_t irk[16]) {
-  // ESP-IDF's BLE address byte array uses the same low-to-high layout as
-  // NimBLE: hash occupies bytes 0..2 and prand bytes 3..5.
-  if ((address[5] & 0xC0U) != 0x40U) {
+// Bluedroid's esp_bd_addr_t is in display order (most-significant byte first),
+// so an RPA is prand in bytes 0..2 (type bits 0b01 in byte 0) and hash in 3..5.
+bool hasResolvablePrivateAddressType(const uint8_t address[6]) {
+  return (address[0] & 0xC0U) == 0x40U;
+}
+
+bool resolveResolvablePrivateAddressWithKey(const uint8_t address[6], const uint8_t irk[16]) {
+  if (!hasResolvablePrivateAddressType(address)) {
     return false;
   }
 
+  // ah(k, r) = e(k, padding || prand) mod 2^24, with AES operands MSB-first.
   uint8_t plaintext[16] = {};
   uint8_t ciphertext[16] = {};
-  plaintext[13] = address[5];
-  plaintext[14] = address[4];
-  plaintext[15] = address[3];
+  plaintext[13] = address[0];
+  plaintext[14] = address[1];
+  plaintext[15] = address[2];
 
   mbedtls_aes_context aes;
   mbedtls_aes_init(&aes);
@@ -182,10 +200,32 @@ bool resolveResolvablePrivateAddress(const uint8_t address[6], const uint8_t irk
   }
 
   const uint8_t difference = static_cast<uint8_t>(
-      (ciphertext[15] ^ address[0]) |
-      (ciphertext[14] ^ address[1]) |
-      (ciphertext[13] ^ address[2]));
+      (ciphertext[13] ^ address[3]) |
+      (ciphertext[14] ^ address[4]) |
+      (ciphertext[15] ^ address[5]));
   return difference == 0;
+}
+
+bool resolveResolvablePrivateAddress(const uint8_t address[6], const uint8_t irk[16],
+                                     bool* reversedIrkMatched = nullptr) {
+  if (reversedIrkMatched != nullptr) {
+    *reversedIrkMatched = false;
+  }
+  if (resolveResolvablePrivateAddressWithKey(address, irk)) {
+    return true;
+  }
+
+  uint8_t reversedIrk[16];
+  for (size_t i = 0; i < 16; ++i) {
+    reversedIrk[i] = irk[15 - i];
+  }
+  if (resolveResolvablePrivateAddressWithKey(address, reversedIrk)) {
+    if (reversedIrkMatched != nullptr) {
+      *reversedIrkMatched = true;
+    }
+    return true;
+  }
+  return false;
 }
 
 bool verifyRpaResolver() {
@@ -194,47 +234,94 @@ bool verifyRpaResolver() {
     0xEC, 0x02, 0x34, 0xA3, 0x57, 0xC8, 0xAD, 0x05,
     0x34, 0x10, 0x10, 0xA6, 0x0A, 0x39, 0x7D, 0x9B
   };
-  const uint8_t testAddress[6] = {0xAA, 0xFB, 0x0D, 0x94, 0x81, 0x70};
+  // Address 70:81:94:0D:FB:AA in Bluedroid display order.
+  const uint8_t testAddress[6] = {0x70, 0x81, 0x94, 0x0D, 0xFB, 0xAA};
+  // macOS Keychain stores the IRK least-significant byte first.
+  uint8_t keychainOrderIrk[16];
+  for (size_t i = 0; i < 16; ++i) {
+    keychainOrderIrk[i] = testIrk[15 - i];
+  }
   uint8_t invalidAddress[6];
   memcpy(invalidAddress, testAddress, sizeof(testAddress));
-  invalidAddress[0] ^= 0x01U;
-  return resolveResolvablePrivateAddress(testAddress, testIrk) &&
-         !resolveResolvablePrivateAddress(invalidAddress, testIrk);
+  invalidAddress[5] ^= 0x01U;
+  bool reversed = true;
+  const bool configuredOrderMatches =
+      resolveResolvablePrivateAddress(testAddress, testIrk, &reversed) && !reversed;
+  const bool keychainOrderMatches =
+      resolveResolvablePrivateAddress(testAddress, keychainOrderIrk, &reversed) && reversed;
+  const bool rejectsIncorrectHash = !resolveResolvablePrivateAddress(invalidAddress, testIrk);
+  if (!configuredOrderMatches || !keychainOrderMatches || !rejectsIncorrectHash) {
+    Serial.printf("RPA self-test detail: configured_IRK=%s keychain_IRK=%s rejects_bad_hash=%s\n",
+                  configuredOrderMatches ? "pass" : "fail",
+                  keychainOrderMatches ? "pass" : "fail",
+                  rejectsIncorrectHash ? "pass" : "fail");
+  }
+  return configuredOrderMatches && keychainOrderMatches && rejectsIncorrectHash;
 }
 
 class PhoneAdvertisementCallbacks : public BLEAdvertisedDeviceCallbacks {
   void onResult(BLEAdvertisedDevice advertisedDevice) override {
     BLEAddress observedAddress = advertisedDevice.getAddress();
     const uint8_t* address = (*observedAddress.getNative());
-    if (address == nullptr || (address[5] & 0xC0U) != 0x40U) {
+    if (address == nullptr) {
       return;
     }
+    const int addressType = static_cast<int>(advertisedDevice.getAddressType());
+    const int rssi = advertisedDevice.getRSSI();
+    portENTER_CRITICAL(&phoneStateMux);
+    advertisementsSeen++;
+    if (addressType >= 0 && addressType < 4) {
+      addressTypeCounts[addressType]++;
+    }
+    strongestAdvertisementRssi = max(strongestAdvertisementRssi, rssi);
+    weakestAdvertisementRssi = min(weakestAdvertisementRssi, rssi);
+    portEXIT_CRITICAL(&phoneStateMux);
+    if (!hasResolvablePrivateAddressType(address)) {
+      return;
+    }
+    portENTER_CRITICAL(&phoneStateMux);
+    rpaCandidatesSeen++;
+    portEXIT_CRITICAL(&phoneStateMux);
 
     const unsigned long now = millis();
-    const int rssi = advertisedDevice.getRSSI();
     for (TrackedPhone& phone : trackedPhones) {
-      if (resolveResolvablePrivateAddress(address, phone.irk)) {
+      bool reversedIrkMatched = false;
+      if (resolveResolvablePrivateAddress(address, phone.irk, &reversedIrkMatched)) {
         portENTER_CRITICAL(&phoneStateMux);
+        const bool firstMatch = !phone.seen;
         phone.lastSeenMs = now;
         phone.lastRssiDbm = rssi;
         phone.seen = true;
+        rpaMatchesSeen++;
         portEXIT_CRITICAL(&phoneStateMux);
+        if (firstMatch) {
+          Serial.printf("BLE IRK match: phone '%s', key byte order=%s, RSSI %d dBm, address type %d; IRK hidden.\n",
+                        phone.id, reversedIrkMatched ? "reversed" : "configured",
+                        rssi, addressType);
+        }
         return;
       }
     }
   }
 };
 
-void onScanComplete(BLEScanResults) {
+void onScanComplete(BLEScanResults results) {
+  portENTER_CRITICAL(&phoneStateMux);
+  completedScanCount++;
+  lastScanResultCount = static_cast<uint32_t>(results.getCount());
+  portEXIT_CRITICAL(&phoneStateMux);
   scanCycleComplete = true;
 }
 
 void initializeBleScanner() {
+  Serial.printf("tracked_phones.h included: %s\n",
+                TRACKED_PHONES_HEADER_PRESENT ? "yes" : "no");
+  loadTrackedPhones();
   if (!verifyRpaResolver()) {
     Serial.println("BLE RPA resolver self-test failed; phone scanning is disabled.");
     return;
   }
-  loadTrackedPhones();
+  Serial.println("BLE RPA resolver self-test passed.");
   if (trackedPhones.empty()) {
     Serial.println("BLE scanner idle: configure include/tracked_phones.h to track phones.");
     return;
@@ -246,9 +333,13 @@ void initializeBleScanner() {
   bleScanner->setActiveScan(false);
   bleScanner->setInterval(120);
   bleScanner->setWindow(100);
-  scanCycleComplete = !bleScanner->start(5, onScanComplete, false);
-  if (scanCycleComplete) {
-    Serial.println("Unable to start BLE scan.");
+  Serial.println("BLE scanner initialized: passive scan, 5-second cycles, 120/100 interval/window.");
+  const bool started = bleScanner->start(5, onScanComplete, false);
+  scanCycleComplete = !started;
+  if (!started) {
+    Serial.println("BLE scanner failed to start its initial scan.");
+  } else {
+    Serial.println("BLE initial scan started.");
   }
 }
 
@@ -256,8 +347,61 @@ void serviceBleScanner() {
   if (bleScanner == nullptr || !scanCycleComplete) {
     return;
   }
+  scanCycleComplete = false;
   bleScanner->clearResults();
-  scanCycleComplete = !bleScanner->start(5, onScanComplete, false);
+  const bool started = bleScanner->start(5, onScanComplete, false);
+  scanCycleComplete = !started;
+  if (!started) {
+    Serial.println("BLE scanner failed to start the next scan cycle.");
+  }
+}
+
+void reportBleDiagnostics() {
+  const unsigned long now = millis();
+  if (lastBleDiagnosticMs != 0 && now - lastBleDiagnosticMs < BLE_DIAGNOSTIC_INTERVAL_MS) {
+    return;
+  }
+  lastBleDiagnosticMs = now;
+  uint32_t advertisements = 0;
+  uint32_t candidates = 0;
+  uint32_t matches = 0;
+  uint32_t types[4] = {};
+  uint32_t completedScans = 0;
+  uint32_t lastResults = 0;
+  int strongestRssi = -127;
+  int weakestRssi = 20;
+  portENTER_CRITICAL(&phoneStateMux);
+  advertisements = advertisementsSeen;
+  candidates = rpaCandidatesSeen;
+  matches = rpaMatchesSeen;
+  for (size_t i = 0; i < 4; ++i) {
+    types[i] = addressTypeCounts[i];
+    addressTypeCounts[i] = 0;
+  }
+  completedScans = completedScanCount;
+  lastResults = lastScanResultCount;
+  strongestRssi = strongestAdvertisementRssi;
+  weakestRssi = weakestAdvertisementRssi;
+  advertisementsSeen = 0;
+  rpaCandidatesSeen = 0;
+  rpaMatchesSeen = 0;
+  completedScanCount = 0;
+  strongestAdvertisementRssi = -127;
+  weakestAdvertisementRssi = 20;
+  portEXIT_CRITICAL(&phoneStateMux);
+  Serial.printf("BLE diagnostics (last 15s): adverts=%lu addrType[public,random,RPA-public-identity,RPA-random-identity]=[%lu,%lu,%lu,%lu] RPA_candidates=%lu IRK_matches=%lu completed_scans=%lu last_scan_results=%lu RSSI_range=[%d,%d]dBm configured=%u\n",
+                static_cast<unsigned long>(advertisements),
+                static_cast<unsigned long>(types[0]),
+                static_cast<unsigned long>(types[1]),
+                static_cast<unsigned long>(types[2]),
+                static_cast<unsigned long>(types[3]),
+                static_cast<unsigned long>(candidates),
+                static_cast<unsigned long>(matches),
+                static_cast<unsigned long>(completedScans),
+                static_cast<unsigned long>(lastResults),
+                weakestRssi == 20 ? 0 : weakestRssi,
+                strongestRssi,
+                static_cast<unsigned int>(trackedPhones.size()));
 }
 
 void connectToWifi() {
@@ -391,6 +535,7 @@ void setup() {
 
 void loop() {
   serviceBleScanner();
+  reportBleDiagnostics();
   connectToWifi();
   if (WiFi.status() == WL_CONNECTED) {
     configureOta();

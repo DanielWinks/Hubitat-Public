@@ -132,7 +132,7 @@ void parse(String message) {
 
 void markOffline() {
   sendEvent(name: 'status', value: 'offline')
-  getChildDevices().each { Object child ->
+  getChildDevices().each { ChildDeviceWrapper child ->
     child.sendEvent(name: 'presence', value: 'not present')
   }
 }
@@ -154,7 +154,7 @@ private void processPhonePresence(List phones) {
     if (!phoneLabel || phoneLabel.length() > 48) {
       phoneLabel = phoneId
     }
-    Object child = getOrCreatePhoneChild(phoneId, phoneLabel)
+    ChildDeviceWrapper child = getOrCreatePhoneChild(phoneId, phoneLabel)
     reportedChildDnis.add(child.deviceNetworkId)
     String presenceValue = phone.present ? 'present' : 'not present'
     child.sendEvent(name: 'presence', value: presenceValue)
@@ -174,7 +174,7 @@ private void processPhonePresence(List phones) {
     count++
   }
   String childPrefix = "${device.deviceNetworkId}-ble-"
-  getChildDevices().each { Object child ->
+  getChildDevices().each { ChildDeviceWrapper child ->
     if (child.deviceNetworkId?.startsWith(childPrefix) && !reportedChildDnis.contains(child.deviceNetworkId)) {
       child.sendEvent(name: 'presence', value: 'not present')
     }
@@ -182,9 +182,9 @@ private void processPhonePresence(List phones) {
   sendEvent(name: 'trackedPhoneCount', value: count)
 }
 
-private Object getOrCreatePhoneChild(String phoneId, String phoneLabel) {
+private ChildDeviceWrapper getOrCreatePhoneChild(String phoneId, String phoneLabel) {
   String childDni = "${device.deviceNetworkId}-ble-${phoneId.toLowerCase()}"
-  Object child = getChildDevice(childDni)
+  ChildDeviceWrapper child = getChildDevice(childDni)
   if (child == null) {
     child = addChildDevice(
       'dwinks',

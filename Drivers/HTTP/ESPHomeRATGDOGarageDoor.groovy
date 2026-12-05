@@ -24,6 +24,7 @@
 import groovy.json.JsonSlurper
 import groovy.transform.CompileStatic
 import groovy.transform.Field
+import com.hubitat.app.DeviceWrapper
 import hubitat.scheduling.AsyncResponse
 
 metadata {
@@ -118,6 +119,10 @@ void refresh() {
     }
 }
 
+void componentRefresh(DeviceWrapper child) {
+    logDebug("Presence child refresh requested for ${child?.displayName}; tracker presence is updated from incoming RATGDO events")
+}
+
 void refreshCallback(AsyncResponse response, Map data = null) {
     if (response?.hasError()) { logWarn("RATGDO refresh failed for ${data?.uri ?: ''}: ${response?.getErrorData()}"); return }
     String body = response?.getData()?.toString()
@@ -192,18 +197,23 @@ private Integer connectionPort() {
 void parse(final String message) {
     try {
         final String trimmedMessage = message?.trim()
+        logTrace("Received RATGDO LAN message (${message?.length() ?: 0} characters)")
         if (!trimmedMessage) {
             logWarn('Received an empty RATGDO LAN message')
             return
         }
 
         final String body = trimmedMessage.startsWith('{') ? trimmedMessage : parseLanMessage(message)?.body?.toString()
+        logTrace("Extracted RATGDO JSON body (${body?.length() ?: 0} characters)")
         final Map jsonData = parseInboundJson(body)
         if (jsonData != null) {
+            logTrace("Parsed RATGDO event id=${jsonData.id}, value=${jsonData.value}")
             processInboundMessage(jsonData)
+        } else {
+            logDebug('RATGDO message did not produce a JSON event map')
         }
     } catch (Exception exception) {
-        logWarn("Unable to parse RATGDO LAN message: ${exception.message}")
+        logWarn("Unable to parse/process RATGDO LAN message: ${exception.message}")
     }
 }
 
@@ -221,16 +231,22 @@ private Map parseInboundJson(final String body) {
 }
 
 private void processInboundMessage(final Map jsonData) {
-    if (!jsonData) { return }
+    if (!jsonData) {
+        logTrace('Ignoring empty RATGDO event map')
+        return
+    }
     final String eventId = jsonData.id?.toString()
     if (!eventId) {
         logWarn("RATGDO event is missing an id: ${jsonData}")
         return
     }
 
+    logDebug("Processing RATGDO event id=${eventId}, value=${jsonData.value}")
     emitIfChanged('status', 'online')
     if (eventId.startsWith(DEVICE_TRACKER_PREFIX)) {
-        processDeviceTrackerEvent(eventId.substring(DEVICE_TRACKER_PREFIX.length()), jsonData.value)
+        final String trackerName = eventId.substring(DEVICE_TRACKER_PREFIX.length())
+        logTrace("Routing event ${eventId} to device-tracker handler for '${trackerName}'")
+        processDeviceTrackerEvent(trackerName, jsonData.value)
         return
     }
 
@@ -262,30 +278,43 @@ private void processInboundMessage(final Map jsonData) {
 }
 
 private void processDeviceTrackerEvent(final String trackerName, final Object value) {
+    logDebug("Presence update received: tracker='${trackerName}', value=${value}")
     final Boolean isHome = parseBoolean(value)
+    logTrace("Presence value parsed: tracker='${trackerName}', isHome=${isHome}")
     if (!trackerName || isHome == null) {
-        logWarn("RATGDO device-tracker event is missing a name or boolean value: ${trackerName}")
+        logWarn("RATGDO device-tracker event has invalid data: tracker='${trackerName}', value=${value}")
         return
     }
 
     final String childDni = presenceChildDni(trackerName)
     Object child = getChildDevice(childDni)
+    logTrace("Presence child lookup: tracker='${trackerName}', dni='${childDni}', found=${child != null}")
     if (child == null) {
         try {
+            logDebug("Creating presence child: tracker='${trackerName}', dni='${childDni}', driver='${PRESENCE_CHILD_DRIVER}'")
             child = addChildDevice(
                 'hubitat',
                 PRESENCE_CHILD_DRIVER,
                 childDni,
                 [name: PRESENCE_CHILD_DRIVER, label: "${device.displayName} - ${trackerName}", isComponent: true]
             )
-            logInfo("Created presence child device for ${trackerName}")
+            logInfo("Created presence child device for ${trackerName}: dni=${childDni}, child=${child}")
         } catch (Exception exception) {
-            logError("Unable to create presence child device for ${trackerName}: ${exception.message}")
+            logError("Unable to create presence child device for ${trackerName} (dni=${childDni}): ${exception.message}")
             return
         }
     }
-    sendEvent(child, [name: 'presence', value: isHome ? 'present' : 'not present',
-                      descriptionText: "${trackerName} is ${isHome ? 'home' : 'away'}"])
+    final String presenceValue = isHome ? 'present' : 'not present'
+    try {
+        final Object previousValue = child.currentValue('presence')
+        logDebug("Sending presence event: tracker='${trackerName}', dni='${childDni}', previous=${previousValue}, next=${presenceValue}")
+        child.sendEvent(name: 'presence', value: presenceValue,
+                        descriptionText: "${trackerName} is ${isHome ? 'home' : 'away'}")
+        logDebug("Presence event sent: tracker='${trackerName}', dni='${childDni}', current=${child.currentValue('presence')}")
+    } catch (Exception exception) {
+        logError("Unable to send presence event for ${trackerName} (dni=${childDni}, value=${presenceValue}): ${exception.message}")
+        throw exception
+    }
 }
 
 private String presenceChildDni(final String trackerName) {
