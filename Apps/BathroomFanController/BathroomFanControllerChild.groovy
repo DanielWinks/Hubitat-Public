@@ -1,28 +1,4 @@
 /**
- *  ============================================================================
- *  BATHROOM FAN CONTROLLER CHILD - SMART HUMIDITY-BASED FAN AUTOMATION
- *  ============================================================================
- *
- *  PURPOSE:
- *  This app automatically controls a bathroom exhaust fan based on humidity levels.
- *  It monitors humidity sensors and turns the fan on when humidity rises rapidly
- *  (like when someone takes a shower), then turns it off when humidity returns to
- *  normal levels. This helps prevent mold/mildew while saving energy.
- *
- *  HOW IT WORKS (THE BIG PICTURE):
- *  1. The app constantly monitors humidity sensor(s) in your bathroom
- *  2. It tracks the "normal" humidity levels over time using statistical averages
- *  3. When humidity suddenly spikes above the stable baseline with a rapid rise,
- *     it turns on the fan
- *  4. The fan stays on until humidity drops back to normal levels
- *  5. Safety features prevent the fan from running too long or when door is open
- *
- *  KEY CONCEPTS FOR NON-PROGRAMMERS:
- *  - "Event": A notification from a device that something changed (like humidity went up)
- *  - "Subscribe": Telling Hubitat "let me know when this device does something"
- *  - "State": Information the app remembers between events (like current humidity)
- *  - "Child Device": A virtual device this app creates to track humidity statistics
- *
  *  MIT License
  *  Copyright 2023 Daniel Winks (daniel.winks@gmail.com)
  *
