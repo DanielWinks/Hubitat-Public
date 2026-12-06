@@ -172,6 +172,68 @@ class BathroomFanControllerSpec extends Specification {
     app.state.triggeredByApp == null
   }
 
+  def "a falling reading does not count as a marginal rise confirmation"() {
+    given:
+    DeviceWrapper fan = new DeviceWrapper(currentValues: [switch: 'off'])
+    app.settings.putAll([fanSwitch: fan, absoluteCeiling: 95, highCertaintyModes: [], disallowedModes: [], cooldownPeriod: 0])
+    app.state.putAll([lastHumidity: '78', riseCandidateCount: 1])
+
+    when:
+    app.evaluateFanDecision(77G, 70G, 0.39G, 0G, false)
+
+    then:
+    fan.currentValue('switch') == 'off'
+    app.state.riseCandidateCount == 0
+    app.state.triggeredByApp == null
+  }
+
+  def "a falling reading cannot use the strong-rise re-arm bypass"() {
+    given:
+    DeviceWrapper fan = new DeviceWrapper(currentValues: [switch: 'off'])
+    app.settings.putAll([fanSwitch: fan, absoluteCeiling: 95, highCertaintyModes: [], disallowedModes: [], cooldownPeriod: 0])
+    app.state.putAll([
+      lastHumidity: '78',
+      rearmRequired: 'true',
+      riseCandidateCount: 1,
+      fanOffSince: System.currentTimeMillis().toString(),
+      peakHumidity: '100',
+      fanStartBaseline: '60'
+    ])
+
+    when:
+    app.evaluateFanDecision(77G, 70G, 0.8G, 0.3G, false)
+
+    then:
+    fan.currentValue('switch') == 'off'
+    app.state.rearmRequired == 'true'
+    app.state.triggeredByApp == null
+  }
+
+  def "a rising confirmation and the absolute ceiling still start the fan"() {
+    given:
+    DeviceWrapper risingFan = new DeviceWrapper(currentValues: [switch: 'off'])
+    app.settings.putAll([fanSwitch: risingFan, absoluteCeiling: 95, highCertaintyModes: [], disallowedModes: [], cooldownPeriod: 0])
+    app.state.putAll([lastHumidity: '78', riseCandidateCount: 1])
+
+    when:
+    app.evaluateFanDecision(79G, 70G, 0.39G, 0G, false)
+
+    then:
+    risingFan.currentValue('switch') == 'on'
+    app.state.triggeredByApp == 'true'
+
+    when: "the reading is falling but reaches the emergency ceiling"
+    DeviceWrapper ceilingFan = new DeviceWrapper(currentValues: [switch: 'off'])
+    app.settings.fanSwitch = ceilingFan
+    app.state.clear()
+    app.state.lastHumidity = '96'
+    app.evaluateFanDecision(95G, 70G, 0G, 0G, false)
+
+    then:
+    ceilingFan.currentValue('switch') == 'on'
+    app.state.triggeredByApp == 'true'
+  }
+
   def "household average divides the window sum and rounds to one decimal"() {
     expect:
     app.calculateWindowAverage(155G, 3) == 51.7G

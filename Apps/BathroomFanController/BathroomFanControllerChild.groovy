@@ -1456,7 +1456,9 @@ void evaluateFanDecision(
   Boolean rateQualified = usableRate && shortTermRate >= requiredRiseRate
   Boolean strongRiseQualified = usableRate && shortTermRate >= strongRiseRate
   Boolean accelerationQualified = usableRate && acceleration != null && acceleration >= MIN_RISE_ACCELERATION
-  Boolean riseCandidate = aboveControlBaseline && householdQualified && rateQualified
+  // A rolling positive rate can lag the newest sample. Do not let a falling
+  // reading count toward a start (or the strong-rise re-arm bypass).
+  Boolean riseCandidate = aboveControlBaseline && householdQualified && rateQualified && !humidityDecreasing
   Integer riseCandidateCount = (getStateVar(RISE_CANDIDATE_COUNT) ?: 0) as Integer
   if (riseCandidate) {
     riseCandidateCount += 1
