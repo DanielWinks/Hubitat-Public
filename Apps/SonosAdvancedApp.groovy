@@ -342,6 +342,7 @@ definition(
   namespace: 'dwinks',
   author: 'Daniel Winks',
   category: 'Audio',
+  menu: 'Integrations',
   description: 'Sonos speaker integration with advanced functionality, such as non-interrupting announcements and grouping control',
   iconUrl: '',
   iconX2Url: '',

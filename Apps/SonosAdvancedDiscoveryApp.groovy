@@ -25,7 +25,6 @@ import groovy.transform.Field
 import groovy.transform.CompileStatic
 import groovy.json.JsonSlurper
 import groovy.json.JsonOutput
-import com.hubitat.app.ChildDeviceWrapper
 import com.hubitat.hub.domain.Event
 import com.hubitat.hub.domain.Location
 import groovy.util.XmlSlurper
@@ -34,8 +33,6 @@ import hubitat.scheduling.AsyncResponse
 import java.util.Locale
 import java.util.UUID
 import java.security.MessageDigest
-import java.time.Duration
-import java.time.Instant
 import org.apache.commons.lang3.StringUtils
 import org.apache.commons.lang3.StringEscapeUtils
 
