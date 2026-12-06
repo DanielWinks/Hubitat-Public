@@ -11,6 +11,11 @@ on:
         options:
           - patch
           - minor
+      use_release_notes:
+        description: "Use the Markdown release notes file instead of commit history"
+        required: true
+        default: false
+        type: boolean
 
 jobs:
   release:
@@ -54,7 +59,25 @@ jobs:
           echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
           echo "Incrementing from $CURRENT_VERSION to $NEW_VERSION"
 
+      - name: Use custom Markdown release notes
+        if: ${{ inputs.use_release_notes }}
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          source = Path("ReleaseNotes/SonosAdvanced.md")
+          notes = source.read_text().strip()
+          visible_notes = re.sub(r"<!--.*?-->", "", notes, flags=re.DOTALL).strip()
+          if not visible_notes:
+              raise SystemExit(f"{source} must contain release notes when 'Use release notes' is enabled.")
+
+          Path("release-notes.md").write_text(notes + "\n")
+          PY
+          cat release-notes.md
+
       - name: Generate release notes from commit history
+        if: ${{ !inputs.use_release_notes }}
         env:
           CURRENT_VERSION: ${{ steps.version.outputs.current_version }}
           NEW_VERSION: ${{ steps.version.outputs.new_version }}
