@@ -1,0 +1,4 @@
+- Added artwork to playlist browsing, using the first track's artwork when a playlist has no artwork of its own. Favorite and playlist tiles now display their item number, artwork, and name.
+- Added group identity attributes for the active coordinator, including its device ID, name, and group ID.
+- Fixed group eviction so it preserves pending assemblies that still need to form, while avoiding cancellation of unrelated groups' pending work.
+- Added Sonos Advanced Controller to Hubitat's Integrations menu.
