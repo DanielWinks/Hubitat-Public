@@ -150,6 +150,10 @@ call the ungated parent, and the parent holds nothing while it calls them. Any o
    just to suppress duplicates. Intended product attributes (`trackName`, `groupVolume`, ...) are the product.
 5. Do not flip a gated child app, or any driver the app calls while holding an app lock, without auditing it.
 
+**Child attribute events.** The app emits them with its own `sendEvent(dni, map)` through `emitChildEvent`, never
+`child.sendEvent`. When the hub refuses an event for load (`LimitExceededException`), `emitChildEvent` warns at most
+once a minute. Publication continues: a refusal can clear mid-loop, and nothing retries a skipped publication.
+
 **Data layer.** `state` commits **per changed key** when an execution ends. Any read-modify-write of one `state` key
 loses updates, **even inside a lock** (the lock is released before the commit). `atomicState` read-modify-write is
 safe only inside a static lock. A Groovy `synchronized` *method modifier* locks only the per-execution instance and

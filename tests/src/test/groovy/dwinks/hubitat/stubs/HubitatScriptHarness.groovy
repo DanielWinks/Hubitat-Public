@@ -106,7 +106,12 @@ class HubitatScriptHarness extends Script {
   // ----- Event stubs -----
   void sendEvent(Map event) { events << event }
   void sendLocationEvent(Map event) { locationEvents << event }
-  void sendEvent(Object dev, Map event) { childEvents << ([device: dev] + event) }
+  /** Optional hook so a spec can apply app-level sendEvent(dni, map) to its child device doubles. */
+  Closure childEventSink
+  void sendEvent(Object dev, Map event) {
+    childEventSink?.call(dev, event)
+    childEvents << ([device: dev] + event)
+  }
 
   // ----- HTTP stubs (capture rather than execute) -----
   List<Map> asyncCalls = []

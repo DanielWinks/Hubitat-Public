@@ -293,6 +293,10 @@ class SonosAdvancedAppSpec extends Specification {
 
     appScript.children = [group, coordinator, follower, extra]
     appScript.app.children = appScript.children
+    // As on the hub, the app's sendEvent(dni, map) updates the child with that network ID.
+    appScript.childEventSink = { Object dni, Map event ->
+      appScript.children.find { Object child -> child.deviceNetworkId == dni }?.sendEvent(new LinkedHashMap(event))
+    }
     // Topology tests assume the coordinator is the elected ZGT subscriber. Election tests start from an empty
     // election through clearZgtElection().
     appScript.atomicState.readyForZgt = [dni: coordinator.deviceNetworkId, electedAt: appScript.now(), deviceIp: null, lastPayloadAt: appScript.now()]
@@ -2750,6 +2754,32 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.logs.any { String line -> line.contains('Could not emit transportStatus') }
   }
 
+  def "child attribute events use the app's sendEvent by DNI and keep the unit"() {
+    when:
+    appScript.sendChildAttributeEvents(follower, [volume: [value: 12, unit: '%']])
+
+    then:
+    appScript.childEvents == [[device: follower.deviceNetworkId, name: 'volume', value: 12, unit: '%']]
+  }
+
+  def "hub load refusals are all attempted but warn once per interval"() {
+    given:
+    Integer attempts = 0
+    appScript.childEventSink = { Object dni, Map event ->
+      attempts++
+      throw new RuntimeException('App 1814 generates excessive hub load')
+    }
+
+    when:
+    appScript.sendChildAttributeEvents(follower, [groupName: 'A', groupId: 'B'])
+    appScript.sendChildAttributeEvents(extra, [groupName: 'A', groupId: 'B'])
+
+    then:
+    attempts == 4
+    appScript.logs.count { String line -> line.contains('Hub is refusing events') } == 1
+    !appScript.logs.any { String line -> line.contains('Could not emit groupId') }
+  }
+
   def "direct child event calls do not cache or suppress unchanged values"() {
     when:
     appScript.sendChildAttributeEvents(follower, [transportStatus: 'playing'])
@@ -4112,7 +4142,7 @@ class SonosAdvancedAppSpec extends Specification {
     group.currentValues.switch == 'on'
   }
 
-  def "parent app emits player and group attributes with child sendEvent"() {
+  def "parent app emits player and group attributes by DNI"() {
     when:
     appScript.sendChildAttributeEvents(coordinator, [transportStatus: 'playing'])
     appScript.queueGroupDeviceState('GROUP-DNI', [
@@ -7983,8 +8013,6 @@ class SonosAdvancedAppSpec extends Specification {
     childEventsFor('DNI-RINCON_EXTRA').isEmpty()
     childEventsFor('DNI-RINCON_COORD').find { Map event -> event.name == 'albumArtLarge' }.value.endsWith('&x=600&y=600')
     childEventsFor('DNI-RINCON_FOLLOW').find { Map event -> event.name == 'albumArtLarge' }.value == 'Disabled in Preferences'
-    coordinator.events.isEmpty()
-    follower.events.isEmpty()
   }
 
   def "requestCoordinatorEvents replays the cached coordinator events only to the requesting follower"() {

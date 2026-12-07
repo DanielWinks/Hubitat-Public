@@ -409,6 +409,8 @@ preferences {
 @Field static final String ZGT_RELEASE_REQUESTS_MEMORY_KEY = 'zgtReleaseRequests'
 // Last time a dropped ZGT payload was reported at warn level (throttle for the no-election diagnostic).
 @Field static final String ZGT_DROP_LOG_MEMORY_KEY = 'zgtDropLog'
+@Field static final String HUB_LOAD_WARNING_MEMORY_KEY = 'hubLoadWarning'
+@Field static final Long HUB_LOAD_WARNING_INTERVAL_MS = 60000L
 @Field static final Long ZGT_DROP_LOG_INTERVAL_MS = 60000L
 // Set in app memory when an election is made (or the stored one is cleared at startup). App memory is empty after a
 // hub reboot, so an election stored without this marker is from before the reboot and must not answer anyone.
@@ -656,7 +658,7 @@ preferences {
   DEVICE_COMMAND_CLEAR_TIMES_STATE_KEY, PENDING_GROUP_STATE_QUEUE_KEY, CATALOG_SNAPSHOTS_MEMORY_KEY, GROUP_COMMAND_INBOX_MEMORY_KEY,
   UNMUTE_RESTORE_LEVELS_MEMORY_KEY, HUB_SESSION_MEMORY_KEY, ZGT_RELEASE_REQUESTS_MEMORY_KEY,
   ZGT_ELECTION_SESSION_MEMORY_KEY, ZGT_GRANTED_MEMORY_KEY, ZGT_FAILED_CANDIDATES_MEMORY_KEY, ZGT_REELECTION_SWEEP_MEMORY_KEY,
-  PENDING_VOLUME_RECALC_MEMORY_KEY, ZGT_DROP_LOG_MEMORY_KEY,
+  PENDING_VOLUME_RECALC_MEMORY_KEY, ZGT_DROP_LOG_MEMORY_KEY, HUB_LOAD_WARNING_MEMORY_KEY,
   PLAYER_STARTUP_SESSION_MEMORY_KEY, PLAYER_STARTUP_RETRY_MEMORY_KEY, CODE_REVISION_CHECKED_MEMORY_KEY,
   PENDING_GROUP_ASSEMBLIES_MEMORY_KEY
 ]
@@ -5266,19 +5268,49 @@ void sendChildEvent(String dni, Map event) {
 /** Emit attributes once from the app context. Hubitat suppresses unchanged values by default. */
 void sendChildAttributeEvents(ChildDeviceWrapper child, Map<String, Object> attributes) {
   if(child == null || !(attributes instanceof Map)) { return }
+  String dni = child.getDeviceNetworkId()?.toString()
   attributes.each { String name, Object rawValue ->
     if(!name || rawValue == null) { return }
-    try {
-      if(rawValue instanceof Map && ((Map)rawValue).containsKey('value')) {
-        Map event = [name: name, value: ((Map)rawValue).value]
-        if(((Map)rawValue).unit != null) { event.unit = ((Map)rawValue).unit }
-        child.sendEvent(event)
-      } else {
-        child.sendEvent(name: name, value: rawValue)
-      }
-    } catch(Exception e) {
-      logWarn("Could not emit ${name} to child ${child.getDeviceNetworkId()}: ${e.message}")
+    Map event = [name: name, value: rawValue]
+    if(rawValue instanceof Map && ((Map)rawValue).containsKey('value')) {
+      event.value = ((Map)rawValue).value
+      if(((Map)rawValue).unit != null) { event.unit = ((Map)rawValue).unit }
     }
+    emitChildEvent(dni, event)
+  }
+}
+
+/** The app's only child-event emission point: its own sendEvent addressed by child DNI. */
+void emitChildEvent(String dni, Map event) {
+  try {
+    sendEvent(dni, event)
+  } catch(Exception e) {
+    // The sandbox does not allow importing or inspecting the exception class, so match its text.
+    if(e.toString().contains('LimitExceededException') || e.message?.contains('excessive hub load')) {
+      warnHubLoadLimit(dni, event.name?.toString(), e.message)
+      return
+    }
+    logWarn("Could not emit ${event.name} to child ${dni}: ${e.message}")
+  }
+}
+
+/** While the hub refuses events every send fails, so warn at most once per interval. */
+void warnHubLoadLimit(String dni, String name, String message) {
+  Long nowMs = now()
+  Integer refused = (Integer)withMemoryMap(HUB_LOAD_WARNING_MEMORY_KEY) { Map<String, Object> marks ->
+    Integer count = ((marks.refused ?: 0) as Integer) + 1
+    Long last = marks.lastWarnAt as Long
+    if(last != null && nowMs - last < HUB_LOAD_WARNING_INTERVAL_MS) {
+      marks.refused = count
+      return null
+    }
+    marks.lastWarnAt = nowMs
+    marks.refused = 0
+    return count
+  }
+  if(refused != null) {
+    logWarn("Hub is refusing events from this app; could not emit ${name} to child ${dni}: ${message} " +
+        "(${refused} refused since the last warning)")
   }
 }
 
@@ -9542,7 +9574,7 @@ void recheckUnstartedPlayers() {
 // AVT delivery
 // Players parse AVT and hand the sendEvent-ready maps to putAvtEvents. Nothing in
 // the receiving methods touches a child device; the callback applies with the
-// app-level sendEvent(dni, map), which never takes a child device handle.
+// app-level sendEvent(dni, map) in emitChildEvent, which never takes a child device handle.
 // =============================================================================
 
 void putAvtEvents(String dni, List<Map> events, Object epoch, Object sequence) {
@@ -9786,7 +9818,6 @@ void sendAvtEventsToDni(String dni, List<Map> events, Boolean groupDevice) {
   }
 }
 
-/** Sole child-event emission point for AVT delivery: the app's own sendEvent addressed by child DNI. */
 /** Player children keyed by Sonos RINCON id, from a single pass over the children. */
 Map<String, ChildDeviceWrapper> buildPlayersByRincon() {
   Map<String, ChildDeviceWrapper> byRincon = [:]
@@ -9806,8 +9837,7 @@ void sendChildEventIfChanged(ChildDeviceWrapper child, String name, Object value
 
 void sendChildEventByDni(String dni, String name, Object value) {
   if(!dni || !name || value == null) { return }
-  try { sendEvent(dni, [name: name, value: value]) }
-  catch(Exception e) { logWarn("Could not send ${name} to ${dni}: ${e.message}") }
+  emitChildEvent(dni, [name: name, value: value])
 }
 
 String getPlayerDniByRincon(String rincon) {
