@@ -51,42 +51,45 @@ def unescape_groovy_string(value: str) -> str:
 
 
 def definition_fields(source: str) -> tuple[str, str] | None:
-    start = re.search(r"\bdefinition\s*\(", source)
-    if not start:
-        return None
+    position = 0
+    while start := re.search(r"\bdefinition\s*\(", source[position:]):
+        match_start = position + start.start()
+        opening = source.find("(", match_start)
+        depth = 1
+        quote = ""
+        escaped = False
+        end = opening + 1
+        while end < len(source) and depth:
+            char = source[end]
+            if quote:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
+                    quote = ""
+            elif char in ("'", '"'):
+                quote = char
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+            end += 1
 
-    opening = source.find("(", start.start())
-    depth = 1
-    quote = ""
-    escaped = False
-    end = opening + 1
-    while end < len(source) and depth:
-        char = source[end]
-        if quote:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == quote:
-                quote = ""
-        elif char in ("'", '"'):
-            quote = char
-        elif char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-        end += 1
-
-    if depth:
-        return None
-    fields = {
-        key: unescape_groovy_string(value)
-        for key, _, value in FIELD_PATTERN.findall(source[opening + 1 : end - 1])
-    }
-    name, namespace = fields.get("name", ""), fields.get("namespace", "")
-    if not name or not namespace:
-        return None
-    return name, namespace
+        if depth:
+            return None
+        fields = {
+            key: unescape_groovy_string(value)
+            for key, _, value in FIELD_PATTERN.findall(source[opening + 1 : end - 1])
+        }
+        name, namespace = fields.get("name", ""), fields.get("namespace", "")
+        if name and namespace:
+            return name, namespace
+        # Comments and documentation commonly mention definition(); keep looking
+        # for the actual Hubitat metadata block instead of treating that mention
+        # as the definition.
+        position = end
+    return None
 
 
 def generated_key(kind: str, path: str) -> str:

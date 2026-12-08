@@ -126,6 +126,13 @@
       "path": "Drivers/weather/NWSForecast.groovy",
       "namespace": "dwinks",
       "name": "NWS Forecast And Alerts"
+    },
+    {
+      "key": "app-apps-morningannouncement-groovy-e201a814",
+      "kind": "app",
+      "path": "Apps/MorningAnnouncement.groovy",
+      "namespace": "dwinks",
+      "name": "Morning Announcement"
     }
   ]
 }
