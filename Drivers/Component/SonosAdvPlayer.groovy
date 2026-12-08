@@ -9473,9 +9473,10 @@ void loadPlaylistOverUpnp(Map request) {
     return
   }
   String uri = playlist.upnpUri?.toString()
-  String metadata = playlist.upnpMetadata?.toString()
-  if(!uri || !metadata) {
-    reportPlaylistLoadError(playlistId, 'ERROR_UNSUPPORTED', 'The UPnP playlist entry did not include a usable resource URI and metadata.')
+  // Saved playlists (SQ:) carry no r:resMD; Sonos is sent empty metadata for them.
+  String metadata = playlist.upnpMetadata?.toString() ?: ''
+  if(!uri) {
+    reportPlaylistLoadError(playlistId, 'ERROR_UNSUPPORTED', 'The UPnP playlist entry did not include a usable resource URI.')
     return
   }
   String action = request.action?.toString()?.toUpperCase(Locale.ROOT) ?: 'REPLACE'

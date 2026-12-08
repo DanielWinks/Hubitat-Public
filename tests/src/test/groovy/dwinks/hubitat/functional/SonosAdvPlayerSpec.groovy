@@ -38,8 +38,7 @@ class SonosAdvPlayerSpec extends Specification {
   void seedUpnpPlaylist(String playlistId) {
     driver.device.dataValues.deviceIp = '192.168.1.50'
     driver.getPlaylistsMap()[playlistId] = [id: playlistId, objectId: "SQ:${playlistId}", name: "Playlist ${playlistId}",
-      upnpUri: "x-rincon-cpcontainer:SQ:${playlistId}",
-      upnpMetadata: '<DIDL-Lite><item id="SQ:' + playlistId + '"><dc:title>Playlist ' + playlistId + '</dc:title></item></DIDL-Lite>']
+      upnpUri: "file:///jffs/settings/savedqueues.rsq#${playlistId}", upnpMetadata: null]
   }
 
 
@@ -5810,7 +5809,42 @@ class SonosAdvPlayerSpec extends Specification {
 
     then:
     driver.asyncCalls.any { it.params.headers.SOAPAction.endsWith('#AddURIToQueue') &&
-      (it.params.body.contains('SQ:playlist-2') || it.params.body.contains('SQ:playlist-10004')) }
+      (it.params.body.contains('savedqueues.rsq#playlist-2') || it.params.body.contains('savedqueues.rsq#playlist-10004')) }
+  }
+
+  def "a saved playlist without resMD loads with empty metadata for queue mode #queueMode"() {
+    given:
+    seedUpnpPlaylist('1')
+
+    when:
+    driver.loadPlaylistFull('1', 'repeat all', queueMode, 'off', 'true', 'on')
+    driveQueueLoad()
+    Map enqueue = driver.asyncCalls.find { it.params.headers.SOAPAction.endsWith('#AddURIToQueue') }
+
+    then:
+    enqueue.params.body.contains('<EnqueuedURI>file:///jffs/settings/savedqueues.rsq#1</EnqueuedURI>')
+    enqueue.params.body =~ /<EnqueuedURIMetaData(\/>|><\/EnqueuedURIMetaData>)/
+    enqueue.params.body.contains("<EnqueueAsNext>${asNext}</EnqueueAsNext>")
+    driver.state.lastError == null
+
+    where:
+    queueMode     | asNext
+    'replace'     | false
+    'append'      | false
+    'insert_next' | true
+  }
+
+  def "a playlist without a resource URI is still rejected"() {
+    given:
+    seedUpnpPlaylist('1')
+    driver.getPlaylistsMap()['1'].upnpUri = null
+
+    when:
+    driver.loadPlaylist('1')
+
+    then:
+    driver.asyncCalls.isEmpty()
+    driver.state.lastError == "Playlist '1' failed to load: ERROR_UNSUPPORTED"
   }
 
   def "a container favorite REPLACE is loaded through the queue instead of as the transport URI"() {
@@ -6126,7 +6160,7 @@ class SonosAdvPlayerSpec extends Specification {
 
     then:
     driver.asyncCalls.any { it.params.headers.SOAPAction.endsWith('#AddURIToQueue') &&
-      it.params.body.contains('<EnqueuedURI>x-rincon-cpcontainer:SQ:playlist-963</EnqueuedURI>') &&
+      it.params.body.contains('<EnqueuedURI>file:///jffs/settings/savedqueues.rsq#playlist-963</EnqueuedURI>') &&
       it.params.body.contains('<EnqueueAsNext>true</EnqueueAsNext>') }
     !driver.asyncCalls.any { it.params.headers.SOAPAction.endsWith('#GetTransportInfo') }
     !driver.scheduled.any { List call -> call[1] in ['checkPlaylistPlaybackAndRetry', 'evaluatePlaylistPlaybackAndRetry'] }
