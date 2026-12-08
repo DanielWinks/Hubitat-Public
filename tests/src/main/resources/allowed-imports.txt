@@ -77,7 +77,8 @@ java.text.DecimalFormat
 java.text.NumberFormat
 java.time.*
 java.time.format.*
-java.time.temporal.*
+# Not a wildcard: the hub refuses java.time.temporal.ChronoUnit.
+java.time.temporal.TemporalAdjusters
 java.time.zone.*
 java.math.BigDecimal
 java.math.BigInteger

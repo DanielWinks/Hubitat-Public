@@ -56,14 +56,13 @@
 // =============================================================================
 // Java time libraries for date/time manipulation
 import java.time.Instant              // Represents a point in time (epoch milliseconds)
-import java.time.LocalDate            // Calendar date without time, for recurrence matching
-import java.time.temporal.ChronoUnit  // Day arithmetic
 import java.time.ZoneId               // Time zone identifier (e.g., "America/New_York")
 import java.time.ZonedDateTime        // Date-time with timezone awareness
 import java.time.format.DateTimeFormatter  // Formats dates/times into strings
 
 // Hubitat-specific imports
 import com.hubitat.app.DeviceWrapper  // Represents a Hubitat device
+import hubitat.scheduling.AsyncResponse  // Response passed to asynchttpGet callbacks
 
 // JSON serialization for complex objects
 import groovy.json.JsonOutput         // Converts Maps/Lists to JSON strings
@@ -355,6 +354,9 @@ preferences {
       365: '1 Year'
     ]
   )
+
+  input 'logEnable', 'bool', title: 'Enable Logging', required: false, defaultValue: true
+  input 'debugLogEnable', 'bool', title: 'Enable debug logging', required: false, defaultValue: true
 }
 
 
@@ -385,9 +387,17 @@ preferences {
 
 /**
  * Called when the driver is first installed on a device.
- * Delegates to configure() to set up the device.
- * Note: The installed() method is provided by UtilitiesAndLoggingLibrary.
  */
+void installed() {
+  initialize()
+}
+
+/**
+ * Called when preferences are saved.
+ */
+void updated() {
+  configure()
+}
 
 /**
  * Called when the device needs to be initialized (e.g., after hub restart).
@@ -1257,7 +1267,7 @@ ZonedDateTime calculateNextRecurrence(
   // Without COUNT, earlier occurrences do not matter, so start near today.
   Long firstOffset = 0L
   if (!count) {
-    Long elapsed = ChronoUnit.DAYS.between(seriesStart.toLocalDate(), ZonedDateTime.now(seriesStart.getZone()).toLocalDate())
+    Long elapsed = daysBetweenDates(seriesStart, ZonedDateTime.now(seriesStart.getZone()))
     firstOffset = Math.max(0L, elapsed - 2L)
   }
   Long lastOffset = count ? MAX_RECURRENCE_DAYS as Long : firstOffset + lookAheadDays + 4L
@@ -1266,7 +1276,7 @@ ZonedDateTime calculateNextRecurrence(
   for (Long offset = firstOffset; offset <= lastOffset; offset++) {
     ZonedDateTime candidate = seriesStart.plusDays(offset)
     // DTSTART is always the first occurrence.
-    if (offset > 0 && !matchesRecurrence(candidate.toLocalDate(), seriesStart.toLocalDate(), parts)) { continue }
+    if (offset > 0 && !matchesRecurrence(candidate, seriesStart, parts)) { continue }
     if (parts.UNTIL && isAfterUntil(candidate, parts.UNTIL)) { return null }
     occurrences++
     if (count && occurrences > count) { return null }
@@ -1278,13 +1288,14 @@ ZonedDateTime calculateNextRecurrence(
 
 Boolean isAfterUntil(ZonedDateTime candidate, String until) {
   if (until.length() <= 8) {
-    return candidate.toLocalDate().isAfter(LocalDate.parse(until, DateTimeFormatter.BASIC_ISO_DATE))
+    // yyyyMMdd strings sort in date order.
+    return candidate.format(DateTimeFormatter.ofPattern('yyyyMMdd')) > until
   }
   return candidate.toInstant().isAfter(parseICalDateString(until, candidate.getZone().getId()).toInstant())
 }
 
 /** Whether the series that began on {@code start} has an occurrence on {@code date}. */
-Boolean matchesRecurrence(LocalDate date, LocalDate start, Map<String, String> rule) {
+Boolean matchesRecurrence(ZonedDateTime date, ZonedDateTime start, Map<String, String> rule) {
   Integer interval = Math.max(1, (rule.INTERVAL ?: '1') as Integer)
   List<Integer> months = rule.BYMONTH ? rule.BYMONTH.split(',').collect { it as Integer } : []
   if (months && !months.contains(date.getMonthValue())) { return false }
@@ -1292,7 +1303,7 @@ Boolean matchesRecurrence(LocalDate date, LocalDate start, Map<String, String> r
 
   switch (rule.FREQ) {
     case 'DAILY':
-      return ChronoUnit.DAYS.between(start, date) % interval == 0 &&
+      return daysBetweenDates(start, date) % interval == 0 &&
         (!weekdays || weekdays.any { String token -> ICAL_WEEKDAYS[token[-2..-1]] == date.getDayOfWeek().getValue() }) &&
         (!rule.BYMONTHDAY || matchesDayOfMonth(date, start, rule))
 
@@ -1315,16 +1326,21 @@ Boolean matchesRecurrence(LocalDate date, LocalDate start, Map<String, String> r
   return false
 }
 
+/** Calendar days from one date to another, ignoring the time of day. */
+Long daysBetweenDates(ZonedDateTime from, ZonedDateTime to) {
+  return to.toLocalDate().toEpochDay() - from.toLocalDate().toEpochDay()
+}
+
 /** Epoch day of the first day of the week containing {@code date}. */
-Long startOfWeek(LocalDate date, Integer weekStart) {
-  return date.toEpochDay() - ((date.getDayOfWeek().getValue() - weekStart + 7) % 7)
+Long startOfWeek(ZonedDateTime date, Integer weekStart) {
+  return date.toLocalDate().toEpochDay() - ((date.getDayOfWeek().getValue() - weekStart + 7) % 7)
 }
 
 /** Applies BYMONTHDAY, BYDAY (with ordinals such as 2TU or -1FR) and BYSETPOS within a month. */
-Boolean matchesDayOfMonth(LocalDate date, LocalDate start, Map<String, String> rule) {
+Boolean matchesDayOfMonth(ZonedDateTime date, ZonedDateTime start, Map<String, String> rule) {
   if (!rule.BYDAY && !rule.BYMONTHDAY) { return date.getDayOfMonth() == start.getDayOfMonth() }
 
-  Integer length = date.lengthOfMonth()
+  Integer length = date.toLocalDate().lengthOfMonth()
   List<Integer> candidates = (1..length).findAll { Integer day ->
     Boolean onMonthDay = !rule.BYMONTHDAY || rule.BYMONTHDAY.split(',').any { String value ->
       Integer wanted = value as Integer

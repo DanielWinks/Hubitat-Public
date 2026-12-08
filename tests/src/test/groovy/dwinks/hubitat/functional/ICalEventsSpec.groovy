@@ -28,7 +28,7 @@ class ICalEventsSpec extends Specification {
     Map parts = rule.split(';').collectEntries { it.split('=') as List }
 
     expect:
-    driver.matchesRecurrence(java.time.LocalDate.parse(date), java.time.LocalDate.parse(start), parts) == expected
+    driver.matchesRecurrence(at("${date}T09:00"), at("${start}T09:00"), parts) == expected
 
     where: '2026-12-01 is a Tuesday'
     rule                                      | start        | date         || expected
@@ -93,6 +93,30 @@ class ICalEventsSpec extends Specification {
     listed*.startMillis == [tomorrow, tomorrow.plusHours(1), tomorrow.plusHours(3), tomorrow.plusWeeks(1).plusHours(2)]
       .collect { it.toInstant().toEpochMilli() }
     listed*.allDay == [false, false, false, false]
+  }
+
+  def "imports AsyncResponse itself, which the hub requires and the test loader would hide"() {
+    expect:
+    new File('../Drivers/calendar/iCal.groovy').readLines().any { it.startsWith('import hubitat.scheduling.AsyncResponse') }
+  }
+
+  def "#method fetches the calendar and reschedules"() {
+    given:
+    driver.settings.iCalUri = 'http://192.0.2.1/calendar.ics'
+    driver.settings.refreshIntervalMinutes = 60
+    driver.binding.setVariable('iCalUri', driver.settings.iCalUri)
+    driver.binding.setVariable('refresh', 'refresh')
+    driver.metaClass.schedule = { String cron, Object handler -> driver.cronSchedules << [cron, handler] }
+
+    when:
+    driver."${method}"()
+
+    then:
+    driver.asyncCalls*.cb == ['handleCalendarDataResponse']
+    driver.cronSchedules.size() == 1
+
+    where:
+    method << ['installed', 'updated']
   }
 
   def "unescapes iCal text"() {
