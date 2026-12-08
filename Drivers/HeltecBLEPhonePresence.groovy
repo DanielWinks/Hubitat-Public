@@ -22,7 +22,8 @@ metadata {
     name: 'Heltec BLE Phone Presence',
     namespace: 'dwinks',
     author: 'Daniel Winks',
-    description: 'Presence child device for a BLE phone tracked by a Heltec WiFi LoRa 32 V2.'
+    description: 'Presence child device for a BLE phone tracked by a Heltec WiFi LoRa 32 V2.',
+    component: true
   ) {
     capability 'PresenceSensor'
     attribute 'phoneId', 'STRING'

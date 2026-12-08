@@ -75,6 +75,25 @@ class MethodReferenceRuleSpec extends Specification {
     new MethodReferenceRule().check(appPr, idx).empty
   }
 
+  def "library may schedule a host-provided method but other references are still reported"() {
+    given:
+    ParseResult pr = parse('''
+      library(name: 'TheLib', namespace: 'dwinks', author: 'Foo')
+      void configure() {
+        runEvery30Minutes('refresh')
+        runIn(1, 'missingHandler')
+      }
+    '''.stripIndent())
+
+    when:
+    List<Violation> v = new MethodReferenceRule().check(pr)
+
+    then:
+    v.size() == 1
+    v[0].message.contains('missingHandler')
+    v[0].severity == Severity.INFO
+  }
+
   def "mappings handler missing is flagged"() {
     given:
     ParseResult pr = parse('''

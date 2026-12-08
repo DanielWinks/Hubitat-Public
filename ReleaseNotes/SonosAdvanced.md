@@ -3,3 +3,5 @@
 - Fixed group eviction so it preserves pending assemblies that still need to form, while avoiding cancellation of unrelated groups' pending work.
 - Added Sonos Advanced Controller to Hubitat's Integrations menu.
 - Fixed HPM issue, likely resulting from beta version feature of HPM. Removed beta entirely, as it's not presently used.
+- Fixed loading of saved Sonos playlists, which failed with an unsupported-playlist error because they carry no metadata.
+- Improved handling of hub load limits: when Hubitat refuses child device events because of excessive load, the app now logs at most one warning per minute, with a count of refused events, instead of one for every event.

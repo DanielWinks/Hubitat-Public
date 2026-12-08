@@ -36,7 +36,8 @@ import org.codehaus.groovy.control.SourceUnit
  * The rule reports an ERROR if the referenced method is not defined locally
  * AND the file doesn't #include any libraries (because then we'd be guessing).
  * Otherwise, it reports a WARNING - the method might be defined in the
- * included library.
+ * included library. Libraries report INFO, and may reference the
+ * HOST_PROVIDED_METHODS without any report.
  */
 @CompileStatic
 class MethodReferenceRule implements Rule {
@@ -49,6 +50,9 @@ class MethodReferenceRule implements Rule {
     'asynchttpGet', 'asynchttpPost', 'asynchttpPut',
     'asynchttpPatch', 'asynchttpDelete', 'asynchttpHead'
   ] as Set)
+
+  /** Callbacks a library may schedule that its host driver/app must provide. */
+  static final Set<String> HOST_PROVIDED_METHODS = (['refresh'] as Set)
 
   /** Method name string is at this index in the call argument list. */
   static final Map<String, Integer> METHOD_NAME_ARG_INDEX = [
@@ -104,6 +108,7 @@ class MethodReferenceRule implements Rule {
     }
 
     Set<String> known = (defined + fromIncludes) as Set<String>
+    if (isLibrary) { known.addAll(HOST_PROVIDED_METHODS) }
     Visitor v = new Visitor(pr.filePath, known, severity, name, out)
     // For Hubitat scripts, the top-level statements live in the synthetic
     // run() method on the Script subclass, and user methods are also attached

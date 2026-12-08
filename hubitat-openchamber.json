@@ -105,6 +105,13 @@
       "path": "Apps/BathroomFanController.groovy",
       "namespace": "dwinks",
       "name": "Bathroom Fan Controller"
+    },
+    {
+      "key": "driver-drivers-heltecblephonepresence-groovy-d372fcc7",
+      "kind": "driver",
+      "path": "Drivers/HeltecBLEPhonePresence.groovy",
+      "namespace": "dwinks",
+      "name": "Heltec BLE Phone Presence"
     }
   ]
 }

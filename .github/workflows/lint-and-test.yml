@@ -24,7 +24,7 @@ jobs:
           java-version: '27'
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
 
       - name: Compile lint suite
         working-directory: tests
@@ -249,7 +249,7 @@ jobs:
           java-version: '27'
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
         with:
           # The lint job resolves test runtime dependencies first. Keep this
           # job read-only so it can reuse that cache without competing writes.
@@ -269,7 +269,7 @@ jobs:
 
       - name: Upload test report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: spock-test-report
           path: tests/build/reports/tests/test/
