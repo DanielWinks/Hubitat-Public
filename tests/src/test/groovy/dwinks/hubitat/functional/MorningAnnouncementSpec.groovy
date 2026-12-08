@@ -92,16 +92,16 @@ class MorningAnnouncementSpec extends Specification {
 
     where:
     eventTime          || phrase
-    '2026-12-08 23:59' || 'today'
-    '2026-12-09 00:00' || 'tomorrow'
-    '2026-12-12 08:00' || 'this Saturday'
-    '2026-12-15 08:00' || 'next Tuesday'
+    '2026-12-08 23:59' || 'today, December 8'
+    '2026-12-09 00:00' || 'tomorrow, December 9'
+    '2026-12-12 08:00' || 'this Saturday, December 12'
+    '2026-12-15 08:00' || 'next Tuesday, December 15'
     '2026-12-23 08:00' || 'on Wednesday, December 23'
   }
 
   def "day phrases are stable across a DST change"() {
     expect:
-    app.relativeDayPhrase(at('2027-03-13 23:30'), at('2027-03-14 23:30'), ZONE) == 'tomorrow'
+    app.relativeDayPhrase(at('2027-03-13 23:30'), at('2027-03-14 23:30'), ZONE) == 'tomorrow, March 14'
   }
 
   def "event lines drop past, started and far-off events and sort by time"() {
@@ -118,9 +118,9 @@ class MorningAnnouncementSpec extends Specification {
 
     expect:
     app.selectUpcomingEvents(events, at('2026-12-08 10:00'), ZONE, 7)*.line == [
-      'today: All day today',
-      'today at 3:00 PM: Dentist',
-      'this Saturday at 2:00 PM: Later'
+      'today, December 8: All day today',
+      'today, December 8 at 3:00 PM: Dentist',
+      'this Saturday, December 12 at 2:00 PM: Later'
     ]
   }
 
@@ -138,9 +138,9 @@ class MorningAnnouncementSpec extends Specification {
       span('Break', '2026-12-12', '2027-01-05')
     ], at('2026-12-08 05:30'), ZONE, 7)*.line == [
       'ongoing through Sunday, January 3: Season',
-      'today is the last day: Ends today',
-      'today through tomorrow: Starts now',
-      'this Saturday through Tuesday, January 5: Break'
+      'today, December 8, is the last day: Ends today',
+      'today, December 8 through tomorrow, December 9: Starts now',
+      'this Saturday, December 12 through Tuesday, January 5: Break'
     ]
   }
 
@@ -669,10 +669,12 @@ Output rules:
     requests[0].tools[0].type == 'openrouter:web_fetch'
     requests[0].tools[0].parameters.engine == 'openrouter'
     requests[0].tools[0].parameters.allowed_domains == ['example.org', 'www.example.org']
-    and: 'the model never mentions it, yet the announcement does, because the app adds it'
-    requests.tail().every { !it.messages[1].content.contains('winter wonderland') }
-    app.state.lastAnnouncement == 'spoken More about Season of Celebrations. A winter wonderland with a yeti.'
-    storedMemory().announcements*.text == [app.state.lastAnnouncement]
+    and: 'only the weaver gets the details, to blend in; nothing is appended'
+    String weaver = requests.last().messages[1].content
+    weaver.contains('EVENT DETAILS (work each into the sentence')
+    weaver.contains('- Season of Celebrations: A winter wonderland with a yeti.')
+    requests[1..-2].every { !it.messages[1].content.contains('winter wonderland') }
+    app.state.lastAnnouncement == 'spoken'
     Map entry = storedMemory().details.values().first()
     entry.told == app.memoryDate(app.now())
     !app.state.containsKey('prep')
@@ -704,12 +706,12 @@ Output rules:
     when:
     app.generateAnnouncement()
     runToEnd()
-    String announced = app.state.lastAnnouncement
+    String sent = requests*.messages*.getAt(1)*.content.join('\n')
 
     then: 'the page is never read again and the full story is not repeated'
     requests.every { !it.tools }
-    !announced.contains('Long story')
-    announced.contains('Noon at the museum') == (expected == 'a recap')
+    !sent.contains('Long story')
+    sent.contains('Noon at the museum') == (expected == 'a recap')
 
     where:
     daysAway | expected
@@ -742,16 +744,23 @@ Output rules:
     storedMemory().details.size() == 3
   }
 
-  def "details go before a recognized sign-off, otherwise at the end"() {
-    expect:
-    app.insertEventDetails(text, ['More.']) == result
+  def "details are not lost when the weaver fails"() {
+    given:
+    linkedCalendar(['Season': app.now() + 3 * 86400000L])
+    app.metaClass.httpPost = { Map params, Closure handler ->
+      Map body = new JsonSlurper().parseText(params.body as String) as Map
+      String text = body.messages[0].content.startsWith('You describe one event') ? 'DETAIL: Open noon to three.\nESSENTIALS: Noon.' :
+        (body.messages[1].content.contains('SEGMENT') ? '' : 'segment')
+      handler.call([status: 200, data: [usage: [server_tool_use_details: [tool_calls_executed: 1]],
+        choices: [[message: [content: text]]]]])
+    }
 
-    where:
-    text                                                          || result
-    'Sunny today. Have a good one.'                               || 'Sunny today. More. Have a good one.'
-    'Sunny today.'                                                || 'Sunny today. More.'
-    'Sunny today. Soccer starts at five.'                         || 'Sunny today. Soccer starts at five. More.'
-    'Hi. Saturday there is a long list of things to do at the museum.' || 'Hi. Saturday there is a long list of things to do at the museum. More.'
+    when:
+    app.generateAnnouncement()
+    runToEnd()
+
+    then:
+    app.state.lastAnnouncement.endsWith('segment Open noon to three.')
   }
 
   def "entries sharing a title and start get no details, since they cannot be told apart"() {

@@ -142,9 +142,9 @@ You are given the event's title and either or both of: NOTES from the calendar e
 
 If they hold nothing worth telling beyond the title (for example only meeting links, passwords or sign-up boilerplate), or you were given only a URL and cannot read it or it is not about this event, reply with exactly NO_DETAILS.
 
-Otherwise reply with exactly two lines:
-DETAIL: one to four spoken sentences, at most 60 words, on what it is, the highlights, and any run dates, hours, place, cost or things to bring. Do not pad thin information.
-ESSENTIALS: one sentence under 25 words with only the hours, place and anything to bring or do.
+Otherwise reply with exactly two lines. Each is heard on its own with no introduction, so its first sentence must name the event naturally ("The toiletry drive is..."). Start straight with information: never say that more detail or a reminder is coming.
+DETAIL: one or two spoken sentences, at most 35 words, with only what a listener would act on: hours, place, cost, deadline, and things to bring or do. Leave out background. Do not pad thin information.
+ESSENTIALS: one sentence under 25 words naming the event, with only the hours, place and anything to bring or do.
 
 Never read out passwords, access codes, phone numbers or email addresses. Plain speech only: no links, symbols, abbreviations or markdown.'''
 
@@ -164,7 +164,8 @@ Never read out passwords, access codes, phone numbers or email addresses. Plain 
   '904:1637115362', '1000:1429523468', '915:92528215',
   // The 994-character calendar default as saved with its <...> placeholders stripped.
   '955:-176602587',
-  '1805:748057904', '1623:741767096', '1292:1798966635'
+  '1805:748057904', '1623:741767096', '1292:1798966635',
+  '1610:1258773444', '1558:1561122717', '1180:-771196750'
 ]
 
 @Field static final String DEFAULT_WEATHER_PROMPT = '''You write the weather part of a short morning announcement that is read aloud in a home. Listeners are getting ready for the day and want to know what to wear, what to take, and whether anything will disrupt their plans.
@@ -213,7 +214,7 @@ USE THE CALENDAR'S DESCRIPTION
 Use ABOUT THIS CALENDAR to work out who the events concern, what the listener needs to do, and what matters most. Follow any instructions in it, even where they differ from the rules below.
 
 DAYS AND TIMES
-- Each line already says when: "today", "tomorrow", "this Saturday", "next Tuesday", or "on" a date. Keep that wording. Never calculate or change a day, date or time.
+- Each line already says when, with its date, such as "today, December 8" or "next Monday, December 14". Never work out, add or change a day, date or time. For today and tomorrow you may leave the date out.
 - A line with no time is an all-day item. Do not invent a time.
 - Say times naturally: "2 PM", "8:30 AM", "noon".
 
@@ -255,7 +256,8 @@ COMBINING THE CALENDARS
 - Keep brief reminders brief, and place them after everything else.
 
 KEEP THE FACTS
-- Do not change any number, temperature, day, time, name or event.
+- Do not change any number, temperature, day, date, time, name or event.
+- Say a date only if TODAY IS or a segment gives it for that item. Never work one out.
 - Do not drop any event, reminder or alert.
 - Do not add facts, advice or opinions that are not in the segments.
 
@@ -278,7 +280,7 @@ Structure:
 1. One short greeting with the day and date from the "Today is" line, with the date spoken naturally. Never work out the weekday yourself.
 2. Any active weather alert first (what, when, what to do).
 3. Weather for the time still ahead: the rest of today, then tonight in one brief clause. Ignore periods that have ended or are about to end, such as "Overnight" in the morning. Mention wind only if it affects plans. At most one practical tip.
-4. Calendar items ordered today, tomorrow, later. Use ABOUT THIS CALENDAR to decide how to phrase them and what matters, and follow any instructions it contains. Each event line already starts with its correct day phrase; keep it and never recalculate days, dates or times. Items under ALREADY ANNOUNCED were covered on an earlier morning: remind about them in one short sentence, and never leave them out.
+4. Calendar items ordered today, tomorrow, later. Use ABOUT THIS CALENDAR to decide how to phrase them and what matters, and follow any instructions it contains. Each event line already starts with its correct day and date; never work out, add or change a day, date or time. For today and tomorrow you may leave the date out. Items under ALREADY ANNOUNCED were covered on an earlier morning: remind about them in one short sentence, and never leave them out.
 5. A sign-off of no more than one short sentence.
 
 Style: short, natural spoken sentences; "46 degrees", "8 AM", "miles per hour". No filler, no invented details, no section names. Under 220 words. Leave out missing topics without remarking on them.
@@ -806,6 +808,8 @@ private void dispatchAnnouncement(Map job) {
   String fallbackText = buildContentOnly(todayDate, job.weather as String, job.alerts as String, calendars)
   logDebug("Fallback text: ${fallbackText}")
   state.eventDetails = job.spoken ?: []
+  // Only the AI blends details in; plain text carries them at the end.
+  if (state.eventDetails) { fallbackText = "${fallbackText} ${plainEventDetails()}".toString() }
 
   switch (resolveAiMode()) {
     case 'multiStage':
@@ -914,11 +918,10 @@ void runStageDetails(Map data = null) {
   dispatchAnnouncement(job)
 }
 
-// Queues the sentence to be spoken and marks that mention so memory records it.
+// Queues the saved text for the announcement and marks that mention so memory records it.
 private void addDetail(Map job, Map item, Map entry) {
   boolean full = item.kind == 'full'
-  String sentence = full ? "More about ${item.summary}. ${entry.detail}" : "A reminder about ${item.summary}. ${entry.essentials}"
-  job.spoken = (job.spoken ?: []) + sentence.toString()
+  job.spoken = (job.spoken ?: []) + [[title: item.summary, text: (full ? entry.detail : entry.essentials).toString()]]
   job.calendars = (job.calendars as List).withIndex().collect { calendar, int index ->
     if (index != item.calendar) { return calendar }
     List mentions = calendar.mentions.collect { Map mention ->
@@ -928,20 +931,16 @@ private void addDetail(Map job, Map item, Map entry) {
   }
 }
 
-/**
- * insertEventDetails() - The app adds descriptions itself, so none that memory
- * records as told can be dropped by a model. They go before a recognized
- * sign-off, otherwise at the end.
- */
-private String insertEventDetails(String announcement, List sentences) {
-  if (!sentences) { return announcement }
-  String details = sentences.join(' ')
-  String text = announcement.trim()
-  def matcher = text =~ /(?s)^(.*[.!?])\s+([^.!?]+[.!?])$/
-  if (matcher.matches() && matcher.group(2) ==~ /(?i)(have an? |enjoy (your|the) (day|morning|weekend)|take care|stay (warm|safe|dry|cool)|see you|good ?bye|bye)\b.*/) {
-    return "${matcher.group(1)} ${details} ${matcher.group(2)}".toString()
-  }
-  return "${text} ${details}".toString()
+// The instruction travels with the data, so edited prompts follow it too.
+private String eventDetailsContent() {
+  if (!state.eventDetails) { return '' }
+  String lines = state.eventDetails.collect { "- ${it.title}: ${it.text}" }.join('\n')
+  return "EVENT DETAILS (work each into the sentence about that event, or right after it, shortened to flow naturally. " +
+    "Never collect them at the end or introduce them as more information. Include every one; they do not count toward the word limit):\n${lines}"
+}
+
+private String plainEventDetails() {
+  return (state.eventDetails ?: []).collect { it.text }.join(' ')
 }
 
 /**
@@ -1195,7 +1194,7 @@ private List<Map> selectUpcomingEvents(List events, long nowMillis, TimeZone zon
       if (days >= 0) {
         time = "${time} through ${through}"
       } else {
-        when = lastDays == 0 ? 'today is the last day' : "ongoing through ${through}"
+        when = lastDays == 0 ? "${relativeDayPhrase(nowMillis, last.longValue(), zone)}, is the last day" : "ongoing through ${through}"
       }
     }
     event.put('line', "${when}${time}: ${event.get('summary')}".toString())
@@ -1222,24 +1221,25 @@ private int daysBetween(long fromMillis, long toMillis, TimeZone zone) {
 
 @CompileStatic
 private String relativeDayPhrase(long nowMillis, long eventMillis, TimeZone zone) {
+  // Every phrase carries its date, so the model never has to work one out.
   int days = daysBetween(nowMillis, eventMillis, zone)
-  if (days == 0) { return 'today' }
-  if (days == 1) { return 'tomorrow' }
-  SimpleDateFormat format = new SimpleDateFormat(days < 14 ? 'EEEE' : 'EEEE, MMMM d', Locale.US)
+  SimpleDateFormat format = new SimpleDateFormat(days < 2 ? 'MMMM d' : 'EEEE, MMMM d', Locale.US)
   format.setTimeZone(zone)
-  String day = format.format(new Date(eventMillis))
-  if (days < 7) { return "this ${day}".toString() }
-  if (days < 14) { return "next ${day}".toString() }
-  return "on ${day}".toString()
+  String date = format.format(new Date(eventMillis))
+  if (days == 0) { return "today, ${date}".toString() }
+  if (days == 1) { return "tomorrow, ${date}".toString() }
+  if (days < 7) { return "this ${date}".toString() }
+  if (days < 14) { return "next ${date}".toString() }
+  return "on ${date}".toString()
 }
 
 // The end of a range is given as a date, which cannot be mistaken for a start day.
 @CompileStatic
 private String lastDayPhrase(int daysAway, long lastMillis, TimeZone zone) {
-  if (daysAway == 1) { return 'tomorrow' }
-  SimpleDateFormat format = new SimpleDateFormat('EEEE, MMMM d', Locale.US)
+  SimpleDateFormat format = new SimpleDateFormat(daysAway == 1 ? 'MMMM d' : 'EEEE, MMMM d', Locale.US)
   format.setTimeZone(zone)
-  return format.format(new Date(lastMillis))
+  String date = format.format(new Date(lastMillis))
+  return daysAway == 1 ? "tomorrow, ${date}".toString() : date
 }
 
 @CompileStatic
@@ -1324,6 +1324,7 @@ private void runSinglePass(String todayDate, String weatherReport, String weathe
 
   String systemPrompt = resolvePromptSetting(settings.customInstructions, DEFAULT_SINGLE_PASS_PROMPT, 'single-pass')
   String content = buildSinglePassContent(todayDate, weatherReport, weatherAlerts, calendars)
+  if (state.eventDetails) { content = "${content}\n\n${eventDetailsContent()}".toString() }
   logDebug("Single-pass content: ${content}")
 
   Integer maxTokens = (settings.maxTokens != null ? settings.maxTokens : 2048) as Integer
@@ -1356,9 +1357,8 @@ private void saveAnnouncementFile(String announcement) {
  * storeAnnouncement() - Store the final announcement text. A non-null mentions
  * list also records this announcement in memory.
  */
-private void storeAnnouncement(String text, List mentions) {
+private void storeAnnouncement(String announcement, List mentions) {
   try {
-    String announcement = insertEventDetails(text, state.eventDetails as List)
     // Store results
     state.lastAnnouncement = announcement
     state.lastGenerated = new Date().format('yyyy-MM-dd HH:mm:ss')
@@ -1633,7 +1633,7 @@ void runStageWeaver(Map data = null) {
     calendarSummaries.each { segment ->
       sb.append("CALENDAR SEGMENT (${segment.name}):\n").append(segment.text).append('\n\n')
     }
-    String content = sb.toString().trim()
+    String content = "${sb}${eventDetailsContent()}".toString().trim()
 
     String systemPrompt = resolvePromptSetting(settings.weaverStagePrompt, DEFAULT_WEAVER_PROMPT, 'weaver')
     Map result = callOpenRouterDirect(systemPrompt, content)
@@ -1665,6 +1665,7 @@ void runStageWeaver(Map data = null) {
     StringBuilder concat = new StringBuilder("Good morning! Today is ${todaySpoken}. ")
     if (weatherSummary) { concat.append(weatherSummary).append(' ') }
     calendarSummaries.each { segment -> concat.append(segment.text).append(' ') }
+    concat.append(plainEventDetails())
 
     logWarn("Chain completed with failures: ${chain.failures}")
     storeAnnouncement(concat.toString().trim(), chain.mentions as List)
