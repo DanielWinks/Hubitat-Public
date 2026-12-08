@@ -94,7 +94,8 @@ import java.util.Calendar
 @Field static final List<String> ELEVENLABS_VOICES = ['sarah', 'george', 'adam', 'alice', 'bella', 'bill',
   'brian', 'callum', 'charlie', 'chris', 'daniel', 'eric', 'harry', 'jessica', 'laura', 'liam', 'lily',
   'matilda', 'river', 'roger', 'will']
-// The first voice of each list is that model's default.
+// The first voice of each list is that model's default. Models not listed here
+// are ElevenLabs. (The hub does not allow one @Field to refer to another.)
 @Field static final Map<String, List<String>> TTS_VOICES = [
   'microsoft/mai-voice-2.1': [
     'en-US-Harper:MAI-Voice-2.1', 'en-US-Ethan:MAI-Voice-2.1', 'en-US-Grant:MAI-Voice-2.1',
@@ -102,8 +103,6 @@ import java.util.Calendar
     'en-US-Sage:MAI-Voice-2.1', 'en-GB-Emily:MAI-Voice-2.1', 'en-GB-Harry:MAI-Voice-2.1',
     'en-AU-Isla:MAI-Voice-2.1', 'en-IN-Dhruv:MAI-Voice-2.1', 'en-IN-Priya:MAI-Voice-2.1'
   ],
-  'elevenlabs/eleven-v4-turbo': ELEVENLABS_VOICES,
-  'elevenlabs/eleven-v4': ELEVENLABS_VOICES,
   'x-ai/grok-voice-tts-1.0': ['eve', 'ara', 'rex', 'sal', 'leo']
 ]
 // Anything smaller than this is not a spoken announcement.
@@ -367,7 +366,7 @@ Map mainPage() {
       input 'enableSpeech', 'bool', title: 'Create an MP3 of each announcement', defaultValue: false, submitOnChange: true
       if (settings.enableSpeech) {
         input 'ttsModel', 'enum', title: 'Voice Model', options: TTS_MODELS, required: true, defaultValue: DEFAULT_TTS_MODEL, submitOnChange: true
-        input 'ttsVoice', 'enum', title: 'Voice', options: TTS_VOICES[resolveTtsModel()], required: false, defaultValue: resolveTtsVoice()
+        input 'ttsVoice', 'enum', title: 'Voice', options: availableVoices(), required: false, defaultValue: resolveTtsVoice()
         input 'audioUrlVariableName', 'text', title: 'Global Variable for the Audio URL', required: true, defaultValue: 'morningAnnouncementUrl'
         paragraph '<small>Create that <b>String</b> hub variable first, then have your rules run <b>Play Track</b> with it. It is emptied when a new announcement starts and filled only once its audio is saved, so an empty value means there is no audio to play. The announcement text is sent to the voice provider, and the MP3 in File Manager can likely be opened by anyone on your network.</small>'
         if (state.audioUrl) {
@@ -1367,9 +1366,13 @@ private String resolveTtsModel() {
   return TTS_MODELS.containsKey(model) ? model : DEFAULT_TTS_MODEL
 }
 
+private List<String> availableVoices() {
+  return TTS_VOICES[resolveTtsModel()] ?: ELEVENLABS_VOICES
+}
+
 // A saved voice that belongs to another model falls back to this model's default.
 private String resolveTtsVoice() {
-  List<String> voices = TTS_VOICES[resolveTtsModel()]
+  List<String> voices = availableVoices()
   String voice = settings.ttsVoice?.toString()
   return voices.contains(voice) ? voice : voices[0]
 }

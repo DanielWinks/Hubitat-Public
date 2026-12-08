@@ -473,6 +473,30 @@ Output rules:
     app.resolveTtsVoice() == 'eve'
   }
 
+  def "every speech model offers voices"() {
+    expect:
+    ['microsoft/mai-voice-2.1', 'elevenlabs/eleven-v4-turbo', 'elevenlabs/eleven-v4', 'x-ai/grok-voice-tts-1.0'].every { String model ->
+      app.settings.ttsModel = model
+      app.availableVoices() && app.resolveTtsVoice() == app.availableVoices()[0]
+    }
+  }
+
+  def "no static field refers to another, which the hub rejects but plain Groovy allows"() {
+    given:
+    String code = new File('../Apps/MorningAnnouncement.groovy').text.replaceAll(/(?s)'''.*?'''/, "''")
+    List<String> names = (code =~ /(?m)^@Field static final [\w<>, ]+ ([A-Z0-9_]+) =/).collect { it[1] }
+    List<String> offenders = []
+    names.each { String name ->
+      // The initializer runs to the next blank line, comment or declaration.
+      String initializer = (code =~ /(?s) ${name} =(.*?)(?=\n\s*\n|\n\/\/|\n@Field|\n\/\*)/)[0][1]
+      offenders.addAll(names.findAll { it != name && initializer =~ /\b${it}\b/ }.collect { "${name} -> ${it}".toString() })
+    }
+
+    expect:
+    names.size() > 10
+    offenders == []
+  }
+
   def "turning speech off removes the audio"() {
     given:
     files['morningAnnouncement-42.mp3'] = new byte[9000]
