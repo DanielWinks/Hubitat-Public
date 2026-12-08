@@ -8,12 +8,14 @@
 //              announcements.
 //
 // Features:
-//   - Device-based inputs (weather, alerts, calendar)
+//   - Device-based inputs (weather, alerts, up to 6 calendars with context)
 //   - Direct OpenRouter API integration (multi-stage chain or single pass)
 //   - Scheduled generation (configurable time)
 //   - Manual generation button
 //   - HTTP webhook endpoint for external triggering
 //   - Global variable storage for Rule Machine access
+//   - File Manager memory so already-announced events get shorter reminders
+//   - Optional OpenRouter text-to-speech, saved as an MP3 speakers can play
 //   - HTTP endpoint to retrieve latest announcement
 //   - Standalone: no external library #include required
 // =============================================================================
@@ -42,8 +44,8 @@
 //
 
 // This app is fully standalone - it intentionally does NOT #include any library.
-// The small slice of helpers it needs (logging, lifecycle hooks, log auto-off,
-// and OAuth token creation) are inlined at the bottom of this file. Everything
+// The small slice of helpers it needs (logging, lifecycle hooks, and OAuth token
+// creation) are inlined at the bottom of this file. Everything
 // else it calls (runIn, schedule, setGlobalVar, render, createAccessToken, now)
 // is a Hubitat platform built-in.
 
@@ -51,6 +53,8 @@
 // here because, without a library #include, nothing else provides it and
 // @Field static final would otherwise fail to parse on the hub.
 import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import groovy.transform.CompileStatic
 import groovy.transform.Field
 import com.hubitat.app.DeviceWrapper
 import java.text.SimpleDateFormat
@@ -62,115 +66,144 @@ import java.util.Calendar
 
 @Field static final String OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions'
 
-// Curated list of popular OpenRouter models. Any model not listed here can be
+// Curated models suited to short, factual, spoken text. Any other model can be
 // used via the free-text "Custom Model Slug" override input.
 @Field static final Map OPENROUTER_MODELS = [
-  'openai/gpt-5.6-luna': 'OpenAI ChatGPT GPT-5.6 Luna (Fast, cost-efficient - Recommended)',
-  'openai/gpt-5.6-luna-pro': 'OpenAI ChatGPT GPT-5.6 Luna Pro (Higher quality)',
-  'openai/gpt-5.6-terra': 'OpenAI ChatGPT GPT-5.6 Terra (Balanced)',
-  'openai/gpt-5.6-terra-pro': 'OpenAI ChatGPT GPT-5.6 Terra Pro (Higher quality)',
-  'openai/gpt-5.6-sol': 'OpenAI ChatGPT GPT-5.6 Sol (Flagship)',
-  'openai/gpt-5.6-sol-pro': 'OpenAI ChatGPT GPT-5.6 Sol Pro (Highest quality)',
-  'anthropic/claude-opus-5': 'Anthropic Claude Opus 5 (Flagship)',
-  'anthropic/claude-sonnet-5': 'Anthropic Claude Sonnet 5 (Balanced)',
-  'google/gemini-3.7-flash': 'Google Gemini 3.7 Flash (Fast, balanced)',
-  'google/gemini-3.6-flash': 'Google Gemini 3.6 Flash (Balanced)',
-  'google/gemini-3-flash-preview': 'Google Gemini 3 Flash Preview (Fast, capable)',
-  'deepseek/deepseek-v4-flash': 'DeepSeek V4 Flash (Fast, capable)',
-  'deepseek/deepseek-v4-pro': 'DeepSeek V4 Pro (High quality)',
-  'x-ai/grok-4.6': 'xAI Grok 4.6 (High quality)',
-  'openai/gpt-4o-mini': 'OpenAI GPT-4o mini (Fast, very cheap - Recommended Default)',
-  'openai/gpt-4o': 'OpenAI GPT-4o (Higher quality, pricier)',
-  'anthropic/claude-3.5-haiku': 'Anthropic Claude 3.5 Haiku (Fast, natural prose)',
-  'anthropic/claude-3.5-sonnet': 'Anthropic Claude 3.5 Sonnet (High quality, pricier)',
-  'google/gemini-2.5-flash': 'Google Gemini 2.5 Flash (Fast, balanced)',
-  'meta-llama/llama-3.3-70b-instruct': 'Meta Llama 3.3 70B Instruct (Open model)',
-  'meta-llama/llama-3.3-70b-instruct:free': 'Meta Llama 3.3 70B Instruct (FREE - rate-limited)',
-  'deepseek/deepseek-chat': 'DeepSeek Chat (Cheap, capable)'
+  'anthropic/claude-haiku-5.5': 'Anthropic Claude Haiku 5.5 (Recommended: fast, natural, very low cost)',
+  'openai/gpt-6-luna': 'OpenAI GPT-6 Luna (Fast, very low cost)',
+  'deepseek/deepseek-v4.1-flash': 'DeepSeek V4.1 Flash (Cheapest)',
+  'google/gemini-3.8-flash': 'Google Gemini 3.8 Flash (Balanced)',
+  'anthropic/claude-sonnet-5.5': 'Anthropic Claude Sonnet 5.5 (Premium prose)',
+  'openai/gpt-6.2-sol': 'OpenAI GPT-6.2 Sol (Premium)'
 ]
 
-@Field static final String DEFAULT_OPENROUTER_MODEL = 'openai/gpt-4o-mini'
+@Field static final String DEFAULT_OPENROUTER_MODEL = 'anthropic/claude-haiku-5.5'
+
+@Field static final String OPENROUTER_SPEECH_URL = 'https://openrouter.ai/api/v1/audio/speech'
+
+// Grok Voice has no zero-data-retention provider, so accounts that require ZDR
+// get a 404 for it.
+@Field static final Map TTS_MODELS = [
+  'microsoft/mai-voice-2.1': 'Microsoft MAI-Voice-2.1 (Recommended)',
+  'elevenlabs/eleven-v4-turbo': 'ElevenLabs v4 Turbo',
+  'elevenlabs/eleven-v4': 'ElevenLabs v4 (most expressive, highest cost)',
+  'x-ai/grok-voice-tts-1.0': 'xAI Grok Voice (not available if your account requires zero data retention)'
+]
+@Field static final String DEFAULT_TTS_MODEL = 'microsoft/mai-voice-2.1'
+
+@Field static final List<String> ELEVENLABS_VOICES = ['sarah', 'george', 'adam', 'alice', 'bella', 'bill',
+  'brian', 'callum', 'charlie', 'chris', 'daniel', 'eric', 'harry', 'jessica', 'laura', 'liam', 'lily',
+  'matilda', 'river', 'roger', 'will']
+// The first voice of each list is that model's default.
+@Field static final Map<String, List<String>> TTS_VOICES = [
+  'microsoft/mai-voice-2.1': [
+    'en-US-Harper:MAI-Voice-2.1', 'en-US-Ethan:MAI-Voice-2.1', 'en-US-Grant:MAI-Voice-2.1',
+    'en-US-Iris:MAI-Voice-2.1', 'en-US-Jasper:MAI-Voice-2.1', 'en-US-Olivia:MAI-Voice-2.1',
+    'en-US-Sage:MAI-Voice-2.1', 'en-GB-Emily:MAI-Voice-2.1', 'en-GB-Harry:MAI-Voice-2.1',
+    'en-AU-Isla:MAI-Voice-2.1', 'en-IN-Dhruv:MAI-Voice-2.1', 'en-IN-Priya:MAI-Voice-2.1'
+  ],
+  'elevenlabs/eleven-v4-turbo': ELEVENLABS_VOICES,
+  'elevenlabs/eleven-v4': ELEVENLABS_VOICES,
+  'x-ai/grok-voice-tts-1.0': ['eve', 'ara', 'rex', 'sal', 'leo']
+]
+// Anything smaller than this is not a spoken announcement.
+@Field static final Integer MIN_AUDIO_BYTES = 1000
 
 @Field static final Map AI_MODES = [
   'off': 'Off (use plain concatenated text)',
   'singlePass': 'Single Pass (one combined OpenRouter call)',
-  'multiStage': 'Multi-Stage Chain (recommended: focused weather + calendar + weave passes via OpenRouter)'
+  'multiStage': 'Multi-Stage Chain (recommended: weather, one pass per calendar, then weave)'
 ]
 
-@Field static final String DEFAULT_WEATHER_PROMPT = '''You are a friendly local weather presenter writing a single short paragraph for a morning text-to-speech announcement.
+@Field static final Map LOG_LEVELS = [
+  'trace': 'Trace', 'debug': 'Debug', 'info': 'Info', 'warn': 'Warn', 'error': 'Error', 'off': 'Off'
+]
+@Field static final List<String> LOG_LEVEL_ORDER = ['trace', 'debug', 'info', 'warn', 'error', 'off']
 
-Summarize the weather forecast clearly and naturally. If weather alerts are present, lead with them and make them stand out — do not omit critical information. Use spoken-friendly phrasing: say "75 degrees" not "75", "8 AM" not "08:00", spell out abbreviations like "NWS" as "National Weather Service".
+@Field static final Integer MAX_CALENDARS = 6
+@Field static final Integer DEFAULT_CALENDAR_LOOK_AHEAD_DAYS = 7
+// A timed event that started longer ago than this is no longer worth announcing.
+@Field static final Long STARTED_EVENT_GRACE_MILLIS = 3600000L
 
-Output rules:
-- Return only the paragraph. No preamble, no headers, no commentary.
-- One paragraph, ideally 2-4 sentences (longer if there is an active weather alert).
-- Do not mention calendar events; another stage handles those.
-- Do not greet the listener; another stage handles greetings.'''
+@Field static final Integer MEMORY_RETENTION_DAYS = 30
+// Events this close (today, tomorrow) are always announced in full.
+@Field static final Integer ALWAYS_FULL_WITHIN_DAYS = 1
 
-@Field static final String DEFAULT_CALENDAR_PROMPT = '''You are summarizing today's calendar events for a morning text-to-speech announcement.
+@Field static final List<String> PROMPT_SETTING_NAMES =
+  ['weatherStagePrompt', 'calendarStagePrompt', 'weaverStagePrompt', 'customInstructions']
 
-Use the DATE ANCHOR provided above as your absolute reference for what "today" and "tomorrow" mean. For every event, resolve its date to a relative phrase using the anchor:
-- Same date as TODAY -> "today"
-- Same date as TOMORROW -> "tomorrow"
-- Within THIS WEEK -> "this <weekday>" (e.g., "this Friday")
-- Within NEXT WEEK -> "next <weekday>" (e.g., "next Monday")
-- Further out -> "<weekday>, <month> <day>" (e.g., "Saturday, May ninth")
+// "length:hashCode" (whitespace removed) of every built-in prompt shipped before
+// the current ones. Preference inputs save their defaultValue, so a saved copy of
+// an old default must be recognized or it would override the new default forever.
+// When a default prompt changes, add the outgoing prompt's fingerprint here.
+@Field static final List<String> LEGACY_PROMPT_FINGERPRINTS = [
+  '604:1143201602',
+  '994:2046995033',
+  '1187:-1880490113', '865:-1725532168',
+  '2402:-1146514007', '2123:1609748948', '2129:129625146', '1871:-1176283947',
+  '1120:-11287086', '949:940436757', '446:1440252575'
+]
 
-CRITICAL: Do not assume an event is today just because it appears in the list. Read each event's actual date carefully and compare it to the DATE ANCHOR. Do not confuse today's date with event dates.
+@Field static final String DEFAULT_WEATHER_PROMPT = '''You write the weather part of a short morning announcement that is read aloud in a home.
 
-Spoken-friendly formatting:
-- Times: "2 PM" not "14:00", "8:30 AM" not "08:30"
-- Dates spoken out: "May ninth" not "5/9", "January first" not "01/01"
-- List events in chronological order
+The user message gives the ANNOUNCEMENT TIME, optionally WEATHER ALERTS, and a WEATHER FORECAST made of named periods.
 
-Output rules:
-- Return only the calendar summary. No preamble, no headers, no commentary.
-- If there are no events for today, say so in one short sentence and stop.
-- Do not mention weather; another stage handles that.
-- Do not greet the listener; another stage handles greetings.'''
+What to cover:
+- Only the time that is still ahead: the rest of today, then tonight. Ignore any period that has ended or is about to end at the announcement time, such as an "Overnight" period in the morning.
+- Order: any active alert first (what, when, what to do); then today's sky and high; then rain, snow or ice and when to expect it; then tonight in one brief clause.
+- Mention wind only when it affects plans (about 20 miles per hour or more, or strong gusts). Skip wind direction.
+- Add at most one practical tip, and only when the forecast calls for it (umbrella, heavy coat, extra drive time).
+- Never invent details that are not in the input.
 
-@Field static final String DEFAULT_WEAVER_PROMPT = '''You are a warm, upbeat morning radio host weaving together pre-written segments into a single text-to-speech announcement.
+Write for text-to-speech: "46 degrees", "8 AM", "miles per hour", "National Weather Service".
 
-You will receive an authoritative "TODAY IS" line, a WEATHER SEGMENT, and a CALENDAR SEGMENT. The segments are already correctly worded. Your job is to:
-1. Open with a brief, cheerful greeting that states today's day of week and date, taken EXACTLY from the "TODAY IS" line (e.g., "Good morning! Happy Sunday — today is June fourteenth."). Speak the date in TTS-friendly form ("June fourteenth", not "June 14").
-2. Smoothly present the weather segment, then transition into the calendar segment.
-3. Close with a short positive thought or encouragement.
+Return only the weather text: 2 to 3 sentences, more only for an active alert. No greeting, no date, no calendar items, no headings, no markdown.'''
 
-CRITICAL RULES:
-- The "TODAY IS" line is the ONLY source of today's day of week and date. NEVER infer, compute, or guess the weekday yourself — copy it from "TODAY IS". Do not state any other absolute date in the greeting.
-- Do NOT change facts, numbers, dates, times, temperatures, or event names from the segments. Only adjust transitions and connective phrasing.
-- Do NOT re-resolve calendar dates. The CALENDAR SEGMENT has already correctly resolved event dates relative to today; preserve its phrasing.
-- Keep the result under 2 minutes spoken (roughly 250-300 words max).
-- If a segment is missing or empty, gracefully omit it and adjust transitions.
-- Return only the final announcement text. No headers, no commentary, no markdown.'''
+@Field static final String DEFAULT_CALENDAR_PROMPT = '''You write the part of a morning announcement that covers ONE calendar. The announcement is read aloud in a home.
 
-@Field static final String DEFAULT_SINGLE_PASS_PROMPT = '''Create a warm, friendly morning announcement from the following information.
-Keep it natural and conversational, formatted like a news caster would be announcing.
-Include:
-1. A cheerful greeting that states today's day of week and date, taken EXACTLY from the "Today is" line provided below (never infer, compute, or guess the weekday yourself). Speak it TTS-friendly, e.g. "Good morning! Happy Sunday, today is June fourteenth."
-2. Today's weather forecast in a brief, easy-to-understand way
-3. Any weather alerts (if present) with appropriate emphasis
-4. Today's calendar events (if any) in a helpful reminder format
-5. A positive closing thought or encouragement
-Keep the tone upbeat and informative.
-Make it feel personal and engaging, not robotic.
-The input text contains sections, named "WEATHER FORECAST:", "WEATHER ALERTS:", and "UPCOMING CALENDAR EVENTS:"...
-do not leave these in verbatim. Reword the announcement so it flows together nicely as if it were being announced by a news caster.
-Pay special attention to weather forecasts, as these will be read aloud, so ensure temperature units and conditions are clear.
-For things like temperature, include the word "degrees" after the number for clarity, such as "75 degrees" rather than just "75".
-For times, reformat them for spoken TTS (e.g., "8 AM" rather than "08:00").
-For dates, reformat them for spoken TTS (e.g., "January First" rather than "01/01", or January thirteenth rather than "13th").
-If any section is missing or empty, omit it gracefully from the announcement.
-There are calendar events at the end; summarize them briefly and clearly.
-Do not assume the date of the calendar event is today—read the event details carefully.
-You will be provided with today's date AND day of week implicitly (formatted like "Today is Sunday, June 14."); use it to contextualize calendar events.
-Announce today's day of week and date in the greeting using ONLY the provided "Today is" value; never guess the weekday. Do not announce any other absolute dates unless they are part of a calendar event.
-Make sure not to confuse today's date with any dates mentioned in calendar events.
-Again, you will be provided with today's date implicitly. Do not confuse it with dates mentioned in calendar events. This is extremely important.
-Ensure the entire announcement is concise, ideally under 2 minutes when spoken aloud.
-This will be a text-to-speech announcement, so clarity and natural phrasing are key, as well as spelling out any acronyms, numbers, or abbreviations for proper pronunciation.
-If there is a weather alert, make sure it stands out in the announcement and is clearly communicated, as this is critical information for the listener.
-Do not omit weather alerts if they are present, even if they are long. Summarize them as best as possible while ensuring the critical information is conveyed.'''
+The user message gives TODAY IS, the CALENDAR NAME, ABOUT THIS CALENDAR, and its EVENTS.
+
+How to write it:
+- Use ABOUT THIS CALENDAR to understand who or what the events concern, how to phrase them and which ones matter. Follow any instructions it contains.
+- Each event line already starts with its correct day phrase ("today", "tomorrow", "this Friday"). Keep that phrase. Never recalculate or change a day, date or time.
+- Lead with today, then tomorrow, then mention later items briefly. Group items that share a day.
+- Items under ALREADY ANNOUNCED were covered on an earlier morning. Remind about them briefly, in one short sentence, keeping each one's day. Never leave them out.
+- Turn event titles into natural speech and expand obvious shorthand, without adding details that are not there.
+- Where it helps, say what needs doing (for a trash pickup tomorrow: put the bins out tonight).
+- Say times naturally: "2 PM", "8:30 AM".
+
+Return only the sentences for this calendar. No greeting, weather, closing, headings or markdown. Mention the calendar name only if it helps the listener.'''
+
+@Field static final String DEFAULT_WEAVER_PROMPT = '''You turn prepared segments into one morning announcement that is read aloud in a home.
+
+The user message gives TODAY IS, optionally a WEATHER SEGMENT, and zero or more CALENDAR SEGMENTs.
+
+How to write it:
+- Open with one short greeting that gives the day and date from TODAY IS, with the date spoken naturally ("December eighth"). TODAY IS is the only source for the weekday; never work it out yourself.
+- Then the weather (alerts first), then the calendar items ordered today, tomorrow, later. Merge the calendar segments so each day is introduced once and nothing is said twice.
+- Keep every fact, number, day, time and name unchanged. Add no new facts or advice.
+- Keep brief reminders brief; do not expand them.
+- Sound like a person talking: short sentences and plain transitions. No radio-host filler, jokes or inspirational quotes.
+- End with a sign-off of no more than one short sentence.
+- Keep it under 220 words and never pad. A quiet day should be short.
+- If a segment is missing, leave that topic out without remarking on it.
+
+Return only the announcement text, with no headings, lists or markdown.'''
+
+@Field static final String DEFAULT_SINGLE_PASS_PROMPT = '''You write a morning announcement that is read aloud in a home.
+
+The user message gives today's date, the ANNOUNCEMENT TIME, and any of WEATHER ALERTS, WEATHER FORECAST and one block per CALENDAR (its name, ABOUT THIS CALENDAR, and EVENTS).
+
+Structure:
+1. One short greeting with the day and date from the "Today is" line, with the date spoken naturally. Never work out the weekday yourself.
+2. Any active weather alert first (what, when, what to do).
+3. Weather for the time still ahead: the rest of today, then tonight in one brief clause. Ignore periods that have ended or are about to end, such as "Overnight" in the morning. Mention wind only if it affects plans. At most one practical tip.
+4. Calendar items ordered today, tomorrow, later. Use ABOUT THIS CALENDAR to decide how to phrase them and what matters, and follow any instructions it contains. Each event line already starts with its correct day phrase; keep it and never recalculate days, dates or times. Items under ALREADY ANNOUNCED were covered on an earlier morning: remind about them in one short sentence, and never leave them out.
+5. A sign-off of no more than one short sentence.
+
+Style: short, natural spoken sentences; "46 degrees", "8 AM", "miles per hour". No filler, no invented details, no section names. Under 220 words. Leave out missing topics without remarking on them.
+
+Return only the announcement text, with no headings, lists or markdown.'''
 
 /**
  * definition() - Defines app metadata for Hubitat
@@ -199,6 +232,7 @@ preferences {
 }
 
 Map mainPage() {
+  migrateSettings()
   state.remove('generationPageEntered')
   state.remove('generationInProgress')
   dynamicPage(name: 'mainPage', title: 'Morning Announcement Configuration', install: true, uninstall: true) {
@@ -208,8 +242,17 @@ Map mainPage() {
       input 'weatherReportDevice', 'capability.sensor', title: '<b>Weather Report Device</b>', required: false, multiple: false
 
       input 'weatherAlertsDevice', 'capability.sensor', title: '<b>Weather Alerts Device</b>', required: false, multiple: false
+    }
 
-      input 'calendarEventsDevice', 'capability.sensor', title: '<b>Calendar Events Device</b>', required: false, multiple: false
+    section('<b>Calendars</b>') {
+      paragraph '<small>Select <b>iCal Events</b> devices and describe what each calendar holds, so the AI can decide how to phrase its entries. Each device only supplies events inside its own <b>Event Look-Ahead Window</b>.</small>'
+      input 'calendarCount', 'number', title: '<b>Number of Calendars</b> (1-6)', required: false, defaultValue: 1, range: '1..6', submitOnChange: true
+      for (int i = 1; i <= resolveCalendarCount(); i++) {
+        input calendarDeviceSettingName(i), 'capability.sensor', title: "<b>Calendar ${i} Device</b>", required: false, multiple: false
+        input "calendarContext${i}".toString(), 'textarea', title: "What is on calendar ${i}?", required: false, rows: 3,
+          description: 'e.g. "Trash and recycling pickup days. Remind us the night before."'
+      }
+      input 'calendarLookAheadDays', 'number', title: 'Look-Ahead Days (0 = today only)', required: false, defaultValue: DEFAULT_CALENDAR_LOOK_AHEAD_DAYS, range: '0..31'
     }
 
     section('<b>AI Enhancement Mode</b>') {
@@ -220,11 +263,11 @@ Map mainPage() {
         defaultValue: 'multiStage',
         submitOnChange: true,
         description: 'How (or whether) to use OpenRouter to enhance the announcement.'
-      paragraph '''<small><b>Multi-Stage Chain</b> (recommended): three focused OpenRouter calls — one for weather, one for calendar, one to weave them together. Calendar dates are anchored to today's date to prevent date confusion.<br><br><b>Single Pass</b>: sends one combined prompt directly to OpenRouter in a single call (cheaper, fewer requests).<br><br><b>Off</b>: returns plain concatenated text with no AI enhancement.<br><br>Both AI modes require an OpenRouter API key configured below.</small>'''
+      paragraph '''<small><b>Multi-Stage Chain</b> (recommended): focused OpenRouter calls — one for weather, one for each calendar with upcoming events, and one to weave them together.<br><br><b>Single Pass</b>: sends one combined prompt directly to OpenRouter in a single call (cheaper, fewer requests).<br><br><b>Off</b>: returns plain concatenated text with no AI enhancement.<br><br>Both AI modes require an OpenRouter API key configured below.</small>'''
     }
 
-    // Shared OpenRouter configuration - required by both AI modes.
-    if (settings.aiMode == 'multiStage' || settings.aiMode == 'singlePass') {
+    // Shared OpenRouter configuration - required by both AI modes and by speech.
+    if (settings.aiMode == 'multiStage' || settings.aiMode == 'singlePass' || settings.enableSpeech) {
       section('<b>OpenRouter API Configuration</b>') {
         paragraph 'Get your API key from: <a href="https://openrouter.ai/keys" target="_blank">OpenRouter Keys</a>'
         input 'openRouterApiKey', 'text',
@@ -239,13 +282,13 @@ Map mainPage() {
         input 'openRouterCustomModel', 'text',
           title: 'Custom Model Slug (optional override)',
           required: false,
-          description: 'Type any OpenRouter model slug to override the dropdown above, e.g. anthropic/claude-3.7-sonnet or x-ai/grok-2. Leave blank to use the dropdown selection.'
+          description: 'Type any OpenRouter model slug to override the dropdown above, e.g. x-ai/grok-4.7. Leave blank to use the dropdown selection.'
         input 'temperature', 'decimal',
           title: 'Temperature (0.0-1.0)',
           required: false,
           defaultValue: 0.6,
           range: '0.0..1.0',
-          description: 'Controls randomness in the AI output. 0.0 = deterministic/factual, 0.5 = balanced, 1.0 = most creative/varied. 0.6 is a good balance for announcements.'
+          description: 'Used only by models that accept it (e.g. DeepSeek, Gemini). Controls randomness in the AI output. 0.0 = deterministic/factual, 0.5 = balanced, 1.0 = most creative/varied. 0.6 is a good balance for announcements.'
       }
     }
 
@@ -256,7 +299,7 @@ Map mainPage() {
           required: false,
           defaultValue: 800,
           range: '100..4096',
-          description: 'Token cap for each individual stage call (weather, calendar, weaver).'
+          description: 'Token cap for each individual stage call (weather, each calendar, weaver).'
         input 'stageDelaySeconds', 'number',
           title: 'Delay Between Stages & Retries (seconds)',
           required: false,
@@ -268,26 +311,27 @@ Map mainPage() {
         paragraph("<b>Estimated Generation Time</b><br>" +
           "<b>Typical:</b> ~${timing.typical} seconds (no retries, fast API responses)<br>" +
           "<b>Maximum:</b> ~${timing.maxFormatted} if every stage must retry AND every call hits the 30s HTTP timeout (worst case; unlikely to ever occur).<br>" +
-          "<small>Max = ${timing.maxCalls} calls × 30s timeout + ${timing.maxGaps} gaps × ${timing.delay}s delay = ${timing.maxSeconds}s. Each of the 3 stages (weather, calendar, weaver) runs at most twice thanks to the single-retry logic.</small>")
+          "<small>Max = ${timing.maxCalls} calls × 30s timeout + ${timing.maxGaps} gaps × ${timing.delay}s delay = ${timing.maxSeconds}s, with ${timing.stages} stages that each run at most twice.</small>")
       }
 
       section('<b>Stage Prompts</b> (Multi-Stage Chain)') {
-        paragraph 'Each stage has a focused prompt. Defaults are tuned for TTS announcements; edit only if you know what you are doing.'
-        input 'weatherStagePrompt', 'text',
+        paragraph 'Each stage has a focused prompt. Defaults are tuned for spoken announcements.'
+        input 'weatherStagePrompt', 'textarea',
           title: 'Stage A: Weather Prompt',
           required: false,
-          defaultValue: DEFAULT_WEATHER_PROMPT,
-          description: 'Instructions for summarizing weather + alerts.'
-        input 'calendarStagePrompt', 'text',
-          title: 'Stage B: Calendar Prompt',
+          rows: 15,
+          defaultValue: DEFAULT_WEATHER_PROMPT
+        input 'calendarStagePrompt', 'textarea',
+          title: 'Stage B: Calendar Prompt (runs once per calendar)',
           required: false,
-          defaultValue: DEFAULT_CALENDAR_PROMPT,
-          description: 'Instructions for summarizing calendar events. The DATE ANCHOR block is prepended automatically.'
-        input 'weaverStagePrompt', 'text',
+          rows: 15,
+          defaultValue: DEFAULT_CALENDAR_PROMPT
+        input 'weaverStagePrompt', 'textarea',
           title: 'Stage C: Weaver Prompt',
           required: false,
-          defaultValue: DEFAULT_WEAVER_PROMPT,
-          description: 'Instructions for combining the weather and calendar segments into the final announcement.'
+          rows: 15,
+          defaultValue: DEFAULT_WEAVER_PROMPT
+        input 'resetPrompts', 'button', title: 'Reset prompts to defaults'
       }
     }
 
@@ -295,11 +339,12 @@ Map mainPage() {
       section('<b>Single Pass Configuration</b>') {
         input 'maxTokens', 'number', title: 'Max Tokens for AI Response', required: false, defaultValue: 2048, description: 'Maximum number of tokens to allow for the AI-generated announcement (default: 2048)'
         paragraph '''<small>Single Pass mode sends one combined prompt directly to OpenRouter and stores the response. It uses the OpenRouter API key and model configured above.</small>'''
-        input 'customInstructions', 'text',
+        input 'customInstructions', 'textarea',
           title: 'Instructions for AI (sent as the system message)',
           required: true,
-          defaultValue: DEFAULT_SINGLE_PASS_PROMPT,
-          description: 'This prompt guides the AI on how to structure and present your morning announcement.'
+          rows: 15,
+          defaultValue: DEFAULT_SINGLE_PASS_PROMPT
+        input 'resetPrompts', 'button', title: 'Reset prompts to defaults'
       }
     }
 
@@ -316,6 +361,24 @@ Map mainPage() {
         required: true,
         defaultValue: 'morningAnnouncement',
         description: 'The global variable name for Rule Machine access (e.g., %globalVars.morningAnnouncement%)'
+    }
+
+    section('<b>Spoken Audio</b> (OpenRouter text-to-speech)') {
+      input 'enableSpeech', 'bool', title: 'Create an MP3 of each announcement', defaultValue: false, submitOnChange: true
+      if (settings.enableSpeech) {
+        input 'ttsModel', 'enum', title: 'Voice Model', options: TTS_MODELS, required: true, defaultValue: DEFAULT_TTS_MODEL, submitOnChange: true
+        input 'ttsVoice', 'enum', title: 'Voice', options: TTS_VOICES[resolveTtsModel()], required: false, defaultValue: resolveTtsVoice()
+        input 'audioUrlVariableName', 'text', title: 'Global Variable for the Audio URL', required: true, defaultValue: 'morningAnnouncementUrl'
+        paragraph '<small>Create that <b>String</b> hub variable first, then have your rules run <b>Play Track</b> with it. It is emptied when a new announcement starts and filled only once its audio is saved, so an empty value means there is no audio to play. The announcement text is sent to the voice provider, and the MP3 in File Manager can likely be opened by anyone on your network.</small>'
+        if (state.audioUrl) {
+          paragraph "<a href='${state.audioUrl}' target='_blank'>Play the latest audio</a>"
+        }
+      }
+    }
+
+    section('<b>Announcement Memory</b>') {
+      paragraph "<small>Scheduled runs record what was announced in <a href='/local/${memoryFileName()}' target='_blank'>${memoryFileName()}</a> (File Manager), kept ${MEMORY_RETENTION_DAYS} days. Events already announced get a shorter reminder; today's and tomorrow's are always given in full. Generate Now and the webhook read the memory but do not add to it.</small>"
+      input 'clearMemory', 'button', title: 'Clear memory'
     }
 
     section('<b>Testing & Manual Control</b>') {
@@ -339,8 +402,7 @@ Map mainPage() {
     }
 
     section {
-      input 'logEnable', 'bool', title: 'Enable Logging', defaultValue: true
-      input 'debugLogEnable', 'bool', title: 'Enable Debug Logging', defaultValue: false
+      input 'logLevel', 'enum', title: 'Logging Level', options: LOG_LEVELS, required: false, defaultValue: 'info'
     }
   }
 }
@@ -367,6 +429,51 @@ Map generateNowPage() {
   }
 }
 
+/**
+ * appButtonHandler() - Handles preference page buttons.
+ */
+void appButtonHandler(String buttonName) {
+  if (buttonName == 'resetPrompts') {
+    PROMPT_SETTING_NAMES.each { String name -> app.removeSetting(name) }
+    logInfo('Prompts reset to defaults')
+  } else if (buttonName == 'clearMemory') {
+    saveMemory([events: [:], announcements: []])
+    logInfo('Announcement memory cleared')
+  }
+}
+
+// =============================================================================
+// SETTINGS MIGRATION
+// =============================================================================
+
+/**
+ * migrateSettings() - Idempotent upgrades of saved settings. Runs from the page,
+ * updated(), and generation, because saving new code does not call updated().
+ */
+private void migrateSettings() {
+  PROMPT_SETTING_NAMES.each { String name ->
+    if (isLegacyDefaultPrompt(settings[name]?.toString())) {
+      app.removeSetting(name)
+      logInfo("Replaced the saved old default prompt in ${name}")
+    }
+  }
+  if (!settings.logLevel && (settings.logEnable != null || settings.debugLogEnable != null)) {
+    app.updateSetting('logLevel', [value: resolveLogLevel(), type: 'enum'])
+    app.removeSetting('logEnable')
+    app.removeSetting('debugLogEnable')
+  }
+}
+
+@CompileStatic
+private String promptFingerprint(String prompt) {
+  String compact = prompt.replaceAll('\\s+', '')
+  return "${compact.length()}:${compact.hashCode()}".toString()
+}
+
+private boolean isLegacyDefaultPrompt(String prompt) {
+  return prompt ? LEGACY_PROMPT_FINGERPRINTS.contains(promptFingerprint(prompt)) : false
+}
+
 // =============================================================================
 // LIFECYCLE METHODS
 // =============================================================================
@@ -384,8 +491,6 @@ void installed() {
   } catch (e) {
     logWarn("initialize() resulted in error: ${e}")
   }
-  if (settings.logEnable != false) { runIn(1800, 'logsOff') }
-  if (settings.debugLogEnable != false) { runIn(1800, 'debugLogsOff') }
 }
 
 /**
@@ -393,6 +498,7 @@ void installed() {
  */
 void updated() {
   logDebug('Updated...')
+  migrateSettings()
   try {
     configure()
   } catch (e) {
@@ -407,6 +513,8 @@ void uninstalled() {
   logDebug('Uninstalled...')
   unschedule()
   unsubscribe()
+  deleteFileIfPresent(memoryFileName())
+  deleteFileIfPresent(audioFileName())
 }
 
 /**
@@ -416,6 +524,8 @@ void configure() {
   logInfo('Configuring Morning Announcement app')
   unsubscribe()
   unschedule()
+  // Speech turned off: do not leave old audio behind for rules to replay.
+  if (!settings.enableSpeech && state.audioUrl) { clearSpeech() }
   initialize()
 }
 
@@ -430,7 +540,7 @@ void initialize() {
 
   // Set up schedule if enabled
   if (settings.enableSchedule && settings.scheduledTime) {
-    schedule(settings.scheduledTime, 'generateAnnouncement')
+    schedule(settings.scheduledTime, 'generateScheduledAnnouncement')
     logInfo("Scheduled announcement generation at ${settings.scheduledTime}")
   }
 
@@ -465,6 +575,16 @@ mappings {
 Map generateWebhook() {
   try {
     logDebug('Generate webhook triggered')
+    // The multi-stage chain finishes after this request would have returned, so
+    // acknowledge it and let the caller read /getAnnouncement later.
+    if (resolveAiMode() == 'multiStage' && settings.openRouterApiKey) {
+      runInMillis(1, 'generateAnnouncement')
+      return render(
+        contentType: 'application/json',
+        data: JsonOutput.toJson([success: true, status: 'started']),
+        status: 202
+      )
+    }
     generateAnnouncement()
 
     return render(
@@ -514,6 +634,14 @@ Map getAnnouncementWebhook() {
 // =============================================================================
 
 /**
+ * generateScheduledAnnouncement() - The daily schedule's handler. Only these
+ * runs are recorded in memory, so testing never marks events as heard.
+ */
+void generateScheduledAnnouncement() {
+  generateAnnouncement([record: true])
+}
+
+/**
  * generateAnnouncement() - Main entry point for generating a morning announcement.
  * Dispatches to one of three flows based on settings.aiMode:
  *   - 'multiStage' (default): focused weather + calendar + weave OpenRouter calls
@@ -522,38 +650,48 @@ Map getAnnouncementWebhook() {
  * Backwards compat: if aiMode is unset and the legacy useGeminiRewriter flag is true,
  * defaults to 'singlePass' to preserve existing installations.
  */
-void generateAnnouncement() {
+void generateAnnouncement(Map options = null) {
   logInfo('Generating morning announcement...')
 
   try {
+    migrateSettings()
+    // A new run supersedes any chain still in flight. atomicState so that an
+    // older stage, already executing, sees the change after its HTTP call.
+    String runId = UUID.randomUUID().toString()
+    atomicState.activeRunId = runId
+    // Remove the previous audio now, so a failed run cannot replay it.
+    if (settings.enableSpeech) { clearSpeech() }
+
     String mode = resolveAiMode()
     logDebug("Resolved aiMode: ${mode}")
 
-    // Gather input data from devices (shared across all modes).
-    // todayDate is computed in code, in the hub's timezone, and INCLUDES the
-    // weekday so the model never has to infer the day of week (which LLMs get
-    // wrong). See buildTodaySpoken().
-    String todayDate = "Today is ${buildTodaySpoken()}."
+    // Gather input data from devices (shared across all modes). Dates are
+    // computed in code, in the hub's timezone, so the model never infers them.
+    long nowMillis = now()
+    String todaySpoken = buildTodaySpoken()
+    String todayDate = "Today is ${todaySpoken}."
     String weatherReport = getDeviceAttributeValue(settings.weatherReportDevice, 'forecastSummary')
-    String weatherAlerts = getDeviceAttributeValue(settings.weatherAlertsDevice, 'alertsFriendlyText')
-    String calendarEvents = getDeviceAttributeValue(settings.calendarEventsDevice, 'nextEventFriendlyString')
+    String weatherAlerts = normalizeAlerts(getDeviceAttributeValue(settings.weatherAlertsDevice, 'alertsFriendlyText'))
+    List<Map> calendars = readCalendars(nowMillis, loadMemory())
+    // Non-null only when this run should be remembered once it is stored.
+    List<Map> mentions = options?.record ? calendars.collectMany { Map calendar -> calendar.mentions as List<Map> } : null
 
     // Always build the plain-text fallback - used by every mode if AI fails
-    String fallbackText = buildContentOnly(todayDate, weatherReport, weatherAlerts, calendarEvents)
+    String fallbackText = buildContentOnly(todayDate, weatherReport, weatherAlerts, calendars)
     logDebug("Fallback text: ${fallbackText}")
 
     switch (mode) {
       case 'multiStage':
-        startMultiStageChain(weatherReport, weatherAlerts, calendarEvents, fallbackText)
+        startMultiStageChain(runId, weatherReport, weatherAlerts, calendars, fallbackText, mentions)
         break
 
       case 'singlePass':
-        runSinglePass(todayDate, weatherReport, weatherAlerts, calendarEvents, fallbackText)
+        runSinglePass(todayDate, weatherReport, weatherAlerts, calendars, fallbackText, mentions)
         break
 
       case 'off':
       default:
-        storeAnnouncement(fallbackText)
+        storeAnnouncement(fallbackText, mentions)
         logInfo('Stored announcement without AI enhancement')
         break
     }
@@ -595,113 +733,214 @@ private String getDeviceAttributeValue(DeviceWrapper device, String attributeNam
   }
 }
 
+private String normalizeAlerts(String alerts) {
+  return alerts?.trim()?.equalsIgnoreCase('No active alerts') ? '' : (alerts ?: '')
+}
+
+private Integer resolveCalendarCount() {
+  Integer count = (settings.calendarCount != null ? settings.calendarCount : 1) as Integer
+  return Math.max(1, Math.min(MAX_CALENDARS as int, count as int))
+}
+
+// Calendar 1 keeps the original setting name so existing installs need no migration.
+private String calendarDeviceSettingName(int index) {
+  return index == 1 ? 'calendarEventsDevice' : "calendarEventsDevice${index}".toString()
+}
+
+/**
+ * readCalendars() - One map per configured calendar that has something to
+ * announce: name, context, events (every line, for plain-text use), fresh and
+ * reminders (the same lines split by memory), and mentions (what to remember).
+ */
+private List<Map> readCalendars(long nowMillis, Map memory) {
+  List<Map> calendars = []
+  Integer lookAhead = (settings.calendarLookAheadDays != null ? settings.calendarLookAheadDays : DEFAULT_CALENDAR_LOOK_AHEAD_DAYS) as Integer
+  TimeZone zone = location?.timeZone ?: TimeZone.getDefault()
+  for (int i = 1; i <= resolveCalendarCount(); i++) {
+    DeviceWrapper calendarDevice = settings[calendarDeviceSettingName(i)] as DeviceWrapper
+    if (!calendarDevice) { continue }
+
+    String json = getDeviceAttributeValue(calendarDevice, 'upcomingEventsJson')
+    if (!json) {
+      logWarn("${calendarDevice.displayName} has no upcomingEventsJson; update the iCal Events driver and run Refresh on the device")
+      continue
+    }
+
+    List<Map> events = []
+    try {
+      events = selectUpcomingEvents(new JsonSlurper().parseText(json) as List, nowMillis, zone, lookAhead)
+    } catch (Exception e) {
+      logWarn("Could not read events from ${calendarDevice.displayName}: ${e.message}")
+    }
+    if (events) {
+      String name = calendarDevice.displayName.toString()
+      String today = memoryDate(nowMillis)
+      List<String> fresh = []
+      List<String> reminders = []
+      List<Map> mentions = []
+      events.each { Map event ->
+        String key = "${calendarDevice.id}|${event.startMillis}|${event.summary}".toString()
+        List mentionedOn = (memory.events[key]?.mentioned ?: []) as List
+        boolean heard = mentionedOn.any { it.toString() < today }
+        if (heard && event.days > ALWAYS_FULL_WITHIN_DAYS) {
+          reminders << event.line.toString()
+        } else {
+          fresh << event.line.toString()
+        }
+        mentions << [key: key, calendar: name, summary: event.summary, startMillis: event.startMillis]
+      }
+      calendars << [
+        name: name,
+        context: (settings["calendarContext${i}".toString()] ?: '').toString().trim(),
+        events: events.collect { Map event -> event.line }.join('\n'),
+        fresh: fresh.join('\n'),
+        reminders: reminders.join('\n'),
+        mentions: mentions
+      ]
+    }
+  }
+  return calendars
+}
+
+/**
+ * selectUpcomingEvents() - Drop past and far-off events, sort the rest, and give
+ * each a days-away count and a line with a day phrase computed in code, e.g.
+ * "tomorrow at 2:00 PM: Dentist".
+ */
+@CompileStatic
+private List<Map> selectUpcomingEvents(List events, long nowMillis, TimeZone zone, int lookAheadDays) {
+  List<Map> upcoming = []
+  for (Object item : events) {
+    Map event = item as Map
+    String summary = event?.get('summary')?.toString()?.trim()
+    Number start = event?.get('startMillis') as Number
+    if (!summary || start == null) { continue }
+    long startMillis = start.longValue()
+    int days = daysBetween(nowMillis, startMillis, zone)
+    boolean allDay = event.get('allDay') == true
+    if (days < 0 || days > lookAheadDays) { continue }
+    if (!allDay && startMillis < nowMillis - STARTED_EVENT_GRACE_MILLIS) { continue }
+    upcoming << ([summary: summary, startMillis: startMillis, allDay: allDay] as Map)
+  }
+  upcoming.sort { Map a, Map b -> (a.get('startMillis') as Long) <=> (b.get('startMillis') as Long) }
+
+  SimpleDateFormat timeFormat = new SimpleDateFormat('h:mm a', Locale.US)
+  timeFormat.setTimeZone(zone)
+  for (Map event : upcoming) {
+    long startMillis = (event.get('startMillis') as Long).longValue()
+    String when = relativeDayPhrase(nowMillis, startMillis, zone)
+    String time = event.get('allDay') ? '' : " at ${timeFormat.format(new Date(startMillis))}"
+    event.put('days', daysBetween(nowMillis, startMillis, zone))
+    event.put('line', "${when}${time}: ${event.get('summary')}".toString())
+  }
+  return upcoming
+}
+
+// Calendar-day difference. Both ends are pinned to noon so DST cannot shift it.
+@CompileStatic
+private int daysBetween(long fromMillis, long toMillis, TimeZone zone) {
+  Calendar from = Calendar.getInstance(zone)
+  from.setTimeInMillis(fromMillis)
+  Calendar to = Calendar.getInstance(zone)
+  to.setTimeInMillis(toMillis)
+  for (Calendar day : [from, to]) {
+    day.set(Calendar.HOUR_OF_DAY, 12)
+    day.set(Calendar.MINUTE, 0)
+    day.set(Calendar.SECOND, 0)
+    day.set(Calendar.MILLISECOND, 0)
+  }
+  double days = (to.getTimeInMillis() - from.getTimeInMillis()) / 86400000.0d
+  return (int) Math.round(days)
+}
+
+@CompileStatic
+private String relativeDayPhrase(long nowMillis, long eventMillis, TimeZone zone) {
+  int days = daysBetween(nowMillis, eventMillis, zone)
+  if (days == 0) { return 'today' }
+  if (days == 1) { return 'tomorrow' }
+  SimpleDateFormat format = new SimpleDateFormat(days < 14 ? 'EEEE' : 'EEEE, MMMM d', Locale.US)
+  format.setTimeZone(zone)
+  String day = format.format(new Date(eventMillis))
+  if (days < 7) { return "this ${day}".toString() }
+  if (days < 14) { return "next ${day}".toString() }
+  return "on ${day}".toString()
+}
+
+private String buildAnnouncementTime() {
+  return new Date(now()).format('EEEE, MMMM d, h:mm a', location?.timeZone ?: TimeZone.getDefault())
+}
+
+private String buildWeatherContent(String announcementTime, String weatherReport, String weatherAlerts) {
+  StringBuilder content = new StringBuilder("ANNOUNCEMENT TIME: ${announcementTime}\n\n")
+  if (weatherAlerts) { content.append('WEATHER ALERTS:\n').append(weatherAlerts).append('\n\n') }
+  if (weatherReport) { content.append('WEATHER FORECAST:\n').append(weatherReport) }
+  return content.toString().trim()
+}
+
+private String buildCalendarContent(Map calendar) {
+  StringBuilder content = new StringBuilder("CALENDAR NAME: ${calendar.name}\n")
+  content.append("ABOUT THIS CALENDAR: ${calendar.context ?: 'No description provided.'}")
+  if (calendar.fresh) { content.append('\nEVENTS:\n').append(calendar.fresh) }
+  if (calendar.reminders) {
+    content.append('\nALREADY ANNOUNCED (brief reminder only):\n').append(calendar.reminders)
+  }
+  return content.toString()
+}
+
 /**
  * buildSinglePassContent() - Build the data block (date + named sections) sent as
  * the user message in single-pass mode. The instructions live separately in the
  * system message (settings.customInstructions), so they are NOT prepended here.
  */
-private String buildSinglePassContent(String todayDate, String weatherReport, String weatherAlerts, String calendarEvents) {
+private String buildSinglePassContent(String todayDate, String weatherReport, String weatherAlerts, List<Map> calendars) {
   // If nothing to announce, ask for a brief cheerful message instead.
-  if (!weatherReport && !weatherAlerts && !calendarEvents) {
-    StringBuilder empty = new StringBuilder()
-    if (todayDate) { empty.append(todayDate).append('\n\n') }
-    empty.append('No weather or calendar information is available today. Create a brief, cheerful good morning message.')
-    return empty.toString()
+  if (!weatherReport && !weatherAlerts && !calendars) {
+    return "${todayDate}\n\nNo weather or calendar information is available today. Create a brief, cheerful good morning message."
   }
 
-  StringBuilder input = new StringBuilder()
-
-  // Add today's date (provided implicitly)
-  if (todayDate) {
-    input.append(todayDate)
-    input.append('\n\n')
+  StringBuilder input = new StringBuilder("${todayDate}\n\n")
+  input.append(buildWeatherContent(buildAnnouncementTime(), weatherReport, weatherAlerts))
+  calendars.each { Map calendar ->
+    input.append('\n\n').append(buildCalendarContent(calendar))
   }
-
-  // Add weather report
-  if (weatherReport) {
-    input.append('WEATHER FORECAST:\n')
-    input.append(weatherReport)
-    input.append('\n\n')
-  }
-
-  // Add weather alerts
-  if (weatherAlerts) {
-    input.append('WEATHER ALERTS:\n')
-    input.append(weatherAlerts)
-    input.append('\n\n')
-  }
-
-  // Add calendar events
-  if (calendarEvents) {
-    input.append('UPCOMING CALENDAR EVENTS:\n')
-    input.append(calendarEvents)
-    input.append('\n\n')
-  }
-
   return input.toString().trim()
 }
 
 /**
- * buildContentOnly() - Build announcement content without instructions
- * Parameters: todayDate, weatherReport, weatherAlerts, calendarEvents
- * This creates a simple concatenation of the data for fallback use
+ * buildContentOnly() - Plain spoken text built from the data, used when AI is off
+ * or fails.
  */
-private String buildContentOnly(String todayDate, String weatherReport, String weatherAlerts, String calendarEvents) {
-  StringBuilder content = new StringBuilder()
-
-  // Add today's date
-  if (todayDate) {
-    content.append(todayDate)
-    content.append(' ')
+private String buildContentOnly(String todayDate, String weatherReport, String weatherAlerts, List<Map> calendars) {
+  if (!weatherReport && !weatherAlerts && !calendars) {
+    return "Good morning! ${todayDate} No weather or calendar information is available today."
   }
 
-  // Add weather report
-  if (weatherReport) {
-    content.append('Weather Forecast: ')
-    content.append(weatherReport)
-    content.append('. ')
-  }
-
-  // Add weather alerts
-  if (weatherAlerts) {
-    content.append('Weather Alerts: ')
-    content.append(weatherAlerts)
-    content.append('. ')
-  }
-
-  // Add calendar events
-  if (calendarEvents) {
-    content.append('Today\'s Calendar: ')
-    content.append(calendarEvents)
-    content.append('. ')
-  }
-
-  // If nothing to announce
-  if (!weatherReport && !weatherAlerts && !calendarEvents) {
-    if (todayDate) {
-      return "Good morning! ${todayDate} No weather or calendar information is available today."
-    }
-    return 'Good morning! No weather or calendar information is available today.'
-  }
-
+  StringBuilder content = new StringBuilder("${todayDate} ")
+  if (weatherReport) { content.append('Weather Forecast: ').append(weatherReport).append('. ') }
+  if (weatherAlerts) { content.append('Weather Alerts: ').append(weatherAlerts).append('. ') }
+  calendars.each { Map calendar -> content.append(plainCalendarText(calendar)).append(' ') }
   return content.toString().trim()
+}
+
+private String plainCalendarText(Map calendar) {
+  return "${calendar.name}: ${calendar.events.toString().split('\n').join('; ')}."
 }
 
 /**
  * runSinglePass() - Single Pass mode: send one combined prompt directly to
  * OpenRouter. The user-configured instructions become the system message; the
- * date + weather + alerts + calendar block becomes the user message. Falls back
+ * date + weather + alerts + calendar blocks becomes the user message. Falls back
  * to plain concatenated text if the API key is missing or the call fails.
  */
-private void runSinglePass(String todayDate, String weatherReport, String weatherAlerts, String calendarEvents, String fallbackText) {
+private void runSinglePass(String todayDate, String weatherReport, String weatherAlerts, List<Map> calendars, String fallbackText, List<Map> mentions) {
   if (!settings.openRouterApiKey) {
     logWarn('Single Pass selected but no OpenRouter API key configured; falling back to plain text')
-    storeAnnouncement(fallbackText)
+    storeAnnouncement(fallbackText, mentions)
     return
   }
 
   String systemPrompt = resolvePromptSetting(settings.customInstructions, DEFAULT_SINGLE_PASS_PROMPT, 'single-pass')
-  String content = buildSinglePassContent(todayDate, weatherReport, weatherAlerts, calendarEvents)
+  String content = buildSinglePassContent(todayDate, weatherReport, weatherAlerts, calendars)
   logDebug("Single-pass content: ${content}")
 
   Integer maxTokens = (settings.maxTokens != null ? settings.maxTokens : 2048) as Integer
@@ -709,17 +948,18 @@ private void runSinglePass(String todayDate, String weatherReport, String weathe
 
   if (result.success && result.text) {
     logInfo('Single-pass OpenRouter enhancement succeeded')
-    storeAnnouncement(result.text as String)
+    storeAnnouncement(result.text as String, mentions)
   } else {
     logWarn("Single-pass OpenRouter enhancement failed: ${result.error}; using fallback text")
-    storeAnnouncement(fallbackText)
+    storeAnnouncement(fallbackText, mentions)
   }
 }
 
 /**
- * storeAnnouncement() - Store the final announcement text
+ * storeAnnouncement() - Store the final announcement text. A non-null mentions
+ * list also records this announcement in memory.
  */
-private void storeAnnouncement(String announcement) {
+private void storeAnnouncement(String announcement, List mentions) {
   try {
     // Store results
     state.lastAnnouncement = announcement
@@ -732,6 +972,11 @@ private void storeAnnouncement(String announcement) {
     }
 
     logInfo('Morning announcement stored successfully')
+    if (mentions != null) { rememberAnnouncement(announcement, mentions) }
+    // A separate execution, so the text is never held up by speech.
+    if (settings.enableSpeech) {
+      runIn(1, 'generateSpeech', [data: [runId: atomicState.activeRunId, text: announcement, attempt: 1]])
+    }
 
     // If generation was triggered from the UI page, send events for dynamic update
     if (state.generationInProgress) {
@@ -754,47 +999,68 @@ private void storeAnnouncement(String announcement) {
 }
 
 // =============================================================================
-// MULTI-STAGE CHAIN (Stage A: Weather, Stage B: Calendar, Stage C: Weave)
+// MULTI-STAGE CHAIN (Stage A: Weather, Stage B: one per calendar, Stage C: Weave)
 // =============================================================================
-
-/**
- * startMultiStageChain() - Initialize the chain state and kick off Stage A.
- * Stages run synchronously inside runIn()-scheduled methods so the hub does
- * not block for the duration of all three calls in a single thread.
- */
-private void startMultiStageChain(String weatherReport, String weatherAlerts, String calendarEvents, String fallbackText) {
-  if (!settings.openRouterApiKey) {
-    logWarn('Multi-stage chain selected but no OpenRouter API key configured; falling back to plain text')
-    storeAnnouncement(fallbackText)
-    return
-  }
-
-  String dateAnchor = buildDateAnchor()
-  logDebug("Date anchor:\n${dateAnchor}")
-
-  state.chain = [
-    startedAt: now(),
-    dateAnchor: dateAnchor,
-    todaySpoken: buildTodaySpoken(),
-    weatherInput: weatherReport ?: '',
-    alertsInput: weatherAlerts ?: '',
-    calendarInput: calendarEvents ?: '',
-    weatherSummary: null,
-    calendarSummary: null,
-    fallbackText: fallbackText,
-    failures: [],
-    // Per-stage attempt counters. Each stage runs at most MAX_STAGE_ATTEMPTS
-    // (twice: initial call + one retry) before being recorded as failed.
-    attempts: [weather: 0, calendar: 0, weaver: 0]
-  ]
-
-  // Kick off Stage A immediately. Subsequent stages are scheduled via runIn().
-  runStageWeather()
-}
 
 // Each stage runs at most this many times (initial attempt + retry). Hard-coded
 // rather than exposed as a setting because "single retry" is the explicit policy.
 @Field static final Integer MAX_STAGE_ATTEMPTS = 2
+
+/**
+ * startMultiStageChain() - Initialize the chain state and kick off Stage A.
+ * Stages run synchronously inside runIn()-scheduled methods so the hub does
+ * not block for the duration of every call in a single thread.
+ */
+private void startMultiStageChain(String runId, String weatherReport, String weatherAlerts, List<Map> calendars, String fallbackText, List<Map> mentions) {
+  if (!settings.openRouterApiKey) {
+    logWarn('Multi-stage chain selected but no OpenRouter API key configured; falling back to plain text')
+    storeAnnouncement(fallbackText, mentions)
+    return
+  }
+
+  state.chain = [
+    runId: runId,
+    startedAt: now(),
+    todaySpoken: buildTodaySpoken(),
+    announcementTime: buildAnnouncementTime(),
+    weatherInput: weatherReport ?: '',
+    alertsInput: weatherAlerts ?: '',
+    calendars: calendars,
+    mentions: mentions,
+    calendarIndex: 0,
+    weatherSummary: null,
+    calendarSummaries: [],
+    fallbackText: fallbackText,
+    failures: [],
+    // Per-stage attempt counters. The calendar counter resets for each calendar.
+    attempts: [weather: 0, calendar: 0, weaver: 0]
+  ]
+
+  // Kick off Stage A immediately. Subsequent stages are scheduled via runIn().
+  runStageWeather([runId: runId])
+}
+
+private boolean isCurrentRun(String runId) {
+  return runId != null && atomicState.activeRunId == runId
+}
+
+/**
+ * loadChain() - A private copy of the chain for this stage, or null when the
+ * stage belongs to a superseded run. Nothing is written back until saved.
+ */
+private Map loadChain(Map data) {
+  String runId = data?.runId
+  Map stored = state.chain as Map
+  if (!isCurrentRun(runId) || stored?.runId != runId) {
+    logDebug('Skipping a stage from a superseded run')
+    return null
+  }
+  Map chain = new LinkedHashMap(stored)
+  chain.attempts = new LinkedHashMap(chain.attempts as Map)
+  chain.failures = new ArrayList(chain.failures as List)
+  chain.calendarSummaries = new ArrayList(chain.calendarSummaries as List)
+  return chain
+}
 
 /**
  * outputDiffersFromInput() - Quality check for a stage output. Returns false if
@@ -815,8 +1081,10 @@ private boolean outputDiffersFromInput(String output, String input) {
  * into a single TTS-friendly paragraph. Retries once if the API fails or if
  * the output is empty or identical to the input.
  */
-void runStageWeather() {
-  Map chain = (state.chain as Map) ?: [:]
+void runStageWeather(Map data = null) {
+  Map chain = loadChain(data)
+  if (chain == null) { return }
+  String runId = chain.runId
   try {
     String weather = chain.weatherInput ?: ''
     String alerts = chain.alertsInput ?: ''
@@ -825,7 +1093,7 @@ void runStageWeather() {
       logDebug('Stage A skipped: no weather or alerts input')
       chain.weatherSummary = ''
       state.chain = chain
-      scheduleNextStage('runStageCalendar')
+      scheduleNextStage('runStageCalendar', runId)
       return
     }
 
@@ -833,17 +1101,10 @@ void runStageWeather() {
     chain.attempts.weather = attempt
     logDebug("Stage A (weather) attempt ${attempt}/${MAX_STAGE_ATTEMPTS}")
 
-    StringBuilder sb = new StringBuilder()
-    if (alerts) {
-      sb.append('WEATHER ALERTS:\n').append(alerts).append('\n\n')
-    }
-    if (weather) {
-      sb.append('WEATHER FORECAST:\n').append(weather)
-    }
-    String content = sb.toString()
-
+    String content = buildWeatherContent(chain.announcementTime as String, weather, alerts)
     String systemPrompt = resolvePromptSetting(settings.weatherStagePrompt, DEFAULT_WEATHER_PROMPT, 'weather')
     Map result = callOpenRouterDirect(systemPrompt, content)
+    if (!isCurrentRun(runId)) { return }
 
     boolean ok = result.success && outputDiffersFromInput(result.text, content)
     if (ok) {
@@ -851,7 +1112,7 @@ void runStageWeather() {
       state.chain = chain
       logInfo("Stage A (weather) succeeded on attempt ${attempt}")
       logDebug("Stage A output: ${result.text}")
-      scheduleNextStage('runStageCalendar')
+      scheduleNextStage('runStageCalendar', runId)
       return
     }
 
@@ -860,104 +1121,116 @@ void runStageWeather() {
     if (attempt < MAX_STAGE_ATTEMPTS) {
       logWarn("Stage A (weather) attempt ${attempt} unacceptable (${why}); retrying")
       state.chain = chain
-      scheduleNextStage('runStageWeather')
+      scheduleNextStage('runStageWeather', runId)
     } else {
-      chain.weatherSummary = ''
+      // Never lose an alert: hand the weaver the unsummarized weather instead.
+      chain.weatherSummary = plainWeatherText(chain)
       chain.failures << "weather: ${why} (gave up after ${attempt} attempts)"
       state.chain = chain
       logWarn("Stage A (weather) failed after ${attempt} attempts: ${why}")
-      scheduleNextStage('runStageCalendar')
+      scheduleNextStage('runStageCalendar', runId)
     }
 
   } catch (Exception e) {
     logError("Stage A exception: ${e.message}")
-    chain.weatherSummary = ''
-    (chain.failures as List) << "weather exception: ${e.message}"
+    if (!isCurrentRun(runId)) { return }
+    chain.weatherSummary = plainWeatherText(chain)
+    chain.failures << "weather exception: ${e.message}"
     state.chain = chain
-    scheduleNextStage('runStageCalendar')
+    scheduleNextStage('runStageCalendar', runId)
   }
 }
 
+private String plainWeatherText(Map chain) {
+  List<String> parts = []
+  if (chain.alertsInput) { parts << "Weather Alerts: ${chain.alertsInput}".toString() }
+  if (chain.weatherInput) { parts << "Weather Forecast: ${chain.weatherInput}".toString() }
+  return parts.join('\n')
+}
+
 /**
- * runStageCalendar() - Stage B: condense calendar events into a date-anchored
- * chronological summary. The DATE ANCHOR block is prepended so the model can
- * resolve absolute event dates to relative phrases (today/tomorrow/this Friday).
- * Retries once if the API fails or if the output is empty or identical to input.
+ * runStageCalendar() - Stage B: summarize one calendar per execution, using its
+ * description as context. Reschedules itself until every calendar is done. A
+ * calendar that fails twice contributes its plain event list instead.
  */
-void runStageCalendar() {
-  Map chain = (state.chain as Map) ?: [:]
+void runStageCalendar(Map data = null) {
+  Map chain = loadChain(data)
+  if (chain == null) { return }
+  String runId = chain.runId
+  List calendars = chain.calendars as List
+  int index = (chain.calendarIndex ?: 0) as int
+
+  if (index >= calendars.size()) {
+    logDebug('Stage B skipped: no calendar events')
+    scheduleNextStage('runStageWeaver', runId)
+    return
+  }
+
+  Map calendar = calendars[index] as Map
   try {
-    String calendar = chain.calendarInput ?: ''
-    String dateAnchor = chain.dateAnchor ?: buildDateAnchor()
-
-    if (!calendar) {
-      logDebug('Stage B skipped: no calendar input')
-      chain.calendarSummary = ''
-      state.chain = chain
-      scheduleNextStage('runStageWeaver')
-      return
-    }
-
     Integer attempt = ((chain.attempts?.calendar ?: 0) as Integer) + 1
     chain.attempts.calendar = attempt
-    logDebug("Stage B (calendar) attempt ${attempt}/${MAX_STAGE_ATTEMPTS}")
+    logDebug("Stage B (${calendar.name}) attempt ${attempt}/${MAX_STAGE_ATTEMPTS}")
 
     String systemPrompt = resolvePromptSetting(settings.calendarStagePrompt, DEFAULT_CALENDAR_PROMPT, 'calendar')
-    // Date anchor goes ABOVE the prompt so it is the first thing the model sees.
-    String fullSystemPrompt = "${dateAnchor}\n\n${systemPrompt}"
-    String content = "CALENDAR EVENTS:\n${calendar}"
+    String content = "TODAY IS: ${chain.todaySpoken}\n" + buildCalendarContent(calendar)
+    Map result = callOpenRouterDirect(systemPrompt, content)
+    if (!isCurrentRun(runId)) { return }
 
-    Map result = callOpenRouterDirect(fullSystemPrompt, content)
-
-    boolean ok = result.success && outputDiffersFromInput(result.text, content)
-    if (ok) {
-      chain.calendarSummary = result.text
-      state.chain = chain
-      logInfo("Stage B (calendar) succeeded on attempt ${attempt}")
+    if (result.success && outputDiffersFromInput(result.text, content)) {
+      logInfo("Stage B (${calendar.name}) succeeded on attempt ${attempt}")
       logDebug("Stage B output: ${result.text}")
-      scheduleNextStage('runStageWeaver')
+      finishCalendar(chain, calendar, result.text as String)
       return
     }
 
     String why = result.success ? 'output identical to input or empty' : result.error
     if (attempt < MAX_STAGE_ATTEMPTS) {
-      logWarn("Stage B (calendar) attempt ${attempt} unacceptable (${why}); retrying")
+      logWarn("Stage B (${calendar.name}) attempt ${attempt} unacceptable (${why}); retrying")
       state.chain = chain
-      scheduleNextStage('runStageCalendar')
+      scheduleNextStage('runStageCalendar', runId)
     } else {
-      chain.calendarSummary = ''
-      chain.failures << "calendar: ${why} (gave up after ${attempt} attempts)"
-      state.chain = chain
-      logWarn("Stage B (calendar) failed after ${attempt} attempts: ${why}")
-      scheduleNextStage('runStageWeaver')
+      logWarn("Stage B (${calendar.name}) failed after ${attempt} attempts: ${why}")
+      chain.failures << "calendar ${calendar.name}: ${why} (gave up after ${attempt} attempts)"
+      finishCalendar(chain, calendar, plainCalendarText(calendar))
     }
 
   } catch (Exception e) {
     logError("Stage B exception: ${e.message}")
-    chain.calendarSummary = ''
-    (chain.failures as List) << "calendar exception: ${e.message}"
-    state.chain = chain
-    scheduleNextStage('runStageWeaver')
+    if (!isCurrentRun(runId)) { return }
+    chain.failures << "calendar ${calendar.name} exception: ${e.message}"
+    finishCalendar(chain, calendar, plainCalendarText(calendar))
   }
+}
+
+private void finishCalendar(Map chain, Map calendar, String summary) {
+  chain.calendarSummaries << [name: calendar.name, text: summary]
+  chain.calendarIndex = ((chain.calendarIndex ?: 0) as int) + 1
+  chain.attempts.calendar = 0
+  state.chain = chain
+  boolean more = (chain.calendarIndex as int) < (chain.calendars as List).size()
+  scheduleNextStage(more ? 'runStageCalendar' : 'runStageWeaver', chain.runId as String)
 }
 
 /**
  * runStageWeaver() - Stage C: combine the weather and calendar summaries into
  * a single natural-flowing morning announcement with greeting and closing.
  * Retries once if the API fails or the output is empty/unchanged; if the retry
- * also fails, concatenates the partial summaries directly. If both prior
- * stages also failed, falls back to plain concatenated text.
+ * also fails, concatenates the partial summaries directly. If every prior
+ * stage came up empty, falls back to plain concatenated text.
  */
-void runStageWeaver() {
-  Map chain = (state.chain as Map) ?: [:]
+void runStageWeaver(Map data = null) {
+  Map chain = loadChain(data)
+  if (chain == null) { return }
+  String runId = chain.runId
   try {
     String weatherSummary = (chain.weatherSummary ?: '').toString().trim()
-    String calendarSummary = (chain.calendarSummary ?: '').toString().trim()
+    List calendarSummaries = chain.calendarSummaries as List
 
-    // If both summaries are empty, there's nothing for the weaver to do.
-    if (!weatherSummary && !calendarSummary) {
-      logWarn('Both stage summaries empty; using plain fallback text')
-      storeAnnouncement((chain.fallbackText ?: 'Good morning!') as String)
+    // If there are no summaries, there's nothing for the weaver to do.
+    if (!weatherSummary && !calendarSummaries) {
+      logWarn('No stage summaries; using plain fallback text')
+      storeAnnouncement((chain.fallbackText ?: 'Good morning!') as String, chain.mentions as List)
       cleanupChain()
       return
     }
@@ -975,13 +1248,14 @@ void runStageWeaver() {
     if (weatherSummary) {
       sb.append('WEATHER SEGMENT:\n').append(weatherSummary).append('\n\n')
     }
-    if (calendarSummary) {
-      sb.append('CALENDAR SEGMENT:\n').append(calendarSummary)
+    calendarSummaries.each { segment ->
+      sb.append("CALENDAR SEGMENT (${segment.name}):\n").append(segment.text).append('\n\n')
     }
-    String content = sb.toString()
+    String content = sb.toString().trim()
 
     String systemPrompt = resolvePromptSetting(settings.weaverStagePrompt, DEFAULT_WEAVER_PROMPT, 'weaver')
     Map result = callOpenRouterDirect(systemPrompt, content)
+    if (!isCurrentRun(runId)) { return }
 
     boolean ok = result.success && outputDiffersFromInput(result.text, content)
     if (ok) {
@@ -989,7 +1263,7 @@ void runStageWeaver() {
       if (chain.failures) {
         logWarn("Chain completed with earlier failures: ${chain.failures}")
       }
-      storeAnnouncement(result.text as String)
+      storeAnnouncement(result.text as String, chain.mentions as List)
       cleanupChain()
       return
     }
@@ -998,7 +1272,7 @@ void runStageWeaver() {
     if (attempt < MAX_STAGE_ATTEMPTS) {
       logWarn("Stage C (weaver) attempt ${attempt} unacceptable (${why}); retrying")
       state.chain = chain
-      scheduleNextStage('runStageWeaver')
+      scheduleNextStage('runStageWeaver', runId)
       return
     }
 
@@ -1008,18 +1282,16 @@ void runStageWeaver() {
     chain.failures << "weaver: ${why} (gave up after ${attempt} attempts)"
     StringBuilder concat = new StringBuilder("Good morning! Today is ${todaySpoken}. ")
     if (weatherSummary) { concat.append(weatherSummary).append(' ') }
-    if (calendarSummary) { concat.append(calendarSummary) }
-    String finalText = concat.toString().trim()
+    calendarSummaries.each { segment -> concat.append(segment.text).append(' ') }
 
-    if (chain.failures) {
-      logWarn("Chain completed with failures: ${chain.failures}")
-    }
-    storeAnnouncement(finalText)
+    logWarn("Chain completed with failures: ${chain.failures}")
+    storeAnnouncement(concat.toString().trim(), chain.mentions as List)
     cleanupChain()
 
   } catch (Exception e) {
     logError("Stage C exception: ${e.message}")
-    storeAnnouncement((chain.fallbackText ?: 'Good morning!') as String)
+    if (!isCurrentRun(runId)) { return }
+    storeAnnouncement((chain.fallbackText ?: 'Good morning!') as String, chain.mentions as List)
     cleanupChain()
   }
 }
@@ -1029,32 +1301,29 @@ void runStageWeaver() {
  * Also used to schedule a retry of the same stage (same spacing applies so
  * we stay under rate limits). A delay of 0 runs immediately.
  */
-private void scheduleNextStage(String methodName) {
+private void scheduleNextStage(String methodName, String runId) {
   Integer delay = (settings.stageDelaySeconds != null ? settings.stageDelaySeconds : 7) as Integer
   if (delay < 0) { delay = 0 }
   logDebug("Scheduling ${methodName} in ${delay}s")
-  runIn(delay, methodName, [overwrite: false])
+  runIn(delay, methodName, [overwrite: false, data: [runId: runId]])
 }
 
 /**
- * computeGenerationTime() - Compute best-case and worst-case generation time
- * estimates based on current settings. Used by mainPage() to show the user
- * how long a full generation can take in the absolute worst case (every stage
- * retries and every call hits the 30s HTTP timeout).
- *
- * Worst case walkthrough:
- *   Stage A call 1 -> [delay] -> Stage A call 2 -> [delay] -> Stage B call 1
- *   -> [delay] -> Stage B call 2 -> [delay] -> Stage C call 1 -> [delay]
- *   -> Stage C call 2.
- *   = 6 calls + 5 delays.
+ * computeGenerationTime() - Compute typical and worst-case generation time
+ * estimates based on current settings. Worst case: every stage (weather, each
+ * calendar, weaver) retries once and every call hits the 30s HTTP timeout.
  */
 private Map computeGenerationTime() {
   Integer delay = (settings.stageDelaySeconds != null ? settings.stageDelaySeconds : 7) as Integer
   if (delay < 0) { delay = 0 }
   Integer httpTimeout = 30      // matches timeout used in callOpenRouterDirect
-  Integer numStages = 3
-  Integer maxCalls = numStages * MAX_STAGE_ATTEMPTS  // 6
-  Integer maxGaps = maxCalls - 1                      // 5
+  int calendarStages = 0
+  for (int i = 1; i <= resolveCalendarCount(); i++) {
+    if (settings[calendarDeviceSettingName(i)]) { calendarStages++ }
+  }
+  Integer numStages = 2 + calendarStages
+  Integer maxCalls = numStages * MAX_STAGE_ATTEMPTS
+  Integer maxGaps = maxCalls - 1
   Integer maxSeconds = (maxCalls * httpTimeout) + (maxGaps * delay)
 
   // Typical case: one call per stage, each averaging 5s API time, with the
@@ -1067,6 +1336,7 @@ private Map computeGenerationTime() {
   String maxFormatted = mins > 0 ? "${mins} min ${secs} sec (${maxSeconds}s)" : "${maxSeconds} seconds"
 
   return [
+    stages: numStages,
     delay: delay,
     httpTimeout: httpTimeout,
     maxCalls: maxCalls,
@@ -1085,7 +1355,185 @@ private void cleanupChain() {
 }
 
 // =============================================================================
-// DATE ANCHOR (calendar-date grounding for the model)
+// SPOKEN AUDIO (OpenRouter text-to-speech -> File Manager MP3)
+// =============================================================================
+
+private String audioFileName() {
+  return "morningAnnouncement-${app.id}.mp3"
+}
+
+private String resolveTtsModel() {
+  String model = settings.ttsModel?.toString()
+  return TTS_MODELS.containsKey(model) ? model : DEFAULT_TTS_MODEL
+}
+
+// A saved voice that belongs to another model falls back to this model's default.
+private String resolveTtsVoice() {
+  List<String> voices = TTS_VOICES[resolveTtsModel()]
+  String voice = settings.ttsVoice?.toString()
+  return voices.contains(voice) ? voice : voices[0]
+}
+
+private void deleteFileIfPresent(String fileName) {
+  try {
+    deleteHubFile(fileName)
+  } catch (Exception e) {
+    logDebug("Did not delete ${fileName}: ${e.message}")
+  }
+}
+
+private void setAudioUrlVariable(String url) {
+  String name = settings.audioUrlVariableName ?: 'morningAnnouncementUrl'
+  if (!setGlobalVar(name, url)) {
+    logWarn("Could not set hub variable '${name}'; create it as a String variable")
+  }
+}
+
+private void clearSpeech() {
+  try {
+    deleteFileIfPresent(audioFileName())
+    state.remove('audioUrl')
+    setAudioUrlVariable('')
+  } catch (Exception e) {
+    logWarn("Could not clear the previous audio: ${e.message}")
+  }
+}
+
+/**
+ * generateSpeech() - Turn the announcement into an MP3 in File Manager and
+ * publish its URL. Retries once; a superseded run publishes nothing.
+ */
+void generateSpeech(Map data) {
+  if (!isCurrentRun(data?.runId as String)) { return }
+  if (!settings.openRouterApiKey) {
+    logWarn('Speech is enabled but no OpenRouter API key is configured')
+    return
+  }
+  try {
+    byte[] audio = requestSpeech(data.text as String)
+    if (!isCurrentRun(data.runId as String)) { return }
+    if (audio == null || audio.length < MIN_AUDIO_BYTES) {
+      throw new IOException("OpenRouter returned no usable audio (${audio?.length ?: 0} bytes)")
+    }
+    uploadHubFile(audioFileName(), audio)
+    // The query string stops players from reusing yesterday's cached file.
+    String url = "http://${location.hub.localIP}/local/${audioFileName()}?v=${now()}"
+    state.audioUrl = url
+    setAudioUrlVariable(url)
+    logInfo("Saved announcement audio (${audio.length} bytes)")
+  } catch (Exception e) {
+    Integer attempt = (data.attempt ?: 1) as Integer
+    logWarn("Speech attempt ${attempt} failed: ${describeHttpFailure(e)}")
+    if (attempt < MAX_STAGE_ATTEMPTS && isCurrentRun(data.runId as String)) {
+      runIn(10, 'generateSpeech', [data: [runId: data.runId, text: data.text, attempt: attempt + 1]])
+    }
+  }
+}
+
+private byte[] requestSpeech(String text) {
+  Map params = [
+    uri: OPENROUTER_SPEECH_URL,
+    headers: ['Authorization': ('Bearer ' + settings.openRouterApiKey.trim())],
+    requestContentType: 'application/json',
+    contentType: '*/*',
+    body: JsonOutput.toJson([model: resolveTtsModel(), voice: resolveTtsVoice(), input: text, response_format: 'mp3']),
+    timeout: 60
+  ]
+  byte[] audio = null
+  httpPost(params) { response ->
+    if (response.status == 200) { audio = readBytes(response.data) }
+  }
+  return audio
+}
+
+private byte[] readBytes(Object data) {
+  if (data == null) { return null }
+  if (data instanceof byte[]) { return (byte[]) data }
+  ByteArrayOutputStream output = new ByteArrayOutputStream()
+  byte[] buffer = new byte[4096]
+  int count = data.read(buffer)
+  while (count != -1) {
+    output.write(buffer, 0, count)
+    count = data.read(buffer)
+  }
+  return output.toByteArray()
+}
+
+// OpenRouter explains refusals (such as a data-policy block) in the body.
+private String describeHttpFailure(Exception e) {
+  String detail = e.message
+  try {
+    if (e instanceof groovyx.net.http.HttpResponseException && e.response?.data?.error?.message) {
+      detail = "${detail}: ${e.response.data.error.message}"
+    }
+  } catch (Exception ignore) { /* keep the status message */ }
+  return detail
+}
+
+// =============================================================================
+// ANNOUNCEMENT MEMORY (File Manager)
+// =============================================================================
+// [events: [key: [calendar, summary, startMillis, mentioned: [yyyy-MM-dd]]],
+//  announcements: [[date, text]]]. Losing the file only means events are
+// announced in full again, so read and write failures never stop a run.
+
+private String memoryFileName() {
+  return "morningAnnouncement-${app.id}.json"
+}
+
+private String memoryDate(long millis) {
+  return new Date(millis).format('yyyy-MM-dd', location?.timeZone ?: TimeZone.getDefault())
+}
+
+private Map loadMemory() {
+  try {
+    byte[] bytes = downloadHubFile(memoryFileName())
+    Map stored = new JsonSlurper().parseText(new String(bytes, 'UTF-8')) as Map
+    return [events: (stored.events ?: [:]) as Map, announcements: (stored.announcements ?: []) as List]
+  } catch (Exception e) {
+    logInfo("No readable announcement memory (normal before the first scheduled run): ${e.message}")
+    return [events: [:], announcements: []]
+  }
+}
+
+private void saveMemory(Map memory) {
+  try {
+    uploadHubFile(memoryFileName(), JsonOutput.toJson(memory).getBytes('UTF-8'))
+  } catch (Exception e) {
+    logWarn("Could not write announcement memory: ${e.message}")
+  }
+}
+
+private void rememberAnnouncement(String announcement, List mentions) {
+  long nowMillis = now()
+  String today = memoryDate(nowMillis)
+  String cutoff = memoryDate(nowMillis - MEMORY_RETENTION_DAYS * 86400000L)
+  Map memory = loadMemory()
+
+  Map events = [:]
+  memory.events.each { key, entry ->
+    List kept = (entry.mentioned ?: []).findAll { it.toString() >= cutoff }
+    if (kept) { events[key] = entry + [mentioned: kept] }
+  }
+  mentions.each { mention ->
+    List mentionedOn = (events[mention.key]?.mentioned ?: []) as List
+    events[mention.key] = [
+      calendar: mention.calendar,
+      summary: mention.summary,
+      startMillis: mention.startMillis,
+      mentioned: (mentionedOn + today).unique()
+    ]
+  }
+
+  // One entry per day; a second scheduled run on a day replaces the first.
+  List announcements = memory.announcements.findAll { it.date >= cutoff && it.date != today }
+  announcements << [date: today, text: announcement]
+
+  saveMemory([events: events, announcements: announcements])
+}
+
+// =============================================================================
+// DATE GROUNDING
 // =============================================================================
 
 /**
@@ -1100,48 +1548,6 @@ private String buildTodaySpoken() {
     return today.format('EEEE, MMMM d', location.timeZone)
   }
   return today.format('EEEE, MMMM d')
-}
-
-/**
- * buildDateAnchor() - Return an explicit, unambiguous date context block that
- * the model can reference when resolving event dates. Includes today, tomorrow,
- * and the next 6 days mapped to weekday names. This is the single most
- * effective fix for "the model thinks the event is on the wrong day" issues.
- */
-private String buildDateAnchor() {
-  Date today = new Date()
-  SimpleDateFormat fullFmt = new SimpleDateFormat('EEEE, MMMM d, yyyy')
-  SimpleDateFormat dayFmt = new SimpleDateFormat('EEEE')
-  SimpleDateFormat shortFmt = new SimpleDateFormat('EEEE, MMMM d')
-  // CRITICAL: format in the hub's timezone. On Hubitat the JVM default zone is
-  // UTC, which would resolve the day a day AHEAD during the local evening.
-  if (location?.timeZone) {
-    fullFmt.setTimeZone(location.timeZone)
-    dayFmt.setTimeZone(location.timeZone)
-    shortFmt.setTimeZone(location.timeZone)
-  }
-
-  Calendar cal = location?.timeZone ? Calendar.getInstance(location.timeZone) : Calendar.getInstance()
-  cal.setTime(today)
-
-  StringBuilder anchor = new StringBuilder()
-  anchor.append('DATE ANCHOR (use this as the ground truth for resolving event dates):\n')
-  anchor.append("TODAY: ${fullFmt.format(today)}\n")
-
-  cal.add(Calendar.DAY_OF_MONTH, 1)
-  anchor.append("TOMORROW: ${fullFmt.format(cal.time)}\n")
-  anchor.append('UPCOMING DAYS:\n')
-
-  // Reset to today, then list the next 7 days with weekday + date so the model
-  // can disambiguate "this Friday" vs "next Friday".
-  cal.setTime(today)
-  for (int i = 2; i <= 7; i++) {
-    cal.add(Calendar.DAY_OF_MONTH, 1)
-    String relativeLabel = (i < 7) ? "this ${dayFmt.format(cal.time)}" : "next ${dayFmt.format(cal.time)}"
-    anchor.append("  - ${shortFmt.format(cal.time)} = \"${relativeLabel}\"\n")
-  }
-
-  return anchor.toString().trim()
 }
 
 // =============================================================================
@@ -1247,14 +1653,27 @@ private Map buildOpenRouterRequest(String systemPrompt, String content, Integer 
     max_tokens: tokenCap
   ]
 
-  // GPT-5.6 models use reasoning controls and reject sampling parameters such
-  // as temperature and top_p on OpenRouter's chat-completions endpoint.
-  if (!model.startsWith('openai/gpt-5.6-')) {
+  // Newer reasoning models reject sampling parameters on OpenRouter.
+  if (supportsSampling(model)) {
     requestBody.temperature = (settings.temperature != null ? settings.temperature : 0.6) as Double
     requestBody.top_p = 0.95
   }
+  // Reasoning tokens count against max_tokens; keep them small so text remains.
+  if (supportsReasoningEffort(model)) {
+    requestBody.reasoning = [effort: 'low']
+  }
 
   return requestBody
+}
+
+@CompileStatic
+private boolean supportsSampling(String model) {
+  return !(model ==~ /(openai\/gpt-(5\.[4-9]|6)|anthropic\/claude-([a-z]+-5|opus-4\.[78])).*/)
+}
+
+private boolean supportsReasoningEffort(String model) {
+  return OPENROUTER_MODELS.containsKey(model) || model.startsWith('openai/gpt-5.6-') ||
+    model in ['anthropic/claude-opus-5', 'anthropic/claude-sonnet-5']
 }
 
 /**
@@ -1308,7 +1727,7 @@ String getCloudUri() {
  * the provided default. Logs which source was used so users can verify in logs.
  */
 private String resolvePromptSetting(String userValue, String defaultPrompt, String stageName) {
-  if (userValue != null && userValue.trim()) {
+  if (userValue != null && userValue.trim() && !isLegacyDefaultPrompt(userValue)) {
     logDebug("Using user-configured ${stageName} prompt")
     return userValue
   }
@@ -1319,51 +1738,36 @@ private String resolvePromptSetting(String userValue, String defaultPrompt, Stri
 // =============================================================================
 // INLINED HELPERS (formerly from dwinks.UtilitiesAndLoggingLibrary)
 // =============================================================================
-// App-only variants of the logging, log auto-off, and OAuth helpers. Inlined so
-// this app carries no library #include dependency.
+// App-only logging and OAuth helpers. Inlined so this app carries no library
+// #include dependency.
 
-/**
- * logError() - Error-level log, gated on the logEnable setting.
- */
+// Falls back to the pre-logLevel bool settings until migrateSettings() runs.
+private String resolveLogLevel() {
+  String level = settings.logLevel?.toString()
+  if (LOG_LEVEL_ORDER.contains(level)) { return level }
+  if (settings.logEnable?.toString() == 'false') { return 'off' }
+  if (settings.debugLogEnable?.toString() == 'true') { return 'debug' }
+  return 'info'
+}
+
+private boolean shouldLog(String level) {
+  return LOG_LEVEL_ORDER.indexOf(level) >= LOG_LEVEL_ORDER.indexOf(resolveLogLevel())
+}
+
 void logError(String message) {
-  if (settings.logEnable != false) { log.error("${app.label ?: app.name}: ${message}") }
+  if (shouldLog('error')) { log.error("${app.label ?: app.name}: ${message}") }
 }
 
-/**
- * logWarn() - Warning-level log, gated on the logEnable setting.
- */
 void logWarn(String message) {
-  if (settings.logEnable != false) { log.warn("${app.label ?: app.name}: ${message}") }
+  if (shouldLog('warn')) { log.warn("${app.label ?: app.name}: ${message}") }
 }
 
-/**
- * logInfo() - Info-level log, gated on the logEnable setting.
- */
 void logInfo(String message) {
-  if (settings.logEnable != false) { log.info("${app.label ?: app.name}: ${message}") }
+  if (shouldLog('info')) { log.info("${app.label ?: app.name}: ${message}") }
 }
 
-/**
- * logDebug() - Debug-level log, gated on both logEnable and debugLogEnable.
- */
 void logDebug(String message) {
-  if (settings.logEnable != false && settings.debugLogEnable != false) { log.debug("${app.label ?: app.name}: ${message}") }
-}
-
-/**
- * logsOff() - Auto-disable general logging after the 30-minute timer fires.
- */
-void logsOff() {
-  logWarn('Logging disabled (30 minute timeout)')
-  app.updateSetting('logEnable', [value: 'false', type: 'bool'])
-}
-
-/**
- * debugLogsOff() - Auto-disable debug logging after the 30-minute timer fires.
- */
-void debugLogsOff() {
-  logWarn('Debug logging disabled (30 minute timeout)')
-  app.updateSetting('debugLogEnable', [value: 'false', type: 'bool'])
+  if (shouldLog('debug')) { log.debug("${app.label ?: app.name}: ${message}") }
 }
 
 /**
@@ -1374,7 +1778,6 @@ void tryCreateAccessToken() {
     try {
       logDebug('Creating Access Token...')
       createAccessToken()
-      logDebug("accessToken: ${state.accessToken}")
     } catch (e) {
       logError('OAuth is not enabled for app. Please enable.')
     }

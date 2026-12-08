@@ -56,6 +56,8 @@
 // =============================================================================
 // Java time libraries for date/time manipulation
 import java.time.Instant              // Represents a point in time (epoch milliseconds)
+import java.time.LocalDate            // Calendar date without time, for recurrence matching
+import java.time.temporal.ChronoUnit  // Day arithmetic
 import java.time.ZoneId               // Time zone identifier (e.g., "America/New_York")
 import java.time.ZonedDateTime        // Date-time with timezone awareness
 import java.time.format.DateTimeFormatter  // Formats dates/times into strings
@@ -133,6 +135,15 @@ Boolean isHttpResponseFailure(AsyncResponse response) {
   Integer statusCode = getHttpStatusCode(response)
   return response?.hasError() || statusCode == null || statusCode != 200
 }
+
+// Hubitat attribute values are limited to 1024 characters.
+@Field static final Integer MAX_ATTRIBUTE_LENGTH = 1024
+@Field static final Integer MAX_LISTED_SUMMARY_LENGTH = 120
+
+// Bounds the day-by-day walk of a COUNT-limited series (about 100 years).
+@Field static final Integer MAX_RECURRENCE_DAYS = 36525
+@Field static final Map<String, Integer> ICAL_WEEKDAYS = [MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6, SU: 7]
+@Field static final List<String> UNSUPPORTED_RULE_PARTS = ['BYYEARDAY', 'BYWEEKNO', 'BYHOUR', 'BYMINUTE', 'BYSECOND']
 
 @Field static final List<Integer> DEFAULT_HTTP_RETRY_DELAYS_SECONDS = [60, 180, 300]
 @Field static final Integer DEFAULT_MAX_HTTP_RETRY_ATTEMPTS = 3
@@ -233,6 +244,7 @@ metadata {
     attribute "event2Json", "JSON_OBJECT"           // Third event in the list
     attribute "event3Json", "JSON_OBJECT"           // Fourth event in the list
     attribute "event4Json", "JSON_OBJECT"           // Fifth event in the list
+    attribute "upcomingEventsJson", "JSON_OBJECT"   // [{summary,startMillis,allDay}] for the look-ahead window
   }
 }
 
@@ -572,7 +584,7 @@ void processCalendarData(AsyncResponse httpResponse, Map callbackData, LinkedHas
   // Each event is wrapped in BEGIN:VEVENT and END:VEVENT tags.
 
   // Split the response into individual lines for processing
-  List<String> allCalendarLines = httpResponse.data.readLines()
+  List<String> allCalendarLines = unfoldICalLines(httpResponse.data.readLines())
 
   // Find the line numbers where each VEVENT begins and ends
   // This gives us the boundaries of each event block
@@ -607,95 +619,115 @@ void processCalendarData(AsyncResponse httpResponse, Map callbackData, LinkedHas
   // ---------------------------------------------------------------------------
   // STEP 3: Parse each VEVENT block into a structured event map
   // ---------------------------------------------------------------------------
-  List<Map> parsedEvents = []
+  // All blocks are read before any recurrence is expanded, because a moved or
+  // cancelled occurrence is a separate VEVENT that can appear anywhere.
+  List<Map> calendarEntries = []
 
   for (Integer eventIndex = 0; eventIndex < eventStartLineNumbers.size(); eventIndex++) {
     // Create a map to hold this event's properties
-    Map eventData = [:]
-
-    // Flag to track if this event has a specific time (vs all-day event)
-    Boolean eventHasSpecificTime = false
-
-    // Default timezone if none specified
-    String eventTimezone = "America/New_York"
+    Map eventData = [excluded: []]
 
     // Extract just the lines for this event (between BEGIN:VEVENT and END:VEVENT)
     Integer eventStartLine = (eventStartLineNumbers[eventIndex] as Integer) + 1
     Integer eventEndLine = eventEndLineNumbers[eventIndex] as Integer
     List<String> eventLines = allCalendarLines.subList(eventStartLine, eventEndLine)
 
+    // Alarms carry their own UID and DESCRIPTION, which are not the event's.
+    Boolean inAlarm = false
+
     // Parse each property line within the event
     eventLines.each { String propertyLine ->
+      if (propertyLine == 'BEGIN:VALARM') { inAlarm = true }
+      if (propertyLine == 'END:VALARM') { inAlarm = false }
+      if (inAlarm) { return }
+
       // Split on ':' to get property name and value
       String[] propertyParts = propertyLine.split(':')
+      if (propertyParts.size() < 2) { return }
       String propertyName = propertyParts[0]
 
       switch (propertyName) {
         case 'DESCRIPTION':
           // Event description/notes
-          if (propertyParts.size() > 1) {
-            eventData.description = propertyParts[1]
-          }
-          break
-
-        case 'DTSTART;VALUE=DATE':
-          // All-day event start date (no time component)
-          // Format: DTSTART;VALUE=DATE:20260130
-          if (propertyParts.size() > 1) {
-            eventData.startDate = parseICalDateString(propertyParts[1])
-          }
-          break
-
-        case 'DTEND;VALUE=DATE':
-          // All-day event end date (no time component)
-          if (propertyParts.size() > 1) {
-            eventData.endDate = parseICalDateString(propertyParts[1])
-          }
+          eventData.description = unescapeICalText(propertyParts[1])
           break
 
         case 'SUMMARY':
           // Event title/summary - may contain colons, so rejoin remaining parts
-          if (propertyParts.size() > 1) {
-            eventData.summary = propertyParts[1..-1].join(':')
-          }
+          eventData.summary = unescapeICalText(propertyParts[1..-1].join(':'))
           break
 
         case 'LOCATION':
           // Event location
-          if (propertyParts.size() > 1) {
-            eventData.location = propertyParts[1]
-          }
+          eventData.location = unescapeICalText(propertyParts[1])
           break
 
         case 'RRULE':
           // Recurrence rule for repeating events
           // Format: RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR
-          if (propertyParts.size() > 1) {
-            eventData.repeatRule = propertyParts[1]
-          }
+          eventData.repeatRule = propertyParts[1]
+          break
+
+        case 'UID':
+          eventData.uid = propertyParts[1..-1].join(':')
+          break
+
+        case 'STATUS':
+          eventData.status = propertyParts[1].trim()
           break
       }
 
-      // Handle DTSTART with timezone (timed events, not all-day)
-      // Format: DTSTART;TZID=America/New_York:20260130T090000
-      if (propertyName.startsWith("DTSTART;TZID")) {
-        // Extract timezone from the property name
-        eventTimezone = propertyName.split('=')[1]
-        // Parse the date/time value with the timezone
-        eventData.startDate = parseICalDateString(propertyParts[1], eventTimezone)
-        eventHasSpecificTime = true
+      // Date properties carry parameters in the name, e.g. DTSTART;TZID=...
+      switch (propertyName.split(';')[0]) {
+        case 'DTSTART':
+          Map start = parseICalDateProperty(propertyName, propertyParts[1])
+          if (start) {
+            eventData.startDate = start.date
+            eventData.hasTime = start.hasTime
+            eventData.isUtc = start.isUtc
+          }
+          break
+
+        case 'EXDATE':
+          propertyParts[1].split(',').each { String value ->
+            Map excluded = parseICalDateProperty(propertyName, value)
+            if (excluded) { eventData.excluded << excluded.date.toInstant().toEpochMilli() }
+          }
+          break
+
+        case 'RECURRENCE-ID':
+          Map replaced = parseICalDateProperty(propertyName, propertyParts[1])
+          if (replaced) { eventData.replacesMillis = replaced.date.toInstant().toEpochMilli() }
+          break
       }
     }
+
+    calendarEntries.add(eventData)
+  }
+
+  // Occurrences that have their own VEVENT (moved, edited or cancelled).
+  Map<String, List> replacedOccurrences = [:]
+  calendarEntries.each { Map entry ->
+    if (entry.uid && entry.replacesMillis != null) {
+      replacedOccurrences.get(entry.uid, []) << entry.replacesMillis
+    }
+  }
+
+  List<Map> parsedEvents = []
+
+  calendarEntries.each { Map eventData ->
+    if ('CANCELLED'.equalsIgnoreCase(eventData.status as String)) { return }
 
     // -------------------------------------------------------------------------
     // STEP 3a: Handle recurring events
     // -------------------------------------------------------------------------
     // For recurring events, calculate the next occurrence after today
-    if (eventData.repeatRule) {
+    if (eventData.repeatRule && eventData.startDate) {
+      List excluded = eventData.excluded + (replacedOccurrences[eventData.uid] ?: [])
       eventData.startDate = calculateNextRecurrence(
         eventData.startDate as ZonedDateTime,
         eventData.repeatRule as String,
-        eventTimezone,
+        excluded,
         userSettings.eventLookAheadDays as Integer
       )
     }
@@ -704,8 +736,14 @@ void processCalendarData(AsyncResponse httpResponse, Map callbackData, LinkedHas
     // STEP 3b: Calculate derived properties if we have a valid start date
     // -------------------------------------------------------------------------
     if (eventData.startDate) {
+      // UTC times are shown in the hub's zone. This happens after recurrence,
+      // which iCal defines in the series' own zone.
+      if (eventData.isUtc) {
+        eventData.startDate = eventData.startDate.withZoneSameInstant(ZoneId.of(hubTimeZoneId()))
+      }
+
       // Set end date to next day if not specified (common for all-day events)
-      eventData.endDate = eventData.startDate ? eventData.startDate.plusDays(1) : null
+      eventData.endDate = eventData.startDate.plusDays(1)
 
       // Convert to epoch milliseconds for sorting
       eventData.startMillis = eventData.startDate.toInstant().toEpochMilli()
@@ -716,7 +754,7 @@ void processCalendarData(AsyncResponse httpResponse, Map callbackData, LinkedHas
       eventData.endDateString = eventData.endDate.format(DateTimeFormatter.RFC_1123_DATE_TIME)
 
       // Generate time string only if event has a specific time (not all-day)
-      if (eventHasSpecificTime) {
+      if (eventData.hasTime) {
         eventData.startTime = eventData.startDate.format(FRIENDLY_TIME_FORMATTER)
       }
 
@@ -767,6 +805,12 @@ void processCalendarData(AsyncResponse httpResponse, Map callbackData, LinkedHas
   // ---------------------------------------------------------------------------
   // STEP 7: Update device attributes with event data
   // ---------------------------------------------------------------------------
+  // Every event in the window, independent of "Number of Events to Display".
+  List<Map> eventsInWindow = parsedEvents.findAll { Map event ->
+    isDateWithinDays(event.startDate, userSettings.eventLookAheadDays as Integer)
+  }
+  sendEvent(name: "upcomingEventsJson", value: buildUpcomingEventsJson(eventsInWindow))
+
   if (parsedEvents.size() > 0 && isDateWithinDays(parsedEvents[0].startDate, userSettings.eventLookAheadDays as Integer)) {
     // We have upcoming events within the look-ahead window
 
@@ -1000,6 +1044,49 @@ String addDateAndTimeSuffix(String baseAnnouncement, Map nextEvent, List<Map> ev
 }
 
 
+/**
+ * Compact JSON list of events, soonest first, trimmed to fit in one attribute
+ * by dropping the furthest events.
+ */
+String buildUpcomingEventsJson(List<Map> events) {
+  List<Map> compact = events.collect { Map event ->
+    String summary = (event.summary ?: '').toString().trim()
+    [
+      summary: summary.take(MAX_LISTED_SUMMARY_LENGTH),
+      startMillis: event.startMillis,
+      allDay: !event.startTime
+    ]
+  }
+  String json = JsonOutput.toJson(compact)
+  while (json.length() > MAX_ATTRIBUTE_LENGTH && compact) {
+    compact.remove(compact.size() - 1)
+    json = JsonOutput.toJson(compact)
+  }
+  return json
+}
+
+/**
+ * Reverses iCal TEXT escaping (RFC 5545 3.3.11): \\, \\; \\\\ and \\n.
+ */
+@groovy.transform.CompileStatic
+String unescapeICalText(String text) {
+  if (text == null) return null
+  StringBuilder result = new StringBuilder()
+  int i = 0
+  while (i < text.length()) {
+    String current = text.substring(i, i + 1)
+    if (current == '\\' && i + 1 < text.length()) {
+      String next = text.substring(i + 1, i + 2)
+      result.append(next.equalsIgnoreCase('n') ? ' ' : next)
+      i += 2
+    } else {
+      result.append(current)
+      i++
+    }
+  }
+  return result.toString()
+}
+
 // =============================================================================
 // ICAL DATE PARSING UTILITIES
 // =============================================================================
@@ -1063,6 +1150,54 @@ ZonedDateTime parseICalDateString(String iCalDateString, String timezone = "Amer
   return parsedDateTime
 }
 
+/** Joins folded content lines (RFC 5545 3.1): continuations start with a space or tab. */
+@groovy.transform.CompileStatic
+List<String> unfoldICalLines(List<String> lines) {
+  List<String> unfolded = []
+  for (String line : lines) {
+    if (unfolded && (line.startsWith(' ') || line.startsWith('\t'))) {
+      unfolded[unfolded.size() - 1] = unfolded[unfolded.size() - 1] + line.substring(1)
+    } else {
+      unfolded.add(line)
+    }
+  }
+  return unfolded
+}
+
+String hubTimeZoneId() {
+  return location?.timeZone?.getID() ?: "America/New_York"
+}
+
+/**
+ * Parses a DTSTART, EXDATE or RECURRENCE-ID value in any of its forms: date
+ * only, UTC ("...Z"), with TZID, or floating (hub time).
+ *
+ * @return [date: ZonedDateTime, hasTime: Boolean, isUtc: Boolean], or null if unreadable
+ */
+Map parseICalDateProperty(String propertyName, String value) {
+  String text = value.trim()
+  try {
+    if (text.length() <= 8) {
+      return [date: parseICalDateString(text), hasTime: false, isUtc: false]
+    }
+    if (text.endsWith('Z')) {
+      return [date: parseICalDateString(text), hasTime: true, isUtc: true]
+    }
+    String zoneParameter = propertyName.split(';').find { String part -> part.startsWith('TZID=') }
+    String zone = zoneParameter ? zoneParameter.substring(5).replace('"', '') : hubTimeZoneId()
+    try {
+      return [date: parseICalDateString(text, zone), hasTime: true, isUtc: false]
+    } catch (Exception e) {
+      // e.g. Windows zone names such as "Eastern Standard Time"
+      logWarn "Unknown time zone '${zone}', using the hub's zone"
+      return [date: parseICalDateString(text, hubTimeZoneId()), hasTime: true, isUtc: false]
+    }
+  } catch (Exception e) {
+    logWarn "Skipping unreadable calendar date '${text}': ${e.message}"
+    return null
+  }
+}
+
 /**
  * Converts a ZonedDateTime to a legacy Java Date object.
  * Useful for compatibility with older Hubitat methods.
@@ -1084,64 +1219,136 @@ Date convertZonedDateTimeToDate(ZonedDateTime zonedDateTime) {
 /**
  * Calculates the next occurrence of a recurring event that is today or later.
  *
- * For repeating events, the iCal file contains the original start date and a
- * recurrence rule (RRULE). This method advances the date forward until we find
- * an occurrence that is today or in the future.
+ * Supports FREQ=DAILY/WEEKLY/MONTHLY/YEARLY with INTERVAL, COUNT, UNTIL, BYDAY,
+ * BYMONTHDAY, BYMONTH, BYSETPOS and WKST. Other rules (see
+ * UNSUPPORTED_RULE_PARTS, and YEARLY BYDAY without BYMONTH) are not expanded;
+ * only their first date is considered.
  *
- * Supported recurrence frequencies:
- * - FREQ=DAILY   - Event repeats every day
- * - FREQ=WEEKLY  - Event repeats every week
- * - FREQ=MONTHLY - Event repeats every month
- * - FREQ=YEARLY  - Event repeats every year
- *
- * @param originalStartDate   The original start date from the event
- * @param recurrenceFrequency The RRULE frequency string (e.g., "FREQ=WEEKLY")
- * @param timezone            The event's timezone
- * @param lookAheadDays       Maximum days to look ahead
- * @return The next occurrence date, or null if beyond the look-ahead window
+ * @param seriesStart   DTSTART of the series, in the series' own zone
+ * @param rule          The RRULE value, e.g. "FREQ=WEEKLY;BYDAY=MO,WE"
+ * @param excluded      Epoch millis of occurrences removed or replaced
+ * @param lookAheadDays Maximum days to look ahead
+ * @return The next occurrence, or null if there is none inside the window
  */
-@groovy.transform.CompileStatic
 ZonedDateTime calculateNextRecurrence(
-    ZonedDateTime originalStartDate,
-    String recurrenceFrequency,
-    String timezone = "America/New_York",
-    Integer lookAheadDays = 1
+    ZonedDateTime seriesStart,
+    String rule,
+    List excluded,
+    Integer lookAheadDays
 ) {
-  ZonedDateTime nextOccurrence = originalStartDate
+  Map<String, String> parts = [:]
+  rule.trim().toUpperCase().split(';').each { String part ->
+    String[] pair = part.split('=')
+    if (pair.size() == 2) { parts[pair[0]] = pair[1] }
+  }
+  Set<Long> skipped = excluded.collect { it as Long } as Set
 
-  // Advance the date based on the recurrence frequency until we reach today or later
-  switch (recurrenceFrequency) {
-    case "FREQ=DAILY":
-      // Keep adding days until we reach today or later
-      while (isDateBeforeToday(nextOccurrence)) {
-        nextOccurrence = nextOccurrence.plusDays(1)
-      }
-      break
-
-    case "FREQ=WEEKLY":
-      // Keep adding weeks until we reach today or later
-      while (isDateBeforeToday(nextOccurrence)) {
-        nextOccurrence = nextOccurrence.plusDays(7)
-      }
-      break
-
-    case "FREQ=MONTHLY":
-      // Keep adding months until we reach today or later
-      while (isDateBeforeToday(nextOccurrence)) {
-        nextOccurrence = nextOccurrence.plusMonths(1)
-      }
-      break
-
-    case "FREQ=YEARLY":
-      // Keep adding years until we reach today or later
-      while (isDateBeforeToday(nextOccurrence)) {
-        nextOccurrence = nextOccurrence.plusYears(1)
-      }
-      break
+  Boolean supported = parts.FREQ in ['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY'] &&
+    !UNSUPPORTED_RULE_PARTS.any { String name -> parts.containsKey(name) } &&
+    !(parts.FREQ == 'YEARLY' && parts.BYDAY && !parts.BYMONTH)
+  if (!supported) {
+    logWarn "Unsupported repeat rule, using its first date only: ${rule}"
+    Boolean usable = !skipped.contains(seriesStart.toInstant().toEpochMilli()) &&
+      isDateWithinDays(seriesStart, lookAheadDays)
+    return usable ? seriesStart : null
   }
 
-  // Return the occurrence only if it's within our look-ahead window
-  return isDateWithinDays(nextOccurrence, lookAheadDays) ? nextOccurrence : null
+  Integer count = parts.COUNT ? parts.COUNT as Integer : 0
+  // Without COUNT, earlier occurrences do not matter, so start near today.
+  Long firstOffset = 0L
+  if (!count) {
+    Long elapsed = ChronoUnit.DAYS.between(seriesStart.toLocalDate(), ZonedDateTime.now(seriesStart.getZone()).toLocalDate())
+    firstOffset = Math.max(0L, elapsed - 2L)
+  }
+  Long lastOffset = count ? MAX_RECURRENCE_DAYS as Long : firstOffset + lookAheadDays + 4L
+
+  Integer occurrences = 0
+  for (Long offset = firstOffset; offset <= lastOffset; offset++) {
+    ZonedDateTime candidate = seriesStart.plusDays(offset)
+    // DTSTART is always the first occurrence.
+    if (offset > 0 && !matchesRecurrence(candidate.toLocalDate(), seriesStart.toLocalDate(), parts)) { continue }
+    if (parts.UNTIL && isAfterUntil(candidate, parts.UNTIL)) { return null }
+    occurrences++
+    if (count && occurrences > count) { return null }
+    if (skipped.contains(candidate.toInstant().toEpochMilli()) || isDateBeforeToday(candidate)) { continue }
+    return isDateWithinDays(candidate, lookAheadDays) ? candidate : null
+  }
+  return null
+}
+
+Boolean isAfterUntil(ZonedDateTime candidate, String until) {
+  if (until.length() <= 8) {
+    return candidate.toLocalDate().isAfter(LocalDate.parse(until, DateTimeFormatter.BASIC_ISO_DATE))
+  }
+  return candidate.toInstant().isAfter(parseICalDateString(until, candidate.getZone().getId()).toInstant())
+}
+
+/** Whether the series that began on {@code start} has an occurrence on {@code date}. */
+Boolean matchesRecurrence(LocalDate date, LocalDate start, Map<String, String> rule) {
+  Integer interval = Math.max(1, (rule.INTERVAL ?: '1') as Integer)
+  List<Integer> months = rule.BYMONTH ? rule.BYMONTH.split(',').collect { it as Integer } : []
+  if (months && !months.contains(date.getMonthValue())) { return false }
+  List<String> weekdays = rule.BYDAY ? rule.BYDAY.split(',').toList() : []
+
+  switch (rule.FREQ) {
+    case 'DAILY':
+      return ChronoUnit.DAYS.between(start, date) % interval == 0 &&
+        (!weekdays || weekdays.any { String token -> ICAL_WEEKDAYS[token[-2..-1]] == date.getDayOfWeek().getValue() }) &&
+        (!rule.BYMONTHDAY || matchesDayOfMonth(date, start, rule))
+
+    case 'WEEKLY':
+      Integer weekStart = ICAL_WEEKDAYS[rule.WKST ?: 'MO']
+      Long weeks = (startOfWeek(date, weekStart) - startOfWeek(start, weekStart)).intdiv(7)
+      Integer day = date.getDayOfWeek().getValue()
+      return weeks % interval == 0 &&
+        (weekdays ? weekdays.any { String token -> ICAL_WEEKDAYS[token] == day } : day == start.getDayOfWeek().getValue())
+
+    case 'MONTHLY':
+      Integer elapsedMonths = (date.getYear() - start.getYear()) * 12 + date.getMonthValue() - start.getMonthValue()
+      return elapsedMonths % interval == 0 && matchesDayOfMonth(date, start, rule)
+
+    case 'YEARLY':
+      return (date.getYear() - start.getYear()) % interval == 0 &&
+        (months || date.getMonthValue() == start.getMonthValue()) &&
+        matchesDayOfMonth(date, start, rule)
+  }
+  return false
+}
+
+/** Epoch day of the first day of the week containing {@code date}. */
+Long startOfWeek(LocalDate date, Integer weekStart) {
+  return date.toEpochDay() - ((date.getDayOfWeek().getValue() - weekStart + 7) % 7)
+}
+
+/** Applies BYMONTHDAY, BYDAY (with ordinals such as 2TU or -1FR) and BYSETPOS within a month. */
+Boolean matchesDayOfMonth(LocalDate date, LocalDate start, Map<String, String> rule) {
+  if (!rule.BYDAY && !rule.BYMONTHDAY) { return date.getDayOfMonth() == start.getDayOfMonth() }
+
+  Integer length = date.lengthOfMonth()
+  List<Integer> candidates = (1..length).findAll { Integer day ->
+    Boolean onMonthDay = !rule.BYMONTHDAY || rule.BYMONTHDAY.split(',').any { String value ->
+      Integer wanted = value as Integer
+      day == (wanted > 0 ? wanted : length + wanted + 1)
+    }
+    Integer weekday = date.withDayOfMonth(day).getDayOfWeek().getValue()
+    Boolean onWeekday = !rule.BYDAY || rule.BYDAY.split(',').any { String token ->
+      if (ICAL_WEEKDAYS[token[-2..-1]] != weekday) { return false }
+      if (token.length() == 2) { return true }
+      Integer ordinal = token.substring(0, token.length() - 2) as Integer
+      Integer position = ordinal > 0 ? (day - 1).intdiv(7) + 1 : -((length - day).intdiv(7) + 1)
+      return position == ordinal
+    }
+    onMonthDay && onWeekday
+  }
+
+  if (rule.BYSETPOS) {
+    candidates = rule.BYSETPOS.split(',').collect { String value ->
+      Integer position = value as Integer
+      Integer index = position > 0 ? position - 1 : candidates.size() + position
+      index >= 0 && index < candidates.size() ? candidates[index] : null
+    }
+  }
+  return candidates.contains(date.getDayOfMonth())
 }
 
 

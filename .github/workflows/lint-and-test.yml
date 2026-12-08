@@ -117,9 +117,17 @@ jobs:
                   'Drivers/Component/HumidityStatistics.groovy',
                   'tests/src/test/groovy/dwinks/hubitat/functional/HumidityStatisticsSpec.groovy',
               ],
+              'dwinks.hubitat.functional.ICalEventsSpec': [
+                  'Drivers/calendar/iCal.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/ICalEventsSpec.groovy',
+              ],
               'dwinks.hubitat.functional.MorningAnnouncementSpec': [
                   'Apps/MorningAnnouncement.groovy',
                   'tests/src/test/groovy/dwinks/hubitat/functional/MorningAnnouncementSpec.groovy',
+              ],
+              'dwinks.hubitat.functional.NWSForecastSpec': [
+                  'Drivers/weather/NWSForecast.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/NWSForecastSpec.groovy',
               ],
               'dwinks.hubitat.functional.SolarShadeWindowAdvisorSpec': [
                   'Apps/SolarShadeWindowAdvisor/**',

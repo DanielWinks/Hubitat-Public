@@ -1100,11 +1100,8 @@ void handleDetailedForecastResponse(AsyncResponse response, Map data) {
   // Get all forecast periods from the response
   List allPeriods = properties?.get('periods') as List
 
-  // Find the first and second periods (current + next ~12-hour periods).
-  // NWS periods alternate day/night, so reading both gives a full 24-hour picture.
-  // Periods are numbered starting at 1.
+  // Find the current period. Periods are numbered starting at 1.
   Map currentPeriod = null
-  Map nextPeriod = null
   if (allPeriods != null) {
     for (Map period : allPeriods) {
       Number numberValue = period?.get('number') as Number
@@ -1114,10 +1111,6 @@ void handleDetailedForecastResponse(AsyncResponse response, Map data) {
       int periodNumber = numberValue.intValue()
       if (periodNumber == 1) {
         currentPeriod = period
-      } else if (periodNumber == 2) {
-        nextPeriod = period
-      }
-      if (currentPeriod != null && nextPeriod != null) {
         break
       }
     }
@@ -1132,7 +1125,8 @@ void handleDetailedForecastResponse(AsyncResponse response, Map data) {
   // Extract and update all forecast attributes
   updateForecastGeneratedTimestamp(jsonData)
   updateDetailedForecastText(currentPeriod)
-  updateForecastSummary(currentPeriod, nextPeriod)
+  List<Map> summaryPeriods = selectSummaryPeriods(allPeriods)
+  updateForecastSummary(summaryPeriods[0], summaryPeriods.size() > 1 ? summaryPeriods[1] : null)
   updateWindAttributes(currentPeriod)
   updateTemperatureAttribute(currentPeriod)
   updateHumidityAttribute(currentPeriod)
@@ -1197,6 +1191,30 @@ private void updateDetailedForecastText(Map currentPeriod) {
   String forecastText = currentPeriod.get('detailedForecast') as String
 
   emitEvent("detailedForecast", forecastText, null, "Updated detailed forecast from NWS")
+}
+
+/**
+ * Picks the two periods for "forecastSummary". Between midnight and 6 AM NWS
+ * leads with "Overnight", which is nearly over; skip it so the summary covers
+ * the coming day and that night.
+ *
+ * @param allPeriods All periods from the NWS response
+ * @return Up to two periods in order
+ */
+@CompileStatic
+private List<Map> selectSummaryPeriods(List allPeriods) {
+  List<Map> periods = []
+  for (Object item : allPeriods) {
+    Map period = item as Map
+    if (period?.get('number') != null) {
+      periods.add(period)
+    }
+  }
+  periods.sort { Map a, Map b -> (a.get('number') as Integer) <=> (b.get('number') as Integer) }
+  if (periods.size() > 1 && 'Overnight'.equalsIgnoreCase(periods[0].get('name') as String)) {
+    periods.remove(0)
+  }
+  return new ArrayList<Map>(periods.subList(0, Math.min(2, periods.size())))
 }
 
 /**

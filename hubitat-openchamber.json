@@ -112,6 +112,20 @@
       "path": "Drivers/HeltecBLEPhonePresence.groovy",
       "namespace": "dwinks",
       "name": "Heltec BLE Phone Presence"
+    },
+    {
+      "key": "driver-drivers-calendar-ical-groovy-a54069d5",
+      "kind": "driver",
+      "path": "Drivers/calendar/iCal.groovy",
+      "namespace": "dwinks",
+      "name": "iCal Events"
+    },
+    {
+      "key": "driver-drivers-weather-nwsforecast-groovy-f9fd7361",
+      "kind": "driver",
+      "path": "Drivers/weather/NWSForecast.groovy",
+      "namespace": "dwinks",
+      "name": "NWS Forecast And Alerts"
     }
   ]
 }
