@@ -24,7 +24,7 @@
 metadata {
   definition(
     name: 'Sonos Advanced Favorites',
-    version: '0.20.3',
+    version: '0.20.4',
     namespace: 'dwinks',
     author: 'Daniel Winks',
     component: true,

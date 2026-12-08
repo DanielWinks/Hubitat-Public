@@ -195,7 +195,7 @@ void setLoggingOverride(Map override) {
 metadata {
   definition(
     name: 'Sonos Advanced Group',
-    version: '0.20.3',
+    version: '0.20.4',
     namespace: 'dwinks',
     author: 'Daniel Winks',
     component: true,

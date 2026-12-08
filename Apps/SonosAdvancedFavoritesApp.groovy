@@ -29,7 +29,7 @@ import org.apache.commons.lang3.StringUtils
 
 definition(
   name: 'Sonos Advanced Controller - Favorites',
-  version: '0.20.3',
+  version: '0.20.4',
   namespace: 'dwinks',
   author: 'Daniel Winks',
   parent: 'dwinks:Sonos Advanced Controller',
