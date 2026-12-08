@@ -124,6 +124,55 @@ class MorningAnnouncementSpec extends Specification {
     ]
   }
 
+  private static Map span(String summary, String first, String last) {
+    return [summary: summary, startMillis: at("${first} 00:00"), allDay: true, lastDayMillis: at("${last} 00:00")]
+  }
+
+  def "multi-day events say when they end"() {
+    expect: 'relative to Tuesday 2026-12-08'
+    app.selectUpcomingEvents([
+      span('Over', '2026-12-01', '2026-12-07'),
+      span('Ends today', '2026-12-01', '2026-12-08'),
+      span('Season', '2026-11-21', '2027-01-03'),
+      span('Starts now', '2026-12-08', '2026-12-09'),
+      span('Break', '2026-12-12', '2027-01-05')
+    ], at('2026-12-08 05:30'), ZONE, 7)*.line == [
+      'ongoing through Sunday, January 3: Season',
+      'today is the last day: Ends today',
+      'today through tomorrow: Starts now',
+      'this Saturday through Tuesday, January 5: Break'
+    ]
+  }
+
+  def "an ongoing event already heard is mentioned on #day: #mentioned"() {
+    given:
+    MockDevice device = calendarDevice('School', [span('Break', '2026-12-21', '2027-01-05')])
+    app.settings.calendarEventsDevice = device
+    Map memory = [events: [("${device.id}|${at('2026-12-21 00:00')}|Break".toString()): [mentioned: ['2026-12-20']]]]
+
+    when:
+    List<Map> calendars = app.readCalendars(at("${day} 05:30"), memory)
+
+    then:
+    !calendars.isEmpty() == mentioned
+    !mentioned || calendars[0].reminders.contains('Break') == brief
+
+    where:
+    day          || mentioned | brief
+    '2026-12-22' || false     | false
+    '2026-12-28' || true      | true
+    '2027-01-05' || true      | false
+    '2027-01-06' || false     | false
+  }
+
+  def "an ongoing event not heard yet is announced in full"() {
+    given:
+    app.settings.calendarEventsDevice = calendarDevice('School', [span('Break', '2026-12-21', '2027-01-05')])
+
+    expect:
+    app.readCalendars(at('2026-12-23 05:30'), [events: [:]])[0].fresh == 'ongoing through Tuesday, January 5: Break'
+  }
+
   def "reads each configured calendar with its own context and skips empty ones"() {
     given:
     long soon = app.now() + 7200000L
@@ -193,6 +242,44 @@ Output rules:
     app.app.updatedSettings.weaverStagePrompt == 'My own weaver prompt'
     app.resolvePromptSetting(saved, 'new default', 'weather') == 'new default'
     app.resolvePromptSetting('My own weaver prompt', 'new default', 'weaver') == 'My own weaver prompt'
+  }
+
+  def "the old calendar default with its angle-bracket placeholders stripped is replaced"() {
+    given: 'as seen saved on a hub'
+    String saved = '''You are summarizing today's calendar events for a morning text-to-speech announcement.
+
+Use the DATE ANCHOR provided above as your absolute reference for what "today" and "tomorrow" mean. For every event, resolve its date to a relative phrase using the anchor:
+- Same date as TODAY -> "today"
+- Same date as TOMORROW -> "tomorrow"
+- Within THIS WEEK -> "this " (e.g., "this Friday")
+- Within NEXT WEEK -> "next " (e.g., "next Monday")
+- Further out -> ",  " (e.g., "Saturday, May ninth")
+
+CRITICAL: Do not assume an event is today just because it appears in the list. Read each event's actual date carefully and compare it to the DATE ANCHOR. Do not confuse today's date with event dates.
+
+Spoken-friendly formatting:
+- Times: "2 PM" not "14:00", "8:30 AM" not "08:30"
+- Dates spoken out: "May ninth" not "5/9", "January first" not "01/01"
+- List events in chronological order
+
+Output rules:
+- Return only the calendar summary. No preamble, no headers, no commentary.
+- If there are no events for today, say so in one short sentence and stop.
+- Do not mention weather; another stage handles that.
+- Do not greet the listener; another stage handles greetings.'''
+
+    expect:
+    app.isLegacyDefaultPrompt(saved)
+  }
+
+  def "no built-in prompt is itself marked as outdated"() {
+    given:
+    String code = new File('../Apps/MorningAnnouncement.groovy').text
+    List<String> prompts = (code =~ /(?s)DEFAULT_[A-Z_]+_PROMPT = '''(.*?)'''/).collect { it[1] }
+
+    expect: 'otherwise a saved current default would be removed on every run'
+    prompts.size() == 4
+    prompts.every { String prompt -> !app.isLegacyDefaultPrompt(prompt) && !prompt.contains('<') }
   }
 
   def "reset prompts button removes every saved prompt"() {
@@ -379,13 +466,13 @@ Output rules:
     files[app.memoryFileName()] = 'not json'.getBytes('UTF-8')
 
     expect:
-    app.loadMemory() == [events: [:], announcements: []]
+    app.loadMemory() == [events: [:], announcements: [], details: [:]]
 
     when:
     app.appButtonHandler('clearMemory')
 
     then:
-    storedMemory() == [events: [:], announcements: []]
+    storedMemory() == [events: [:], announcements: [], details: [:]]
   }
 
   def "speech is saved as an MP3 and its URL published"() {
@@ -509,6 +596,246 @@ Output rules:
     then:
     files.isEmpty()
     variables.morningAnnouncementUrl == ''
+  }
+
+  private static final String LINK = 'https://example.org/season'
+
+  private MockDevice linkedCalendar(Map<String, Long> events) {
+    MockDevice device = calendarDevice('Community', events.collect { String title, Long start -> event(title, start) })
+    events.keySet().toList().eachWithIndex { String title, int i ->
+      device.currentValues["eventInfo${i}Json".toString()] = JsonOutput.toJson([summary: title, link: LINK, notes: '', starts: [events[title]]])
+    }
+    app.settings.calendarEventsDevice = device
+    app.settings.calendarDetails1 = true
+    app.settings.aiMode = 'multiStage'
+    app.settings.openRouterApiKey = 'key'
+    return device
+  }
+
+  /** Answers page reads and ordinary calls; returns the request bodies sent. */
+  private List<Map> stubDetails(int pagesRead = 1) {
+    List<Map> requests = []
+    app.metaClass.httpPost = { Map params, Closure handler ->
+      Map body = new JsonSlurper().parseText(params.body as String) as Map
+      requests << body
+      String text = body.messages[0].content.startsWith('You describe one event') ? 'DETAIL: A winter wonderland with a yeti.\nESSENTIALS: Noon to three at the museum.' : 'spoken'
+      handler.call([status: 200, data: [
+        usage: body.tools ? [server_tool_use_details: [tool_calls_executed: pagesRead]] : [:],
+        choices: [[finish_reason: 'stop', message: [content: text]]]
+      ]])
+    }
+    return requests
+  }
+
+  private void runToEnd() {
+    int next = 0
+    while (next < app.scheduled.size()) {
+      List job = app.scheduled[next++]
+      app."${job[1]}"(job[2].data)
+    }
+    app.scheduled.clear()
+  }
+
+  def "a linked event is read once, described, and remembered as told"() {
+    given:
+    linkedCalendar(['Season of Celebrations': app.now() + 3 * 86400000L])
+    List<Map> requests = stubDetails()
+
+    when:
+    app.generateScheduledAnnouncement()
+    runToEnd()
+
+    then:
+    requests[0].tools[0].type == 'openrouter:web_fetch'
+    requests[0].tools[0].parameters.engine == 'openrouter'
+    requests[0].tools[0].parameters.allowed_domains == ['example.org', 'www.example.org']
+    and: 'the model never mentions it, yet the announcement does, because the app adds it'
+    requests.tail().every { !it.messages[1].content.contains('winter wonderland') }
+    app.state.lastAnnouncement == 'spoken More about Season of Celebrations. A winter wonderland with a yeti.'
+    storedMemory().announcements*.text == [app.state.lastAnnouncement]
+    Map entry = storedMemory().details.values().first()
+    entry.told == app.memoryDate(app.now())
+    !app.state.containsKey('prep')
+  }
+
+  def "a manual run saves the description but does not mark it as told"() {
+    given:
+    linkedCalendar(['Season': app.now() + 3 * 86400000L])
+    stubDetails()
+
+    when:
+    app.generateAnnouncement()
+    runToEnd()
+
+    then:
+    storedMemory().details.values().first().detail
+    storedMemory().details.values().first().told == null
+  }
+
+  def "an event already described gets #expected when it is #daysAway days away"() {
+    given:
+    long start = app.now() + daysAway * 86400000L + 600000L
+    MockDevice device = linkedCalendar(['Season': start])
+    files[app.memoryFileName()] = JsonOutput.toJson([details: [("${device.id}|season|${LINK}".toString()): [
+      detail: 'Long story', essentials: 'Noon at the museum', told: app.memoryDate(app.now() - 86400000L), seen: app.memoryDate(app.now())
+    ]]]).getBytes('UTF-8')
+    List<Map> requests = stubDetails()
+
+    when:
+    app.generateAnnouncement()
+    runToEnd()
+    String announced = app.state.lastAnnouncement
+
+    then: 'the page is never read again and the full story is not repeated'
+    requests.every { !it.tools }
+    !announced.contains('Long story')
+    announced.contains('Noon at the museum') == (expected == 'a recap')
+
+    where:
+    daysAway | expected
+    0        | 'a recap'
+    3        | 'nothing extra'
+  }
+
+  def "events with nothing to tell do not block later ones, and three descriptions are the limit"() {
+    given:
+    long day = 86400000L
+    linkedCalendar((1..6).collectEntries { ["Event ${it}".toString(), app.now() + (it + 1) * day] })
+    List<String> asked = []
+    app.metaClass.httpPost = { Map params, Closure handler ->
+      Map body = new JsonSlurper().parseText(params.body as String) as Map
+      String text = 'spoken'
+      if (body.messages[0].content.startsWith('You describe one event')) {
+        asked << body.messages[1].content.readLines()[0]
+        text = asked.size() <= 2 ? 'NO_DETAILS' : 'DETAIL: Fun.\nESSENTIALS: Go.'
+      }
+      handler.call([status: 200, data: [usage: [server_tool_use_details: [tool_calls_executed: 1]],
+        choices: [[message: [content: text]]]]])
+    }
+
+    when:
+    app.generateScheduledAnnouncement()
+    runToEnd()
+
+    then:
+    asked == (1..5).collect { "EVENT: Event ${it}".toString() }
+    storedMemory().details.size() == 3
+  }
+
+  def "details go before a recognized sign-off, otherwise at the end"() {
+    expect:
+    app.insertEventDetails(text, ['More.']) == result
+
+    where:
+    text                                                          || result
+    'Sunny today. Have a good one.'                               || 'Sunny today. More. Have a good one.'
+    'Sunny today.'                                                || 'Sunny today. More.'
+    'Sunny today. Soccer starts at five.'                         || 'Sunny today. Soccer starts at five. More.'
+    'Hi. Saturday there is a long list of things to do at the museum.' || 'Hi. Saturday there is a long list of things to do at the museum. More.'
+  }
+
+  def "entries sharing a title and start get no details, since they cannot be told apart"() {
+    given:
+    long start = app.now() + 3 * 86400000L
+    MockDevice device = linkedCalendar(['Practice': start])
+    device.currentValues.upcomingEventsJson = JsonOutput.toJson([event('Practice', start), event('Practice', start)])
+
+    expect:
+    app.readCalendars(app.now(), [events: [:]])[0].linked == []
+  }
+
+  def "same title and link count as one event"() {
+    given:
+    long day = 86400000L
+    linkedCalendar([A: app.now() + 2 * day, B: app.now() + 3 * day, C: app.now() + 4 * day, D: app.now() + 5 * day])
+    Map calendar = app.readCalendars(app.now(), [events: [:]])[0]
+
+    expect:
+    app.planDetails([calendar], [details: [:]], app.now())*.summary == ['A', 'B', 'C', 'D']
+    app.planDetails([calendar, calendar], [details: [:]], app.now()).size() == 4
+  }
+
+  def "an answer given without reading the page is discarded"() {
+    given:
+    linkedCalendar(['Season': app.now() + 3 * 86400000L])
+    List<Map> requests = stubDetails(0)
+
+    when:
+    app.generateScheduledAnnouncement()
+    runToEnd()
+
+    then:
+    requests.every { !it.messages[1].content.contains('winter wonderland') }
+    storedMemory().details == [:]
+    app.state.lastAnnouncement == 'spoken'
+  }
+
+  def "an event with only notes is described from them, without reading any page"() {
+    given:
+    long start = app.now() + 3 * 86400000L
+    MockDevice device = linkedCalendar(['Potluck': start])
+    device.currentValues.eventInfo0Json = JsonOutput.toJson([summary: 'Potluck', link: null, notes: 'Bring a dish to share', starts: [start]])
+    List<Map> requests = stubDetails()
+    app.metaClass.httpPost = { Map params, Closure handler ->
+      Map body = new JsonSlurper().parseText(params.body as String) as Map
+      requests << body
+      handler.call([status: 200, data: [choices: [[message: [
+        content: requests.size() == 1 ? 'DETAIL: A shared dinner.\nESSENTIALS: Bring a dish.' : 'spoken']]]]])
+    }
+
+    when:
+    app.generateScheduledAnnouncement()
+    runToEnd()
+
+    then:
+    !requests[0].tools
+    requests[0].messages[1].content == 'EVENT: Potluck\nNOTES: Bring a dish to share'
+    storedMemory().details.values().first().detail == 'A shared dinner.'
+  }
+
+  def "an unreadable page falls back to the event's notes"() {
+    given:
+    long start = app.now() + 3 * 86400000L
+    MockDevice device = linkedCalendar(['Potluck': start])
+    device.currentValues.eventInfo0Json = JsonOutput.toJson([summary: 'Potluck', link: LINK, notes: 'Bring a dish to share', starts: [start]])
+    List<Map> requests = stubDetails(0)
+
+    when:
+    app.generateScheduledAnnouncement()
+    runToEnd()
+
+    then:
+    requests[0].tools
+    !requests[1].tools
+    requests[1].messages[1].content.contains('NOTES: Bring a dish to share')
+    !requests[1].messages[1].content.contains('URL:')
+    storedMemory().details.values().first().detail
+  }
+
+  def "notes and links are ignored unless the calendar is switched on"() {
+    given:
+    linkedCalendar(['Season': app.now() + 3 * 86400000L])
+    app.settings.calendarDetails1 = false
+    List<Map> requests = stubDetails()
+
+    when:
+    app.generateAnnouncement()
+    runToEnd()
+
+    then:
+    requests.every { !it.tools }
+  }
+
+  def "link host for #link is #host"() {
+    expect:
+    app.linkHost(link) == host
+
+    where:
+    link                              || host
+    'https://cosi.org/season?x=1'     || 'cosi.org'
+    'http://WWW.Example.org:80/a'     || 'www.example.org'
+    'webcal://example.org/a'          || null
+    'https://user:pw@example.org/'    || null
   }
 
   def "the daily schedule uses the recording handler"() {

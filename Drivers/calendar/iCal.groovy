@@ -138,6 +138,9 @@ Boolean isHttpResponseFailure(AsyncResponse response) {
 // Hubitat attribute values are limited to 1024 characters.
 @Field static final Integer MAX_ATTRIBUTE_LENGTH = 1024
 @Field static final Integer MAX_LISTED_SUMMARY_LENGTH = 120
+@Field static final Integer MAX_EVENT_INFO_ATTRIBUTES = 8
+// Shorter notes (a room number, say) are not worth describing.
+@Field static final Integer MIN_NOTES_LENGTH = 15
 
 // Bounds the day-by-day walk of a COUNT-limited series (about 100 years).
 @Field static final Integer MAX_RECURRENCE_DAYS = 36525
@@ -243,7 +246,16 @@ metadata {
     attribute "event2Json", "JSON_OBJECT"           // Third event in the list
     attribute "event3Json", "JSON_OBJECT"           // Fourth event in the list
     attribute "event4Json", "JSON_OBJECT"           // Fifth event in the list
-    attribute "upcomingEventsJson", "JSON_OBJECT"   // [{summary,startMillis,allDay}] for the look-ahead window
+    attribute "upcomingEventsJson", "JSON_OBJECT"   // [{summary,startMillis,allDay,lastDayMillis?}] ongoing and in the look-ahead window
+    // {summary,link,notes,starts} for events that have notes or a web link, soonest first
+    attribute "eventInfo0Json", "JSON_OBJECT"
+    attribute "eventInfo1Json", "JSON_OBJECT"
+    attribute "eventInfo2Json", "JSON_OBJECT"
+    attribute "eventInfo3Json", "JSON_OBJECT"
+    attribute "eventInfo4Json", "JSON_OBJECT"
+    attribute "eventInfo5Json", "JSON_OBJECT"
+    attribute "eventInfo6Json", "JSON_OBJECT"
+    attribute "eventInfo7Json", "JSON_OBJECT"
   }
 }
 
@@ -658,8 +670,8 @@ void processCalendarData(AsyncResponse httpResponse, Map callbackData, LinkedHas
 
       switch (propertyName) {
         case 'DESCRIPTION':
-          // Event description/notes
-          eventData.description = unescapeICalText(propertyParts[1])
+          // Event description/notes - may contain colons (web addresses)
+          eventData.description = unescapeICalText(propertyParts[1..-1].join(':'))
           break
 
         case 'SUMMARY':
@@ -687,8 +699,12 @@ void processCalendarData(AsyncResponse httpResponse, Map callbackData, LinkedHas
           break
       }
 
-      // Date properties carry parameters in the name, e.g. DTSTART;TZID=...
+      // Properties with parameters in the name, e.g. DTSTART;TZID=... or URL;VALUE=URI
       switch (propertyName.split(';')[0]) {
+        case 'URL':
+          eventData.url = propertyParts[1..-1].join(':').trim()
+          break
+
         case 'DTSTART':
           Map start = parseICalDateProperty(propertyName, propertyParts[1])
           if (start) {
@@ -696,6 +712,11 @@ void processCalendarData(AsyncResponse httpResponse, Map callbackData, LinkedHas
             eventData.hasTime = start.hasTime
             eventData.isUtc = start.isUtc
           }
+          break
+
+        case 'DTEND':
+          Map end = parseICalDateProperty(propertyName, propertyParts[1])
+          if (end) { eventData.sourceEnd = end.date }
           break
 
         case 'EXDATE':
@@ -724,6 +745,8 @@ void processCalendarData(AsyncResponse httpResponse, Map callbackData, LinkedHas
   }
 
   List<Map> parsedEvents = []
+  // Multi-day events that began before today and have not finished.
+  List<Map> ongoingEvents = []
 
   calendarEntries.each { Map eventData ->
     if ('CANCELLED'.equalsIgnoreCase(eventData.status as String)) { return }
@@ -732,14 +755,25 @@ void processCalendarData(AsyncResponse httpResponse, Map callbackData, LinkedHas
     // STEP 3a: Handle recurring events
     // -------------------------------------------------------------------------
     // For recurring events, calculate the next occurrence after today
+    Long spanDays = extraDays(eventData)
+    // The real length, taken before a recurrence replaces the series start.
+    if (spanDays) {
+      eventData.lengthMillis = eventData.sourceEnd.toInstant().toEpochMilli() - eventData.startDate.toInstant().toEpochMilli()
+    }
     if (eventData.repeatRule && eventData.startDate) {
       List excluded = eventData.excluded + (replacedOccurrences[eventData.uid] ?: [])
-      eventData.startDate = calculateNextRecurrence(
-        eventData.startDate as ZonedDateTime,
-        eventData.repeatRule as String,
-        excluded,
-        userSettings.eventLookAheadDays as Integer
-      )
+      ZonedDateTime seriesStart = eventData.startDate as ZonedDateTime
+      String rule = eventData.repeatRule as String
+      Integer lookAhead = userSettings.eventLookAheadDays as Integer
+      ZonedDateTime occurrence = calculateNextRecurrence(seriesStart, rule, excluded, lookAhead, spanDays)
+      if (spanDays && occurrence && isDateBeforeToday(occurrence)) {
+        ongoingEvents.add(listedEvent(eventData, occurrence, spanDays))
+        occurrence = calculateNextRecurrence(seriesStart, rule, excluded, lookAhead)
+      }
+      eventData.startDate = occurrence
+    } else if (spanDays && eventData.startDate && isDateBeforeToday(eventData.startDate) &&
+        !isDateBeforeToday(eventData.startDate.plusDays(spanDays))) {
+      ongoingEvents.add(listedEvent(eventData, eventData.startDate, spanDays))
     }
 
     // -------------------------------------------------------------------------
@@ -770,6 +804,10 @@ void processCalendarData(AsyncResponse httpResponse, Map callbackData, LinkedHas
 
       // Generate friendly date string (e.g., "Friday, January 30, 2026")
       eventData.startDateFriendly = eventData.startDate.format(FRIENDLY_DATE_FORMATTER)
+
+      if (spanDays) {
+        eventData.lastDayMillis = lastDayMillis(eventData, eventData.startDate, spanDays)
+      }
 
       // Only include events that are today or in the future
       if (isDateTodayOrLater(eventData.startDate)) {
@@ -816,10 +854,15 @@ void processCalendarData(AsyncResponse httpResponse, Map callbackData, LinkedHas
   // STEP 7: Update device attributes with event data
   // ---------------------------------------------------------------------------
   // Every event in the window, independent of "Number of Events to Display".
-  List<Map> eventsInWindow = parsedEvents.findAll { Map event ->
+  // Ongoing events go only into these lists; the other attributes keep to
+  // events that start today or later.
+  List<Map> eventsInWindow = ongoingEvents.sort { a, b -> a.startMillis <=> b.startMillis } + parsedEvents.findAll { Map event ->
     isDateWithinDays(event.startDate, userSettings.eventLookAheadDays as Integer)
   }
   sendEvent(name: "upcomingEventsJson", value: buildUpcomingEventsJson(eventsInWindow))
+  buildEventInfoJson(eventsInWindow).eachWithIndex { String info, int index ->
+    sendEvent(name: "eventInfo${index}Json", value: info)
+  }
 
   if (parsedEvents.size() > 0 && isDateWithinDays(parsedEvents[0].startDate, userSettings.eventLookAheadDays as Integer)) {
     // We have upcoming events within the look-ahead window
@@ -1055,17 +1098,58 @@ String addDateAndTimeSuffix(String baseAnnouncement, Map nextEvent, List<Map> ev
 
 
 /**
+ * Days an event continues after the day it starts, from DTEND. A timed event
+ * under 24 hours (say, overnight) counts as one day; longer ones are counted in
+ * hub-local dates. All-day dates have no zone, and their DTEND is the morning
+ * after the last day.
+ */
+Long extraDays(Map eventData) {
+  if (!eventData.startDate || !eventData.sourceEnd) { return 0L }
+  ZonedDateTime start = eventData.startDate as ZonedDateTime
+  ZonedDateTime end = eventData.sourceEnd as ZonedDateTime
+  if (eventData.hasTime) {
+    if (end.toInstant().toEpochMilli() - start.toInstant().toEpochMilli() < 86400000L) { return 0L }
+    start = start.withZoneSameInstant(ZoneId.of(hubTimeZoneId()))
+  }
+  return Math.max(0L, daysBetweenDates(start, end.withZoneSameInstant(start.getZone()).minusSeconds(1)))
+}
+
+/**
+ * An instant on an occurrence's last day. Timed events use their real end, so
+ * time zones and daylight saving cannot move it to another date.
+ */
+Long lastDayMillis(Map eventData, ZonedDateTime start, Long spanDays) {
+  if (eventData.hasTime) { return start.toInstant().toEpochMilli() + (eventData.lengthMillis as Long) - 1000L }
+  return start.plusDays(spanDays).toInstant().toEpochMilli()
+}
+
+/** The fields the event lists need, for an occurrence that is already under way. */
+Map listedEvent(Map eventData, ZonedDateTime start, Long spanDays) {
+  ZonedDateTime local = eventData.isUtc ? start.withZoneSameInstant(ZoneId.of(hubTimeZoneId())) : start
+  return [
+    summary: eventData.summary,
+    description: eventData.description,
+    url: eventData.url,
+    startMillis: local.toInstant().toEpochMilli(),
+    startTime: eventData.hasTime ? local.format(FRIENDLY_TIME_FORMATTER) : null,
+    lastDayMillis: lastDayMillis(eventData, local, spanDays)
+  ]
+}
+
+/**
  * Compact JSON list of events, soonest first, trimmed to fit in one attribute
  * by dropping the furthest events.
  */
 String buildUpcomingEventsJson(List<Map> events) {
   List<Map> compact = events.collect { Map event ->
     String summary = (event.summary ?: '').toString().trim()
-    [
+    Map listed = [
       summary: summary.take(MAX_LISTED_SUMMARY_LENGTH),
       startMillis: event.startMillis,
       allDay: !event.startTime
     ]
+    if (event.lastDayMillis) { listed.lastDayMillis = event.lastDayMillis }
+    listed
   }
   String json = JsonOutput.toJson(compact)
   while (json.length() > MAX_ATTRIBUTE_LENGTH && compact) {
@@ -1073,6 +1157,40 @@ String buildUpcomingEventsJson(List<Map> events) {
     json = JsonOutput.toJson(compact)
   }
   return json
+}
+
+/**
+ * One JSON value per distinct title, link and notes, each fitting in its own
+ * attribute. "starts" names the occurrences it belongs to, so same-titled events
+ * never share details. The URL field wins over a link in the notes.
+ */
+List<String> buildEventInfoJson(List<Map> events) {
+  Map<List, List> starts = [:]
+  events.each { Map event ->
+    String summary = (event.summary ?: '').toString().trim().take(MAX_LISTED_SUMMARY_LENGTH)
+    String link = findEventLink(event.url as String, event.description as String)
+    String notes = (event.description ?: '').toString().replaceAll(/https?:\/\/\S+/, '').replaceAll(/\s+/, ' ').trim()
+    if (notes.length() < MIN_NOTES_LENGTH) { notes = '' }
+    if (link && link.length() > MAX_ATTRIBUTE_LENGTH / 2) { link = null }
+    if (!summary || (!link && !notes)) { return }
+    starts.get([summary, link, notes], []) << event.startMillis
+  }
+
+  return starts.entrySet().toList().take(MAX_EVENT_INFO_ATTRIBUTES).collect { entry ->
+    def (summary, link, notes) = entry.key
+    String json = JsonOutput.toJson([summary: summary, link: link, notes: notes, starts: entry.value])
+    while (json.length() > MAX_ATTRIBUTE_LENGTH && notes) {
+      notes = notes.take(Math.max(0, notes.length() - (json.length() - MAX_ATTRIBUTE_LENGTH)))
+      json = JsonOutput.toJson([summary: summary, link: link, notes: notes, starts: entry.value])
+    }
+    json
+  }
+}
+
+String findEventLink(String url, String description) {
+  if (url && (url.startsWith('http://') || url.startsWith('https://'))) { return url }
+  def matcher = (description ?: '') =~ /https?:\/\/[^\s<>"]+/
+  return matcher.find() ? matcher.group().replaceAll(/[.,;:!?)\]]+$/, '') : null
 }
 
 /**
@@ -1238,13 +1356,15 @@ Date convertZonedDateTimeToDate(ZonedDateTime zonedDateTime) {
  * @param rule          The RRULE value, e.g. "FREQ=WEEKLY;BYDAY=MO,WE"
  * @param excluded      Epoch millis of occurrences removed or replaced
  * @param lookAheadDays Maximum days to look ahead
+ * @param spanDays      Days each occurrence continues; one still under way is returned
  * @return The next occurrence, or null if there is none inside the window
  */
 ZonedDateTime calculateNextRecurrence(
     ZonedDateTime seriesStart,
     String rule,
     List excluded,
-    Integer lookAheadDays
+    Integer lookAheadDays,
+    Long spanDays = 0L
 ) {
   Map<String, String> parts = [:]
   rule.trim().toUpperCase().split(';').each { String part ->
@@ -1268,9 +1388,9 @@ ZonedDateTime calculateNextRecurrence(
   Long firstOffset = 0L
   if (!count) {
     Long elapsed = daysBetweenDates(seriesStart, ZonedDateTime.now(seriesStart.getZone()))
-    firstOffset = Math.max(0L, elapsed - 2L)
+    firstOffset = Math.max(0L, elapsed - 2L - spanDays)
   }
-  Long lastOffset = count ? MAX_RECURRENCE_DAYS as Long : firstOffset + lookAheadDays + 4L
+  Long lastOffset = count ? MAX_RECURRENCE_DAYS as Long : firstOffset + lookAheadDays + 4L + spanDays
 
   Integer occurrences = 0
   for (Long offset = firstOffset; offset <= lastOffset; offset++) {
@@ -1280,7 +1400,8 @@ ZonedDateTime calculateNextRecurrence(
     if (parts.UNTIL && isAfterUntil(candidate, parts.UNTIL)) { return null }
     occurrences++
     if (count && occurrences > count) { return null }
-    if (skipped.contains(candidate.toInstant().toEpochMilli()) || isDateBeforeToday(candidate)) { continue }
+    if (skipped.contains(candidate.toInstant().toEpochMilli()) || isDateBeforeToday(candidate.plusDays(spanDays))) { continue }
+    if (isDateBeforeToday(candidate)) { return candidate }
     return isDateWithinDays(candidate, lookAheadDays) ? candidate : null
   }
   return null

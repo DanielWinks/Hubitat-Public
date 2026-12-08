@@ -119,6 +119,118 @@ class ICalEventsSpec extends Specification {
     method << ['installed', 'updated']
   }
 
+  def "publishes each event's notes and link, from the URL field or else the notes"() {
+    given:
+    DateTimeFormatter local = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss")
+    String start = "DTSTART:${ZonedDateTime.now(ZONE).plusDays(1).format(local)}"
+    Closure event = { List<String> lines -> (['BEGIN:VEVENT', start] + lines + ['END:VEVENT']).join('\r\n') }
+    String ics = [
+      event(['SUMMARY:Field', 'URL;VALUE=URI:https://example.org/season?a=1', 'DESCRIPTION:https://other.example/x']),
+      event(['SUMMARY:Both', 'DESCRIPTION:Bring a warm coat: https://example.org/notes.\\nDoors at six']),
+      event(['SUMMARY:Notes', 'DESCRIPTION:' + 'Potluck dinner in the gym. ' * 100]),
+      event(['SUMMARY:Short', 'DESCRIPTION:Room 4'])
+    ].join('\r\n')
+
+    when:
+    driver.processCalendarData(new AsyncResponse(data: ics), null,
+      [eventLookAheadDays: 14, numberOfEventsToShow: 1, alertWindowDays: 1] as LinkedHashMap)
+    List<String> values = driver.events.findAll { it.name.startsWith('eventInfo') }*.value
+    List<Map> infos = values.collect { new JsonSlurper().parseText(it) as Map }
+
+    then:
+    driver.events.findAll { it.name.startsWith('eventInfo') }*.name == ['eventInfo0Json', 'eventInfo1Json', 'eventInfo2Json']
+    infos*.summary == ['Field', 'Both', 'Notes']
+    infos[0].subMap(['summary', 'link', 'notes']) == [summary: 'Field', link: 'https://example.org/season?a=1', notes: '']
+    infos[1].link == 'https://example.org/notes'
+    infos[1].notes == 'Bring a warm coat: Doors at six'
+    infos[2].link == null
+    values.every { it.length() <= 1024 }
+    infos[2].notes.length() > 900
+  }
+
+  def "same-titled events keep their own notes"() {
+    when:
+    List<Map> infos = driver.buildEventInfoJson([
+      [summary: 'Practice', startMillis: 1L],
+      [summary: 'Practice', startMillis: 2L, description: 'At the north field this week'],
+      [summary: 'Practice', startMillis: 3L, description: 'In the gym because of snow'],
+      [summary: 'Practice', startMillis: 4L, description: 'At the north field this week']
+    ]).collect { new JsonSlurper().parseText(it) as Map }
+
+    then:
+    infos*.starts == [[2, 4], [3]]
+  }
+
+  def "keeps multi-day events listed until their last day without changing the next-event attributes"() {
+    given:
+    DateTimeFormatter date = DateTimeFormatter.ofPattern('yyyyMMdd')
+    DateTimeFormatter local = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss")
+    ZonedDateTime today = ZonedDateTime.now(ZONE).withHour(0).withMinute(0).withSecond(0).withNano(0)
+    Closure allDay = { String title, int from, int to, List<String> extra = [] ->
+      (['BEGIN:VEVENT', "SUMMARY:${title}", "DTSTART;VALUE=DATE:${today.plusDays(from).format(date)}",
+        "DTEND;VALUE=DATE:${today.plusDays(to).format(date)}"] + extra + ['END:VEVENT']).join('\r\n')
+    }
+    String ics = [
+      allDay('Break', -3, 4),
+      allDay('Over', -5, 0),
+      allDay('Single', 1, 2),
+      allDay('Trip', 2, 5),
+      allDay('Weekend', -8, -5, ['RRULE:FREQ=WEEKLY']),
+      ['BEGIN:VEVENT', 'SUMMARY:Overnight', "DTSTART:${today.plusDays(1).withHour(19).format(local)}",
+       "DTEND:${today.plusDays(2).withHour(9).format(local)}", 'END:VEVENT'].join('\r\n')
+    ].join('\r\n')
+
+    when:
+    driver.processCalendarData(new AsyncResponse(data: ics), null,
+      [eventLookAheadDays: 14, numberOfEventsToShow: 1, alertWindowDays: 1] as LinkedHashMap)
+    List listed = new JsonSlurper().parseText(driver.events.find { it.name == 'upcomingEventsJson' }.value as String) as List
+    Closure lastDay = { String title ->
+      Long millis = listed.find { it.summary == title }.lastDayMillis
+      millis == null ? null : java.time.Instant.ofEpochMilli(millis).atZone(ZONE).toLocalDate()
+    }
+
+    then: 'Weekend repeats weekly: one occurrence is under way (day -1 to 1), the next starts on day 6'
+    listed*.summary == ['Break', 'Weekend', 'Single', 'Overnight', 'Trip', 'Weekend']
+    lastDay('Break') == today.plusDays(3).toLocalDate()
+    lastDay('Weekend') == today.plusDays(1).toLocalDate()
+    lastDay('Trip') == today.plusDays(4).toLocalDate()
+    lastDay('Single') == null
+    lastDay('Overnight') == null
+    driver.events.find { it.name == 'nextEventSummary' }.value == 'Single'
+  }
+
+  def "a timed multi-day event stored in UTC ends on its hub-local last day"() {
+    given: 'tomorrow 5 PM to the next day 9 PM here, which is a day later again in UTC'
+    DateTimeFormatter utc = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneId.of('UTC'))
+    ZonedDateTime start = ZonedDateTime.now(ZONE).plusDays(1).withHour(17).withMinute(0).withSecond(0).withNano(0)
+    ZonedDateTime end = start.plusDays(1).withHour(21)
+    String ics = ['BEGIN:VEVENT', 'SUMMARY:Retreat', "DTSTART:${utc.format(start)}", "DTEND:${utc.format(end)}",
+      'END:VEVENT'].join('\r\n')
+
+    when:
+    driver.processCalendarData(new AsyncResponse(data: ics), null,
+      [eventLookAheadDays: 14, numberOfEventsToShow: 1, alertWindowDays: 1] as LinkedHashMap)
+    List listed = new JsonSlurper().parseText(driver.events.find { it.name == 'upcomingEventsJson' }.value as String) as List
+
+    then:
+    java.time.Instant.ofEpochMilli(listed[0].lastDayMillis as Long).atZone(ZONE).toLocalDate() == end.toLocalDate()
+  }
+
+  def "each occurrence of a repeating event gets its last day from its own end across daylight saving"() {
+    given: 'a 24 hour series at 04:30 UTC: 11:30 PM here in winter, 12:30 AM in summer'
+    ZoneId utc = ZoneId.of('UTC')
+    ZonedDateTime first = ZonedDateTime.of(2027, 3, 6, 4, 30, 0, 0, utc)
+    Map event = [hasTime: true, startDate: first, sourceEnd: first.plusDays(1), lengthMillis: 86400000L]
+    Closure lastDate = { ZonedDateTime occurrence ->
+      java.time.Instant.ofEpochMilli(driver.lastDayMillis(event, occurrence, driver.extraDays(event)))
+        .atZone(ZONE).toLocalDate().toString()
+    }
+
+    expect:
+    lastDate(first) == '2027-03-06'
+    lastDate(first.plusWeeks(2)) == '2027-03-21'
+  }
+
   def "unescapes iCal text"() {
     expect:
     driver.unescapeICalText('Chai\\, stories\\; a\\nb \\\\ c') == 'Chai, stories; a b \\ c'
