@@ -13,7 +13,7 @@
 //   - Scheduled generation (configurable time)
 //   - Manual generation button
 //   - HTTP webhook endpoint for external triggering
-//   - Global variable storage for Rule Machine access
+//   - Announcement saved as a File Manager text file for Rule Machine
 //   - File Manager memory so already-announced events get shorter reminders
 //   - Optional details from an event's notes or web link, told once
 //   - Optional OpenRouter text-to-speech, saved as an MP3 speakers can play
@@ -47,7 +47,7 @@
 // This app is fully standalone - it intentionally does NOT #include any library.
 // The small slice of helpers it needs (logging, lifecycle hooks, and OAuth token
 // creation) are inlined at the bottom of this file. Everything
-// else it calls (runIn, schedule, setGlobalVar, render, createAccessToken, now)
+// else it calls (runIn, schedule, uploadHubFile, render, createAccessToken, now)
 // is a Hubitat platform built-in.
 
 // Import required classes. groovy.transform.Field must be imported explicitly
@@ -106,6 +106,8 @@ import java.util.Calendar
   ],
   'x-ai/grok-voice-tts-1.0': ['eve', 'ara', 'rex', 'sal', 'leo']
 ]
+// "word = how to say it", one per line. Applied only to the text sent to the voice.
+@Field static final String DEFAULT_PRONUNCIATIONS = 'COSI = Co-sigh'
 // Anything smaller than this is not a spoken announcement.
 @Field static final Integer MIN_AUDIO_BYTES = 1000
 
@@ -306,13 +308,11 @@ definition(
 
 preferences {
   page(name: 'mainPage')
-  page(name: 'generateNowPage')
 }
 
 Map mainPage() {
   migrateSettings()
-  state.remove('generationPageEntered')
-  state.remove('generationInProgress')
+  state.remove('generationPageEntered')  // left by the former Generate Now page
   dynamicPage(name: 'mainPage', title: 'Morning Announcement Configuration', install: true, uninstall: true) {
     section('<b>Input Devices</b>') {
       paragraph 'Select devices and their attributes that contain the information for your morning announcement.'
@@ -436,11 +436,7 @@ Map mainPage() {
     }
 
     section('<b>Output Settings</b>') {
-      input 'globalVariableName', 'text',
-        title: 'Global Variable Name',
-        required: true,
-        defaultValue: 'morningAnnouncement',
-        description: 'The global variable name for Rule Machine access (e.g., %globalVars.morningAnnouncement%)'
+      paragraph "<small>Each announcement is saved to <a href='/local/${textFileName()}' target='_blank'>${textFileName()}</a> in File Manager. In Rule Machine, use <b>Set Variable</b> to set a <b>local</b> String variable to the contents of that file, then speak the variable. Like other File Manager files, it can likely be opened by anyone on your network.</small>"
     }
 
     section('<b>Spoken Audio</b> (OpenRouter text-to-speech)') {
@@ -448,6 +444,7 @@ Map mainPage() {
       if (settings.enableSpeech) {
         input 'ttsModel', 'enum', title: 'Voice Model', options: TTS_MODELS, required: true, defaultValue: DEFAULT_TTS_MODEL, submitOnChange: true
         input 'ttsVoice', 'enum', title: 'Voice', options: availableVoices(), required: false, defaultValue: resolveTtsVoice()
+        input 'pronunciations', 'textarea', title: 'Pronunciations (one per line, e.g. COSI = Co-sigh)', required: false, rows: 4, defaultValue: DEFAULT_PRONUNCIATIONS
         input 'audioUrlVariableName', 'text', title: 'Global Variable for the Audio URL', required: true, defaultValue: 'morningAnnouncementUrl'
         paragraph '<small>Create that <b>String</b> hub variable first, then have your rules run <b>Play Track</b> with it. It is emptied when a new announcement starts and filled only once its audio is saved, so an empty value means there is no audio to play. The announcement text is sent to the voice provider, and the MP3 in File Manager can likely be opened by anyone on your network.</small>'
         if (state.audioUrl) {
@@ -462,10 +459,9 @@ Map mainPage() {
     }
 
     section('<b>Testing & Manual Control</b>') {
-      if (state.lastAnnouncement) {
-        paragraph "<b>Last Generated:</b> ${state.lastGenerated ?: 'Never'}<br><b>Last Announcement:</b><br>${state.lastAnnouncement}"
-      }
-      href(name: 'generateNow', title: 'Generate Announcement Now', description: 'Click to test generation', page: 'generateNowPage')
+      input 'generateNow', 'button', title: 'Generate Announcement Now'
+      // Re-rendered in place through processServerSideRender().
+      paragraph "<span class='ssr-app-state-${app.id}-generation'>${renderGeneration()}</span>"
     }
 
     section('<b>Webhook Access</b>') {
@@ -487,33 +483,41 @@ Map mainPage() {
   }
 }
 
-Map generateNowPage() {
-  if (!state.generationPageEntered) {
-    state.generationPageEntered = true
-    state.generationInProgress = true
-    state.lastAnnouncement = null
-    state.lastGenerated = null
-    runIn(0, 'generateAnnouncement')
-  }
+/**
+ * renderGeneration() - The status or latest announcement shown on the page.
+ */
+private String renderGeneration() {
+  if (state.generationInProgress) { return '<i>Generation in progress...</i>' }
+  if (!state.lastAnnouncement) { return 'No announcement yet.' }
+  // Escaped: the text can include wording taken from web pages and calendars.
+  String text = state.lastAnnouncement.toString().replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+  return "<b>Last Generated:</b> ${state.lastGenerated ?: 'Never'}<br><b>Last Announcement:</b><br>${text}"
+}
 
-  dynamicPage(name: 'generateNowPage', title: 'Generate Announcement', nextPage: 'mainPage') {
-    section {
-      if (state.generationInProgress) {
-        paragraph "<span class='app-state-${app.id}-generationStatus'><i>&lt;generating...&gt;</i></span>"
-      } else if (state.lastAnnouncement) {
-        paragraph "<b>Generated at <span class='app-state-${app.id}-generatedTime'>${state.lastGenerated}</span></b><br><br><span class='app-state-${app.id}-generatedText'>${state.lastAnnouncement}</span>"
-      } else {
-        paragraph "<span class='app-state-${app.id}-generationStatus'>Generation failed. Check logs for details.</span>"
-      }
-    }
-  }
+String processServerSideRender(Map event) {
+  return event?.name == 'generation' ? renderGeneration() : ''
+}
+
+// A separate execution, so the state the page reads has been saved first.
+void refreshGenerationDisplay() {
+  app.sendEvent(name: 'generation', value: 'updated', isStateChange: true)
+}
+
+// Only a run started from the button has a page waiting for it.
+private void finishGenerationDisplay() {
+  if (!state.generationInProgress) { return }
+  state.generationInProgress = false
+  runInMillis(200, 'refreshGenerationDisplay')
 }
 
 /**
  * appButtonHandler() - Handles preference page buttons.
  */
 void appButtonHandler(String buttonName) {
-  if (buttonName == 'resetPrompts') {
+  if (buttonName == 'generateNow') {
+    state.generationInProgress = true
+    runIn(1, 'generateAnnouncement')
+  } else if (buttonName == 'resetPrompts') {
     PROMPT_SETTING_NAMES.each { String name -> app.removeSetting(name) }
     logInfo('Prompts reset to defaults')
   } else if (buttonName == 'clearMemory') {
@@ -531,6 +535,15 @@ void appButtonHandler(String buttonName) {
  * updated(), and generation, because saving new code does not call updated().
  */
 private void migrateSettings() {
+  if (settings.globalVariableName) {
+    // The text now lives in a file. Empty the old variable so it cannot go stale.
+    try {
+      setGlobalVar(settings.globalVariableName, '')
+    } catch (Exception e) {
+      logDebug("Could not empty the old variable: ${e.message}")
+    }
+    app.removeSetting('globalVariableName')
+  }
   PROMPT_SETTING_NAMES.each { String name ->
     if (isLegacyDefaultPrompt(settings[name]?.toString())) {
       app.removeSetting(name)
@@ -595,6 +608,7 @@ void uninstalled() {
   unsubscribe()
   deleteFileIfPresent(memoryFileName())
   deleteFileIfPresent(audioFileName())
+  deleteFileIfPresent(textFileName())
 }
 
 /**
@@ -775,6 +789,7 @@ void generateAnnouncement(Map options = null) {
     logError("Failed to generate announcement: ${e.message}")
     state.lastAnnouncement = "Error: ${e.message}"
     state.lastGenerated = new Date().format('yyyy-MM-dd HH:mm:ss')
+    finishGenerationDisplay()
   }
 }
 
@@ -1323,6 +1338,20 @@ private void runSinglePass(String todayDate, String weatherReport, String weathe
   }
 }
 
+private String textFileName() {
+  return "morningAnnouncement-${app.id}.txt"
+}
+
+// A file, because hub variables are limited to 1024 characters.
+private void saveAnnouncementFile(String announcement) {
+  try {
+    uploadHubFile(textFileName(), announcement.getBytes('UTF-8'))
+    logInfo("Saved announcement to ${textFileName()}")
+  } catch (Exception e) {
+    logWarn("Could not save ${textFileName()}: ${e.message}")
+  }
+}
+
 /**
  * storeAnnouncement() - Store the final announcement text. A non-null mentions
  * list also records this announcement in memory.
@@ -1334,11 +1363,7 @@ private void storeAnnouncement(String text, List mentions) {
     state.lastAnnouncement = announcement
     state.lastGenerated = new Date().format('yyyy-MM-dd HH:mm:ss')
 
-    // Store in global variable
-    if (settings.globalVariableName) {
-      setGlobalVar(settings.globalVariableName, announcement)
-      logInfo("Stored announcement in global variable: ${settings.globalVariableName}")
-    }
+    saveAnnouncementFile(announcement)
 
     logInfo('Morning announcement stored successfully')
     if (mentions != null) { rememberAnnouncement(announcement, mentions) }
@@ -1347,23 +1372,11 @@ private void storeAnnouncement(String text, List mentions) {
       runIn(1, 'generateSpeech', [data: [runId: atomicState.activeRunId, text: announcement, attempt: 1]])
     }
 
-    // If generation was triggered from the UI page, send events for dynamic update
-    if (state.generationInProgress) {
-      state.generationInProgress = false
-      app.sendEvent(name: 'generationStatus', value: 'Complete!')
-      app.sendEvent(name: 'generatedText', value: announcement)
-      app.sendEvent(name: 'generatedTime', value: state.lastGenerated)
-    }
+    finishGenerationDisplay()
 
   } catch (Exception e) {
     logError("Failed to store announcement: ${e.message}")
-    // Also notify the UI of failure
-    if (state.generationInProgress) {
-      state.generationInProgress = false
-      app.sendEvent(name: 'generationStatus', value: "Error: ${e.message}")
-      app.sendEvent(name: 'generatedText', value: "Error: ${e.message}")
-      app.sendEvent(name: 'generatedTime', value: 'Failed')
-    }
+    finishGenerationDisplay()
   }
 }
 
@@ -1803,13 +1816,26 @@ void generateSpeech(Map data) {
   }
 }
 
+// Replaces whole words only, ignoring case. The written announcement is unchanged.
+private String applyPronunciations(String text) {
+  String rules = settings.pronunciations != null ? settings.pronunciations.toString() : DEFAULT_PRONUNCIATIONS
+  String spoken = text
+  rules.split('\n').each { String line ->
+    List<String> pair = line.split('=', 2)*.trim()
+    if (pair.size() != 2 || !pair[0] || !pair[1]) { return }
+    String word = '(?i)(?<![\\p{L}\\p{N}])' + java.util.regex.Pattern.quote(pair[0]) + '(?![\\p{L}\\p{N}])'
+    spoken = spoken.replaceAll(word, java.util.regex.Matcher.quoteReplacement(pair[1]))
+  }
+  return spoken
+}
+
 private byte[] requestSpeech(String text) {
   Map params = [
     uri: OPENROUTER_SPEECH_URL,
     headers: ['Authorization': ('Bearer ' + settings.openRouterApiKey.trim())],
     requestContentType: 'application/json',
     contentType: '*/*',
-    body: JsonOutput.toJson([model: resolveTtsModel(), voice: resolveTtsVoice(), input: text, response_format: 'mp3']),
+    body: JsonOutput.toJson([model: resolveTtsModel(), voice: resolveTtsVoice(), input: applyPronunciations(text), response_format: 'mp3']),
     timeout: 60
   ]
   byte[] audio = null

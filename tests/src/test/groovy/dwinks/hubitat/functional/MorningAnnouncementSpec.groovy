@@ -345,9 +345,6 @@ Output rules:
     app.settings.calendarEventsDevice = calendarDevice('Family', [event('Dinner', app.now() + 7200000L)])
     app.settings.calendarContext1 = 'Family plans'
     app.settings.calendarEventsDevice2 = calendarDevice('Trash', [event('Recycling', app.now() + 7200000L)])
-    String stored = null
-    app.metaClass.setGlobalVar = { String name, Object value -> stored = value }
-    app.settings.globalVariableName = 'announcement'
     app.settings.weatherReportDevice = new MockDevice()
     app.settings.weatherReportDevice.currentValues.forecastSummary = 'Tuesday: Sunny.'
 
@@ -367,13 +364,13 @@ Output rules:
     userMessages[3].contains('CALENDAR SEGMENT (Family):\nsegment 2')
     userMessages[3].contains('CALENDAR SEGMENT (Trash):\nsegment 3')
     app.state.lastAnnouncement == 'segment 4'
-    stored == 'segment 4'
+    new String(files['morningAnnouncement-42.txt'], 'UTF-8') == 'segment 4'
     !app.state.containsKey('chain')
-    files.isEmpty()
+    files.keySet() == ['morningAnnouncement-42.txt'] as Set
   }
 
   private Map storedMemory() {
-    return new JsonSlurper().parseText(new String(files.values().first(), 'UTF-8')) as Map
+    return new JsonSlurper().parseText(new String(files[app.memoryFileName()], 'UTF-8')) as Map
   }
 
   private void rememberYesterday(MockDevice device, String summary, long startMillis) {
@@ -416,7 +413,7 @@ Output rules:
     app.generateAnnouncement()
 
     then:
-    files.isEmpty()
+    !files.containsKey(app.memoryFileName())
 
     when:
     app.generateScheduledAnnouncement()
@@ -492,6 +489,29 @@ Output rules:
     files['morningAnnouncement-42.mp3'].length == 9000
     variables.audioUrl.startsWith('http://192.0.2.10/local/morningAnnouncement-42.mp3?v=')
     app.state.audioUrl == variables.audioUrl
+  }
+
+  def "pronunciations change only whole words in what is sent to the voice"() {
+    given:
+    enableSpeech()
+    app.settings.pronunciations = rules
+    Map request = null
+    stubSpeech { Map body ->
+      request = body
+      new byte[9000]
+    }
+
+    when:
+    app.generateSpeech([runId: 'run', text: "Visit COSI, cosi's trees and the cosine lab.", attempt: 1])
+
+    then:
+    request.input == spoken
+
+    where:
+    rules                                   || spoken
+    null                                    || "Visit Co-sigh, Co-sigh's trees and the cosine lab."
+    'COSI = Koh-sigh\nbad line\nlab = $5'  || "Visit Koh-sigh, Koh-sigh's trees and the cosine \$5."
+    ''                                      || "Visit COSI, cosi's trees and the cosine lab."
   }
 
   def "a new run removes the old audio before generating, so nothing stale can play"() {
@@ -836,6 +856,78 @@ Output rules:
     'http://WWW.Example.org:80/a'     || 'www.example.org'
     'webcal://example.org/a'          || null
     'https://user:pw@example.org/'    || null
+  }
+
+  def "Generate Now stays on the page and shows progress, then the result"() {
+    given:
+    app.settings.aiMode = 'off'
+
+    when:
+    app.appButtonHandler('generateNow')
+
+    then:
+    app.scheduled*.getAt(1) == ['generateAnnouncement']
+    app.processServerSideRender([name: 'generation']) == '<i>Generation in progress...</i>'
+
+    when:
+    app.scheduled.clear()
+    app.generateAnnouncement()
+
+    then:
+    app.scheduled*.getAt(1) == ['refreshGenerationDisplay']
+    app.processServerSideRender([name: 'generation']).contains('Last Announcement:')
+
+    when:
+    app.refreshGenerationDisplay()
+
+    then:
+    app.app.events == [[name: 'generation', value: 'updated', isStateChange: true]]
+  }
+
+  def "the announcement shown on the page is escaped"() {
+    given:
+    app.state.lastAnnouncement = '<script>x</script> & more'
+
+    expect:
+    app.renderGeneration().contains('&lt;script&gt;x&lt;/script&gt; &amp; more')
+  }
+
+  def "a long announcement is saved in full to the text file"() {
+    given:
+    String text = 'A long sentence. ' * 200
+
+    when:
+    app.storeAnnouncement(text, null)
+
+    then:
+    new String(files['morningAnnouncement-42.txt'], 'UTF-8') == text
+    variables.isEmpty()
+  }
+
+  def "a file that cannot be written does not stop speech"() {
+    given:
+    enableSpeech()
+    app.metaClass.uploadHubFile = { String name, byte[] bytes -> throw new IOException('full') }
+
+    when:
+    app.storeAnnouncement('Good morning.', null)
+
+    then:
+    app.state.lastAnnouncement == 'Good morning.'
+    app.scheduled*.getAt(1) == ['generateSpeech']
+  }
+
+  def "the old text variable is emptied and its setting removed"() {
+    given:
+    app.settings.globalVariableName = 'morningAnnouncement'
+    app.app.updatedSettings.globalVariableName = 'morningAnnouncement'
+
+    when:
+    app.migrateSettings()
+
+    then:
+    variables == [morningAnnouncement: '']
+    !app.app.updatedSettings.containsKey('globalVariableName')
   }
 
   def "the daily schedule uses the recording handler"() {
