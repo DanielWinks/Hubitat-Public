@@ -7766,40 +7766,17 @@ Boolean assembleExactGroup(ChildDeviceWrapper groupDevice, Map assembly, Boolean
     return false
   }
   List<String> requiredSet = normalizeGroupPlayerIds(requiredIds)
-  List<String> attachedFollowerIds = []
-  Map<String, List<String>> followersByOldCoordinator = [:].withDefault { [] as List<String> }
-  requiredIds.each { String pid ->
-    if(pid == coordinatorId) { return }
+  // A follower in someone else's group needs no detach: joining it to this coordinator moves it in one step. Only a
+  // required follower that leads outside players has to be released first, so that their group is not left to chance.
+  String leadingFollowerId = requiredIds.find { String pid ->
+    if(pid == coordinatorId) { return false }
     ChildDeviceWrapper f = rinconMap[pid]
-    if(f == null) { return }
-    List<String> fMembers = normalizeGroupPlayerIds(getGroupOperationChildValue(f, 'groupPlayerIds'))
-    if(fMembers.isEmpty()) { return }
-    String fGroupId = getGroupOperationChildValue(f, 'groupId')?.toString()
-    String fCoord = getGroupOperationChildValue(f, 'groupCoordinatorId')?.toString()
-    if(fGroupId == groupId && fCoord == coordinatorId) { return }
-    Boolean hasOutside = fMembers.any { String m -> !requiredSet.contains(m) }
-    if(hasOutside) {
-      if(fCoord) {
-        followersByOldCoordinator[fCoord] << pid
-        attachedFollowerIds << pid
-      }
-    }
+    if(f == null || getGroupOperationChildValue(f, 'groupCoordinatorId')?.toString() != pid) { return false }
+    return normalizeGroupPlayerIds(getGroupOperationChildValue(f, 'groupPlayerIds')).any { String m -> !requiredSet.contains(m) }
   }
-  if(!followersByOldCoordinator.isEmpty()) {
-    String oldCoordId = followersByOldCoordinator.keySet().first()
-    List<String> toDetach = followersByOldCoordinator[oldCoordId].unique()
-    ChildDeviceWrapper detachDevice = rinconMap[oldCoordId]
-    if(detachDevice != null) {
-      if(toDetach.contains(oldCoordId)) {
-        // A required follower leads a group with outside players, and a coordinator cannot simply leave. Any other
-        // followers in that group are detached once its new coordinator is reported.
-        releaseLeadingFollower(assembly, detachDevice, oldCoordId, requiredSet, rinconMap, resend)
-      } else {
-        logDebug("on() detaching requested followers ${toDetach} from old group ${oldCoordId} before exact assembly for ${groupDevice.getDeviceNetworkId()}")
-        sendAssemblyDetach(assembly, detachDevice, oldCoordId, toDetach, null, resend)
-      }
-      return true
-    }
+  if(leadingFollowerId != null) {
+    releaseLeadingFollower(assembly, rinconMap[leadingFollowerId], leadingFollowerId, requiredSet, rinconMap, resend)
+    return true
   }
   Boolean isSolo = !groupId || membersOfDesired.isEmpty() || (membersOfDesired.size() == 1 && membersOfDesired[0] == coordinatorId)
   if(isSolo) {

@@ -5,3 +5,4 @@
 - Fixed HPM issue, likely resulting from beta version feature of HPM. Removed beta entirely, as it's not presently used.
 - Fixed loading of saved Sonos playlists, which failed with an unsupported-playlist error because they carry no metadata.
 - Improved handling of hub load limits: when Hubitat refuses child device events because of excessive load, the app now logs at most one warning per minute, with a count of refused events, instead of one for every event.
+- Faster group activation: speakers that are following another group are now moved straight into the new group instead of being ungrouped first and waited on.
