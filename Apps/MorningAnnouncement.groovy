@@ -165,8 +165,9 @@ Never read out passwords, access codes, phone numbers or email addresses. Plain 
   // The 994-character calendar default as saved with its <...> placeholders stripped.
   '955:-176602587',
   '1805:748057904', '1623:741767096', '1292:1798966635',
-  '1610:1258773444', '1558:1561122717', '1180:-771196750'
-]
+  '1610:1258773444', '1558:1561122717', '1180:-771196750',
+  '1630:1076847252', '1219:-2142226769'
+]]
 
 @Field static final String DEFAULT_WEATHER_PROMPT = '''You write the weather part of a short morning announcement that is read aloud in a home. Listeners are getting ready for the day and want to know what to wear, what to take, and whether anything will disrupt their plans.
 
@@ -241,7 +242,8 @@ Return only the sentences for this calendar, as short as the events allow. Spell
 THE INPUT
 - TODAY IS: today's day and date.
 - WEATHER SEGMENT: may be missing.
-- CALENDAR SEGMENT (name): zero or more, one per calendar.
+- CALENDAR SEGMENT (name): zero or more, one per calendar. Some are marked HIGHEST PRIORITY.
+- EVENT DETAILS: may be missing. Extra facts about some of the events.
 
 STRUCTURE
 1. One short greeting with the day and date, such as "Good morning, it's Tuesday, December eighth." Take both from TODAY IS and never work them out yourself.
@@ -253,7 +255,19 @@ COMBINING THE CALENDARS
 - Merge all calendar segments into one flow, organized by day and not by calendar.
 - Introduce each day once, and say an item only once even if two segments mention it.
 - Do not read out calendar names or segment labels unless a listener needs them to understand who an item is for.
-- Keep brief reminders brief, and place them after everything else.
+- Keep brief reminders brief, and place them after everything else, except high priority ones, which stay with their day.
+
+PRIORITY
+- Items in a segment marked HIGHEST PRIORITY are the most important content after weather alerts.
+- Include every one of them, each named individually. Never drop, merge, summarize or shorten away any of them, including brief reminders.
+- Within each day, say them before items from other calendars.
+- The word limits below do not apply to them. If the announcement is too long, shorten the weather and the other calendars instead.
+- Do not say that something is high priority.
+
+EVENT DETAILS
+- Work each one into the sentence about its event, or right after it, shortened so it flows.
+- Never collect them at the end or introduce them as more information. Include every one.
+- They do not count toward the word limit.
 
 KEEP THE FACTS
 - Do not change any number, temperature, day, date, time, name or event.
@@ -280,7 +294,7 @@ Structure:
 1. One short greeting with the day and date from the "Today is" line, with the date spoken naturally. Never work out the weekday yourself.
 2. Any active weather alert first (what, when, what to do).
 3. Weather for the time still ahead: the rest of today, then tonight in one brief clause. Ignore periods that have ended or are about to end, such as "Overnight" in the morning. Mention wind only if it affects plans. At most one practical tip.
-4. Calendar items ordered today, tomorrow, later. Use ABOUT THIS CALENDAR to decide how to phrase them and what matters, and follow any instructions it contains. Each event line already starts with its correct day and date; never work out, add or change a day, date or time. For today and tomorrow you may leave the date out. Items under ALREADY ANNOUNCED were covered on an earlier morning: remind about them in one short sentence, and never leave them out.
+4. Calendar items ordered today, tomorrow, later. Use ABOUT THIS CALENDAR to decide how to phrase them and what matters, and follow any instructions it contains. Each event line already starts with its correct day and date; never work out, add or change a day, date or time. For today and tomorrow you may leave the date out. Items under ALREADY ANNOUNCED were covered on an earlier morning: remind about them in one short sentence, and never leave them out. If ABOUT THIS CALENDAR says HIGHEST PRIORITY, name every one of its items individually, say them first within each day, and never drop or merge them, even beyond the word limit. Work any EVENT DETAILS into the sentence about their event.
 5. A sign-off of no more than one short sentence.
 
 Style: short, natural spoken sentences; "46 degrees", "8 AM", "miles per hour". No filler, no invented details, no section names. Under 220 words. Leave out missing topics without remarking on them.
@@ -379,13 +393,13 @@ Map mainPage() {
         input 'maxTokensPerStage', 'number',
           title: 'Max Tokens per Stage',
           required: false,
-          defaultValue: 800,
+          defaultValue: 2000,
           range: '100..4096',
           description: 'Token cap for each individual stage call (weather, each calendar, weaver).'
         input 'stageDelaySeconds', 'number',
           title: 'Delay Between Stages & Retries (seconds)',
           required: false,
-          defaultValue: 7,
+          defaultValue: 3,
           range: '0..60',
           description: 'Spacing between OpenRouter calls, also applied before a retry. Helps stay under per-model rate limits. The default is comfortable for paid models; increase it if you select a rate-limited :free model.'
 
@@ -1586,7 +1600,8 @@ void runStageCalendar(Map data = null) {
 }
 
 private void finishCalendar(Map chain, Map calendar, String summary) {
-  chain.calendarSummaries << [name: calendar.name, text: summary]
+  chain.calendarSummaries << [name: calendar.name, text: summary,
+    priority: calendar.context?.toString()?.toUpperCase()?.contains('HIGHEST PRIORITY') ?: false]
   chain.calendarIndex = ((chain.calendarIndex ?: 0) as int) + 1
   chain.attempts.calendar = 0
   state.chain = chain
@@ -1631,7 +1646,8 @@ void runStageWeaver(Map data = null) {
       sb.append('WEATHER SEGMENT:\n').append(weatherSummary).append('\n\n')
     }
     calendarSummaries.each { segment ->
-      sb.append("CALENDAR SEGMENT (${segment.name}):\n").append(segment.text).append('\n\n')
+      String mark = segment.priority ? ' [HIGHEST PRIORITY]' : ''
+      sb.append("CALENDAR SEGMENT (${segment.name})${mark}:\n").append(segment.text).append('\n\n')
     }
     String content = "${sb}${eventDetailsContent()}".toString().trim()
 
@@ -1685,7 +1701,7 @@ void runStageWeaver(Map data = null) {
  * we stay under rate limits). A delay of 0 runs immediately.
  */
 private void scheduleNextStage(String methodName, String runId) {
-  Integer delay = (settings.stageDelaySeconds != null ? settings.stageDelaySeconds : 7) as Integer
+  Integer delay = (settings.stageDelaySeconds != null ? settings.stageDelaySeconds : 3) as Integer
   if (delay < 0) { delay = 0 }
   logDebug("Scheduling ${methodName} in ${delay}s")
   runIn(delay, methodName, [overwrite: false, data: [runId: runId]])
@@ -1697,7 +1713,7 @@ private void scheduleNextStage(String methodName, String runId) {
  * calendar, weaver) retries once and every call hits the 30s HTTP timeout.
  */
 private Map computeGenerationTime() {
-  Integer delay = (settings.stageDelaySeconds != null ? settings.stageDelaySeconds : 7) as Integer
+  Integer delay = (settings.stageDelaySeconds != null ? settings.stageDelaySeconds : 3) as Integer
   if (delay < 0) { delay = 0 }
   Integer httpTimeout = 30      // matches timeout used in callOpenRouterDirect
   int calendarStages = 0
@@ -2056,7 +2072,7 @@ private String resolveModel() {
  * are sent as distinct role-tagged messages.
  */
 private Map buildOpenRouterRequest(String systemPrompt, String content, Integer maxTokens = null) {
-  Integer tokenCap = maxTokens ?: ((settings.maxTokensPerStage != null ? settings.maxTokensPerStage : 800) as Integer)
+  Integer tokenCap = maxTokens ?: ((settings.maxTokensPerStage != null ? settings.maxTokensPerStage : 2000) as Integer)
   String model = resolveModel()
   Map requestBody = [
     model: model,

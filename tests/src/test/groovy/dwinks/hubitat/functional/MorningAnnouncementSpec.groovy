@@ -343,7 +343,7 @@ Output rules:
     app.settings.openRouterApiKey = 'key'
     app.settings.calendarCount = 2
     app.settings.calendarEventsDevice = calendarDevice('Family', [event('Dinner', app.now() + 7200000L)])
-    app.settings.calendarContext1 = 'Family plans'
+    app.settings.calendarContext1 = 'Highest priority. Family plans'
     app.settings.calendarEventsDevice2 = calendarDevice('Trash', [event('Recycling', app.now() + 7200000L)])
     app.settings.weatherReportDevice = new MockDevice()
     app.settings.weatherReportDevice.currentValues.forecastSummary = 'Tuesday: Sunny.'
@@ -359,9 +359,9 @@ Output rules:
     then:
     userMessages.size() == 4
     userMessages[0].contains('ANNOUNCEMENT TIME:')
-    userMessages[1].contains('ABOUT THIS CALENDAR: Family plans')
+    userMessages[1].contains('ABOUT THIS CALENDAR: Highest priority. Family plans')
     userMessages[2].contains('CALENDAR NAME: Trash')
-    userMessages[3].contains('CALENDAR SEGMENT (Family):\nsegment 2')
+    userMessages[3].contains('CALENDAR SEGMENT (Family) [HIGHEST PRIORITY]:\nsegment 2')
     userMessages[3].contains('CALENDAR SEGMENT (Trash):\nsegment 3')
     app.state.lastAnnouncement == 'segment 4'
     new String(files['morningAnnouncement-42.txt'], 'UTF-8') == 'segment 4'
