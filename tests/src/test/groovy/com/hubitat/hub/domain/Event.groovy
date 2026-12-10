@@ -9,6 +9,7 @@ class Event {
   String descriptionText
   Object device
   Long deviceId
+  boolean physical
   Date date = new Date()
   String getName() { name }
   Object getValue() { value }
@@ -18,4 +19,5 @@ class Event {
   BigDecimal getNumberValue() { value as BigDecimal }
   String getUnit() { unit }
   Object getDevice() { device }
+  boolean isPhysical() { physical }
 }
