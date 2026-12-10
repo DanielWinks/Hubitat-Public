@@ -338,7 +338,7 @@ Output rules:
     List<String> userMessages = []
     stubOpenRouter { String content ->
       userMessages << content
-      "segment ${userMessages.size()}".toString()
+      "segment ${userMessages.size()}.".toString()
     }
     app.settings.openRouterApiKey = 'key'
     app.settings.calendarCount = 2
@@ -361,10 +361,10 @@ Output rules:
     userMessages[0].contains('ANNOUNCEMENT TIME:')
     userMessages[1].contains('ABOUT THIS CALENDAR: Highest priority. Family plans')
     userMessages[2].contains('CALENDAR NAME: Trash')
-    userMessages[3].contains('CALENDAR SEGMENT (Family) [HIGHEST PRIORITY]:\nsegment 2')
-    userMessages[3].contains('CALENDAR SEGMENT (Trash):\nsegment 3')
-    app.state.lastAnnouncement == 'segment 4'
-    new String(files['morningAnnouncement-42.txt'], 'UTF-8') == 'segment 4'
+    userMessages[3].contains('CALENDAR SEGMENT (Family) [HIGHEST PRIORITY]:\nsegment 2.')
+    userMessages[3].contains('CALENDAR SEGMENT (Trash):\nsegment 3.')
+    app.state.lastAnnouncement == 'segment 4.'
+    new String(files['morningAnnouncement-42.txt'], 'UTF-8') == 'segment 4.'
     !app.state.containsKey('chain')
     files.keySet() == ['morningAnnouncement-42.txt'] as Set
   }
@@ -428,7 +428,7 @@ Output rules:
     app.settings.aiMode = 'multiStage'
     app.settings.openRouterApiKey = 'key'
     app.settings.calendarEventsDevice = calendarDevice('Family', [event('Party', app.now() + 4 * 86400000L)])
-    stubOpenRouter { String content -> 'spoken' }
+    stubOpenRouter { String content -> 'spoken.' }
 
     when:
     app.generateScheduledAnnouncement()
@@ -440,7 +440,7 @@ Output rules:
 
     then:
     storedMemory().events.values()*.summary == ['Party']
-    storedMemory().announcements*.text == ['spoken']
+    storedMemory().announcements*.text == ['spoken.']
   }
 
   def "history older than 30 days is pruned"() {
@@ -638,7 +638,7 @@ Output rules:
     app.metaClass.httpPost = { Map params, Closure handler ->
       Map body = new JsonSlurper().parseText(params.body as String) as Map
       requests << body
-      String text = body.messages[0].content.startsWith('You describe one event') ? 'DETAIL: A winter wonderland with a yeti.\nESSENTIALS: Noon to three at the museum.' : 'spoken'
+      String text = body.messages[0].content.startsWith('You describe one event') ? 'DETAIL: A winter wonderland with a yeti.\nESSENTIALS: Noon to three at the museum.' : 'spoken.'
       handler.call([status: 200, data: [
         usage: body.tools ? [server_tool_use_details: [tool_calls_executed: pagesRead]] : [:],
         choices: [[finish_reason: 'stop', message: [content: text]]]
@@ -674,7 +674,7 @@ Output rules:
     weaver.contains('EVENT DETAILS (work each into the sentence')
     weaver.contains('- Season of Celebrations: A winter wonderland with a yeti.')
     requests[1..-2].every { !it.messages[1].content.contains('winter wonderland') }
-    app.state.lastAnnouncement == 'spoken'
+    app.state.lastAnnouncement == 'spoken.'
     Map entry = storedMemory().details.values().first()
     entry.told == app.memoryDate(app.now())
     !app.state.containsKey('prep')
@@ -750,7 +750,7 @@ Output rules:
     app.metaClass.httpPost = { Map params, Closure handler ->
       Map body = new JsonSlurper().parseText(params.body as String) as Map
       String text = body.messages[0].content.startsWith('You describe one event') ? 'DETAIL: Open noon to three.\nESSENTIALS: Noon.' :
-        (body.messages[1].content.contains('SEGMENT') ? '' : 'segment')
+        (body.messages[1].content.contains('SEGMENT') ? '' : 'segment.')
       handler.call([status: 200, data: [usage: [server_tool_use_details: [tool_calls_executed: 1]],
         choices: [[message: [content: text]]]]])
     }
@@ -760,7 +760,7 @@ Output rules:
     runToEnd()
 
     then:
-    app.state.lastAnnouncement.endsWith('segment Open noon to three.')
+    app.state.lastAnnouncement.endsWith('segment. Open noon to three.')
   }
 
   def "entries sharing a title and start get no details, since they cannot be told apart"() {
@@ -796,7 +796,7 @@ Output rules:
     then:
     requests.every { !it.messages[1].content.contains('winter wonderland') }
     storedMemory().details == [:]
-    app.state.lastAnnouncement == 'spoken'
+    app.state.lastAnnouncement == 'spoken.'
   }
 
   def "an event with only notes is described from them, without reading any page"() {
@@ -809,7 +809,7 @@ Output rules:
       Map body = new JsonSlurper().parseText(params.body as String) as Map
       requests << body
       handler.call([status: 200, data: [choices: [[message: [
-        content: requests.size() == 1 ? 'DETAIL: A shared dinner.\nESSENTIALS: Bring a dish.' : 'spoken']]]]])
+        content: requests.size() == 1 ? 'DETAIL: A shared dinner.\nESSENTIALS: Bring a dish.' : 'spoken.']]]]])
     }
 
     when:
@@ -939,6 +939,32 @@ Output rules:
     !app.app.updatedSettings.containsKey('globalVariableName')
   }
 
+  def "a reply cut off with finish_reason #reason and text '#text' is never published"() {
+    given:
+    app.settings.aiMode = 'multiStage'
+    app.settings.openRouterApiKey = 'key'
+    app.settings.calendarEventsDevice = calendarDevice('Family', [event('Party', app.now() + 7200000L)])
+    app.metaClass.httpPost = { Map params, Closure handler ->
+      Map body = new JsonSlurper().parseText(params.body as String) as Map
+      boolean weaver = body.messages[1].content.contains('SEGMENT')
+      handler.call([status: 200, data: [choices: [[finish_reason: weaver ? reason : 'stop',
+        message: [content: weaver ? text : 'Party today.']]]]])
+    }
+
+    when:
+    app.generateAnnouncement()
+    runToEnd()
+
+    then: 'the complete segments are used instead'
+    app.state.lastAnnouncement.endsWith('Party today.')
+    !app.state.lastAnnouncement.contains('10 AM to 5')
+
+    where:
+    reason   | text
+    'length' | 'Open Saturday 10 AM to 5 PM.'
+    'stop'   | 'Open Saturday 10 AM to 5'
+  }
+
   def "the daily schedule uses the recording handler"() {
     given:
     app.settings.enableSchedule = true
@@ -964,7 +990,7 @@ Output rules:
         weaverInput = content
         return ''
       }
-      'calendar segment'
+      'calendar segment.'
     }
 
     when: 'both the weather stage and the weaver fail every attempt'

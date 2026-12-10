@@ -167,7 +167,7 @@ Never read out passwords, access codes, phone numbers or email addresses. Plain 
   '1805:748057904', '1623:741767096', '1292:1798966635',
   '1610:1258773444', '1558:1561122717', '1180:-771196750',
   '1630:1076847252', '1219:-2142226769'
-]]
+]
 
 @Field static final String DEFAULT_WEATHER_PROMPT = '''You write the weather part of a short morning announcement that is read aloud in a home. Listeners are getting ready for the day and want to know what to wear, what to take, and whether anything will disrupt their plans.
 
@@ -2034,10 +2034,14 @@ private Map callOpenRouterDirect(String systemPrompt, String content, Integer ma
 
     if (responseStatus == 200 && responseData) {
       String text = extractTextFromResponse(responseData)
-      if (text) {
-        return [success: true, text: text]
+      if (!text) {
+        return [success: false, error: 'Empty or incomplete text in OpenRouter response']
       }
-      return [success: false, error: 'Empty text in OpenRouter response']
+      // A reply can stop mid-sentence and still report that it finished.
+      if (!endsSentence(text)) {
+        return [success: false, error: "reply ended mid-sentence: ...${text.takeRight(40)}".toString()]
+      }
+      return [success: true, text: text]
     }
     return [success: false, error: "OpenRouter API returned status ${responseStatus}"]
 
@@ -2052,6 +2056,11 @@ private Map callOpenRouterDirect(String systemPrompt, String content, Integer ma
   } catch (Exception e) {
     return [success: false, error: "HTTP exception: ${e.message}"]
   }
+}
+
+@CompileStatic
+private boolean endsSentence(String text) {
+  return text ==~ /(?s).*[.!?]["'\u201d\u2019)\]]*/
 }
 
 /**
@@ -2116,7 +2125,8 @@ private String extractTextFromResponse(def responseData) {
       def first = responseData.choices[0]
       String finishReason = first?.finish_reason
       if (finishReason && finishReason != 'stop') {
-        logWarn("OpenRouter text may be truncated/filtered. finish_reason=${finishReason}")
+        logWarn("Discarding an incomplete OpenRouter reply: finish_reason=${finishReason}")
+        return null
       }
       String text = first?.message?.content
       return text?.trim()
