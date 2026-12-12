@@ -5,7 +5,12 @@ Sonos Advanced (SAC) Publisher for the C7 hub.
 Publishes the Sonos Advanced app and all of its component drivers to the
 C7 hub (HUB_HOST below) with no arguments and no prompting. Each file is
 matched on the hub by its definition name + namespace and updated in
-place; if no match exists, it is created.
+place; if no match exists, it is created. Before updating, the hub copy
+is downloaded and its definition fields (author, description, importUrl)
+and metadata sets (capabilities, attributes, commands) are compared with
+the local file; a name-only match that contradicts the local file on
+every comparable field is refused (kind "mismatch") instead of
+overwritten.
 
 Usage:
     python3 scripts/hubitat_publish.py
@@ -90,6 +95,26 @@ NAMESPACE_RE = re.compile(r"""namespace\s*:\s*["']([^"']+)["']""")
 # child-app references like app(name:..., appName:..., namespace:...)) can
 # never be mistaken for the code's own identity.
 DEFINITION_START_RE = re.compile(r"^\s*definition\s*\(", re.MULTILINE)
+
+# Quoted scalar inside a definition(...) block: key: 'value' or key: "value"
+DEFINITION_SCALAR_RE = re.compile(r"""([A-Za-z_]\w*)\s*:\s*["']([^"']*)["']""")
+
+# Driver metadata-set entries, matched after comment stripping.
+CAPABILITY_RE = re.compile(r"""\bcapability\s+["']([^"']+)["']""")
+ATTRIBUTE_RE = re.compile(r"""\battribute\s+["']([^"']+)["']""")
+COMMAND_RE = re.compile(r"""\bcommand\s+["']([^"']+)["']""")
+
+# Definition fields compared between the local file and the hub copy after
+# the name+namespace match (name/namespace themselves are the match keys).
+IDENTITY_FIELD_KEYS = ("author", "description", "importUrl")
+
+# Metadata sets compared by overlap, as (kind, pattern) pairs. Apps simply
+# have empty sets, which compare as neutral.
+METADATA_SET_RES = (
+    ("capabilities", CAPABILITY_RE),
+    ("attributes", ATTRIBUTE_RE),
+    ("commands", COMMAND_RE),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -257,24 +282,269 @@ def _extract_compile_detail(body):
     return "\n".join(parts) if parts else "empty response from hub"
 
 
-def get_hub_version(host, code_type, code_id):
-    """Fetch the current version of a code file from the hub. Returns int or None."""
+def fetch_hub_code(host, code_type, code_id):
+    """Download one code file from the hub.
+
+    Returns {"version": int|None, "source": str|None}. A non-200 response,
+    an unparseable body, or firmware that omits the source yields None for
+    that field; timeouts and connection errors still raise, as before.
+    """
     url = f"http://{host}/{code_type}/ajax/code?id={code_id}"
     status, body, _, _ = _open(_create_req(url), timeout=LIST_TIMEOUT_SECONDS)
 
+    result = {"version": None, "source": None}
     if status == 200:
         try:
             data = json.loads(body)
+        except json.JSONDecodeError:
+            return result
+        try:
             # Hubitat returns the code id as a JSON string on some firmware,
             # while callers may pass an integer from the user-code list.
             if str(data.get("id")) == str(code_id):
                 version = data.get("version")
-                return int(version) if version is not None else None
-        except json.JSONDecodeError:
-            pass
+                result["version"] = int(version) if version is not None else None
+                source = data.get("source")
+                result["source"] = source if isinstance(source, str) and source else None
         except (TypeError, ValueError):
             pass
+    return result
+
+
+def get_hub_version(host, code_type, code_id):
+    """Fetch the current version of a code file from the hub. Returns int or None."""
+    return fetch_hub_code(host, code_type, code_id)["version"]
+
+
+# ---------------------------------------------------------------------------
+# Match verification: after the name+namespace match, the hub copy is
+# downloaded and its definition fields and metadata sets are compared with
+# the local file, to catch a same-name different-file before overwriting it.
+# ---------------------------------------------------------------------------
+def _consume_string(source, i, out):
+    """Append the quoted literal starting at i (source[i] is ' or ") to out.
+    Returns the index just past the literal. Handles escapes and Groovy
+    triple-quoted strings."""
+    ch = source[i]
+    quote = ch * 3 if source.startswith(ch * 3, i) else ch
+    out.append(quote)
+    i += len(quote)
+    n = len(source)
+    while i < n and not source.startswith(quote, i):
+        if source[i] == "\\" and i + 1 < n:
+            out.append(source[i:i + 2])
+            i += 2
+        else:
+            out.append(source[i])
+            i += 1
+    if i < n:
+        out.append(quote)
+        i += len(quote)
+    return i
+
+
+def _skip_comment(source, i):
+    """If a // or /* comment starts at i, return the index past it (keeping
+    the trailing newline for //); else return None."""
+    if source[i] != "/" or i + 1 >= len(source):
+        return None
+    nxt = source[i + 1]
+    if nxt == "/":
+        end = source.find("\n", i)
+        return len(source) if end == -1 else end
+    if nxt == "*":
+        end = source.find("*/", i + 2)
+        return len(source) if end == -1 else end + 2
     return None
+
+
+def _strip_groovy_comments(source):
+    """Remove // and /* */ comments, leaving string literals intact."""
+    out = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "'" or ch == '"':
+            i = _consume_string(source, i, out)
+        elif ch == "/":
+            skipped = _skip_comment(source, i)
+            if skipped is None:
+                out.append(ch)
+                i += 1
+            else:
+                i = skipped
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def definition_block(source):
+    """Return the text inside the definition(...) parens, or "".
+
+    Scanned with string/comment awareness so a description containing
+    parentheses cannot end the block early. "" is fail-safe: no scalars.
+    """
+    found = DEFINITION_START_RE.search(source or "")
+    if not found:
+        return ""
+    chars = []
+    depth = 1
+    i = found.end()  # just past "definition("
+    n = len(source)
+    while i < n and depth > 0:
+        ch = source[i]
+        if ch == "'" or ch == '"':
+            i = _consume_string(source, i, chars)
+        elif ch == "/":
+            skipped = _skip_comment(source, i)
+            if skipped is None:
+                chars.append(ch)
+                i += 1
+            else:
+                i = skipped
+        elif ch == "(":
+            depth += 1
+            chars.append(ch)
+            i += 1
+        elif ch == ")":
+            depth -= 1
+            if depth > 0:
+                chars.append(ch)
+            i += 1
+        else:
+            chars.append(ch)
+            i += 1
+    return "".join(chars) if depth == 0 else ""
+
+
+def extract_definition_scalars(source):
+    """Map of quoted key: 'value' pairs from the definition(...) block."""
+    return dict(DEFINITION_SCALAR_RE.findall(definition_block(source or "")))
+
+
+def extract_metadata_sets(source):
+    """Map each metadata-set kind to the names declared in the source."""
+    stripped = _strip_groovy_comments(source or "")
+    return {kind: set(rx.findall(stripped)) for kind, rx in METADATA_SET_RES}
+
+
+def _short(value, limit=60):
+    """Truncate a value for one-line report messages."""
+    text = str(value)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def _join_names(names, limit=5):
+    """Join a name set for one-line report messages."""
+    shown = sorted(names)[:limit]
+    text = ", ".join(shown)
+    if len(names) > limit:
+        text += ", ..."
+    return text
+
+
+def compare_sources(local_source, hub_source):
+    """Compare identity evidence between the local file and the hub copy.
+
+    Returns {"agreements": [...], "disagreements": [...], "notes": [...]}.
+    A definition field equal on both sides is an agreement; different on
+    both sides is a disagreement; missing on either side is neutral. Each
+    metadata set agrees when the two sides share at least one name and
+    disagrees when both sides are non-empty with zero overlap.
+    """
+    agreements, disagreements, notes = [], [], []
+    local_fields = extract_definition_scalars(local_source or "")
+    hub_fields = extract_definition_scalars(hub_source or "")
+    for key in IDENTITY_FIELD_KEYS:
+        local_value = local_fields.get(key)
+        hub_value = hub_fields.get(key)
+        if local_value is None or hub_value is None:
+            continue  # neutral: nothing to compare
+        if local_value == hub_value:
+            agreements.append("%s matches (%r)" % (key, _short(local_value)))
+        else:
+            disagreements.append(
+                "%s differs (local %r vs hub %r)"
+                % (key, _short(local_value), _short(hub_value))
+            )
+
+    local_sets = extract_metadata_sets(local_source or "")
+    hub_sets = extract_metadata_sets(hub_source or "")
+    for kind, _ in METADATA_SET_RES:
+        local_names = local_sets[kind]
+        hub_names = hub_sets[kind]
+        if not local_names or not hub_names:
+            continue  # neutral: apps have no sets; tolerate one-sided gaps
+        shared = local_names & hub_names
+        if shared:
+            agreements.append(
+                "%d shared %s: %s" % (len(shared), kind, _join_names(shared))
+            )
+        else:
+            disagreements.append(
+                "no shared %s (local: %s; hub: %s)"
+                % (kind, _join_names(local_names), _join_names(hub_names))
+            )
+
+    if not agreements and not disagreements:
+        notes.append("no comparable fields (hub copy has no readable definition)")
+    return {
+        "agreements": agreements,
+        "disagreements": disagreements,
+        "notes": notes,
+    }
+
+
+def match_verdict(match_kind, matched, local_source, hub_source):
+    """Decide whether a name/namespace match may be updated.
+
+    Returns (proceed, lines). The hub copy should declare the identity the
+    list entry matched on; a conflict there is always reported. An exact
+    match always proceeds (name+namespace is authoritative; differences are
+    warnings since the hub copy is expected to be older). A name-only match
+    proceeds only when at least one field agrees: contradictions on every
+    comparable field mean a different file sharing a name, which must not
+    be overwritten.
+    """
+    if not hub_source:
+        return True, [
+            "hub copy could not be downloaded; proceeding on %s match unverified"
+            % match_kind
+        ]
+    hub_fields = extract_definition_scalars(hub_source)
+    conflicts = []
+    for key in ("name", "namespace"):
+        declared = hub_fields.get(key)
+        listed = (matched or {}).get(key)
+        if declared is not None and listed is not None and declared != listed:
+            conflicts.append(
+                "hub copy declares %s %r but the matched entry lists %r"
+                % (key, declared, listed)
+            )
+    comparison = compare_sources(local_source, hub_source)
+    agreements = comparison["agreements"]
+    disagreements = comparison["disagreements"]
+    lines = (
+        ["WARNING: " + item for item in conflicts]
+        + ["verified: " + item for item in agreements]
+        + ["WARNING: " + item for item in disagreements]
+        + list(comparison["notes"])
+    )
+    if match_kind == "name-only" and (disagreements or conflicts) and not agreements:
+        return False, [
+            "MISMATCH: hub copy looks like a different file sharing only the "
+            "name — refusing to overwrite (ID %s left untouched)"
+            % (matched or {}).get("id", "?")
+        ] + lines
+    if match_kind == "name-only":
+        lines.insert(
+            0,
+            "name-only match checked: %d agreement(s), %d disagreement(s)"
+            % (len(agreements), len(disagreements) + len(conflicts)),
+        )
+    return True, lines
 
 
 def create_new_code(host, code_type, source):
@@ -362,9 +632,11 @@ def update_existing_code(host, code_type, code_id, version, source):
 def publish_one(host, code_type, filepath, hub_lists):
     """Publish one SAC file. Returns a result dict:
     {"ok": bool, "kind": str, "message": str} where kind is one of
-    "success", "timeout", "connection", "save", "read", "unexpected",
-    and message is the human-readable report line (with full error
-    detail on failures)."""
+    "success", "timeout", "connection", "save", "read", "mismatch",
+    "unexpected", and message is the human-readable report line (with
+    full error detail on failures). "mismatch" means a name-only match
+    whose downloaded hub copy contradicted the local file on every
+    comparable field, so nothing was overwritten.
     try:
         source = Path(filepath).read_text(encoding="utf-8")
     except (IOError, OSError) as e:
@@ -383,18 +655,30 @@ def publish_one(host, code_type, filepath, hub_lists):
     try:
         if matched:
             code_id = matched["id"]
-            hub_version = get_hub_version(host, code_type, code_id)
+            fetched = fetch_hub_code(host, code_type, code_id)
+            hub_version = fetched["version"]
             if hub_version is None:
                 hub_version = 0
+            proceed, verdict_lines = match_verdict(
+                match_kind, matched, source, fetched["source"]
+            )
+            if not proceed:
+                return {
+                    "ok": False,
+                    "kind": "mismatch",
+                    "message": "FAILED: %s — IDENTITY MISMATCH:\n%s"
+                    % (label, "\n".join(verdict_lines)),
+                }
             new_version = update_existing_code(
                 host, code_type, code_id, hub_version, source
             )
             note = "" if match_kind == "exact" else " (name-only match)"
-            return {
-                "ok": True,
-                "kind": "success",
-                "message": f"OK: {label} → updated ID {code_id}, version {new_version}{note}",
-            }
+            lines = [
+                "OK: %s → updated ID %s, version %s%s"
+                % (label, code_id, new_version, note)
+            ]
+            lines.extend(verdict_lines)
+            return {"ok": True, "kind": "success", "message": "\n".join(lines)}
 
         code_id = create_new_code(host, code_type, source)
         return {

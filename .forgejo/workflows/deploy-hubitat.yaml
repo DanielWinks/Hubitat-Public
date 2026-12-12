@@ -1,0 +1,100 @@
+# Deploy changed Hubitat apps and drivers to the C-7 test hub.
+#
+# Triggers:
+#   - Push to main touching Apps/**/*.groovy or Drivers/**/*.groovy deploys
+#     just those changed files.
+#   - Manual "Run workflow" publishes everything by default (set full=false
+#     to deploy only the files changed in the latest commit instead).
+#
+# Requirements:
+#   - A Forgejo Actions runner whose labels match runs-on below and that can
+#     reach the hub over the LAN (stock images already include python3).
+#   - Optional repo/org secret HUBITAT_HOST to override the default C-7 host
+#     (192.168.1.3). The hub's local code-editor endpoints use no auth, so no
+#     token is needed; keep the runner on a trusted local network.
+#   - The runner must be able to fetch actions/checkout (or vendor a mirror
+#     and point the Checkout step at it).
+#
+# Deploys run one at a time (concurrency group) so two pushes cannot save
+# the same hub file concurrently against a stale version.
+name: Deploy to Hubitat (C-7)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Apps/**/*.groovy'
+      - 'Drivers/**/*.groovy'
+  workflow_dispatch:
+    inputs:
+      full:
+        description: 'Publish every app and driver (not just changed files)'
+        required: false
+        default: true
+        type: boolean
+      hub_host:
+        description: 'Hub host override (empty = HUBITAT_HOST secret, else C-7 default)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hubitat-deploy-c7
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy changed apps and drivers
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find changed files
+        id: diff
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+          FULL: ${{ inputs.full }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$FULL" == "true" ]]; then
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+            : > changed-files.txt
+            echo "Manual run: full publish of every app and driver."
+            exit 0
+          fi
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            base_sha="$(git rev-parse HEAD~1 2>/dev/null || echo '')"
+            head_sha="$(git rev-parse HEAD)"
+          else
+            base_sha="$BEFORE_SHA"
+            head_sha="$PUSH_SHA"
+          fi
+
+          if [[ -z "$base_sha" || "$base_sha" =~ ^0+$ ]]; then
+            git diff-tree --root --no-commit-id --name-only -r "$head_sha" > changed-files.txt
+          else
+            git diff --name-only "$base_sha" "$head_sha" > changed-files.txt
+          fi
+          echo "mode=changed" >> "$GITHUB_OUTPUT"
+          echo "Changed files:"
+          cat changed-files.txt
+
+      - name: Deploy to hub
+        env:
+          HUBITAT_HOST: ${{ secrets.HUBITAT_HOST }}
+          HUB_OVERRIDE: ${{ inputs.hub_host }}
+          MODE: ${{ steps.diff.outputs.mode }}
+        run: |
+          hub="${HUB_OVERRIDE:-$HUBITAT_HOST}"
+          if [[ "$MODE" == "full" ]]; then
+            python3 scripts/hubitat_deploy.py --hub "$hub" --all
+          else
+            python3 scripts/hubitat_deploy.py --hub "$hub" --files-from changed-files.txt
+          fi
