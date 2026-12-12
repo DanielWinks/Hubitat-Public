@@ -636,7 +636,7 @@ def publish_one(host, code_type, filepath, hub_lists):
     "unexpected", and message is the human-readable report line (with
     full error detail on failures). "mismatch" means a name-only match
     whose downloaded hub copy contradicted the local file on every
-    comparable field, so nothing was overwritten.
+    comparable field, so nothing was overwritten."""
     try:
         source = Path(filepath).read_text(encoding="utf-8")
     except (IOError, OSError) as e:

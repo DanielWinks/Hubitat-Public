@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import py_compile
 import tempfile
 import unittest
 from pathlib import Path
@@ -391,6 +392,16 @@ class TwinSyncTests(unittest.TestCase):
                     inspect.getsource(getattr(hubitat_publish, name)),
                     inspect.getsource(getattr(hubitat_publish_prod, name)),
                 )
+
+
+class PublisherScriptsCompileTests(unittest.TestCase):
+    SCRIPTS = ("hubitat_publish.py", "hubitat_publish_prod.py", "hubitat_deploy.py")
+
+    def test_all_publisher_scripts_compile(self):
+        root = Path(__file__).resolve().parent
+        for name in self.SCRIPTS:
+            with self.subTest(script=name):
+                py_compile.compile(str(root / name), doraise=True)
 
 
 if __name__ == "__main__":
