@@ -5281,16 +5281,18 @@ void sendChildAttributeEvents(ChildDeviceWrapper child, Map<String, Object> attr
 }
 
 /** The app's only child-event emission point: its own sendEvent addressed by child DNI. */
-void emitChildEvent(String dni, Map event) {
+Boolean emitChildEvent(String dni, Map event) {
   try {
     sendEvent(dni, event)
+    return true
   } catch(Exception e) {
     // The sandbox does not allow importing or inspecting the exception class, so match its text.
     if(e.toString().contains('LimitExceededException') || e.message?.contains('excessive hub load')) {
       warnHubLoadLimit(dni, event.name?.toString(), e.message)
-      return
+      return false
     }
     logWarn("Could not emit ${event.name} to child ${dni}: ${e.message}")
+    return false
   }
 }
 
@@ -9772,10 +9774,18 @@ void applyAvtEvents(String coordinatorDni, List<Map> events, List<String> target
 
 void sendAvtEventsToDni(String dni, List<Map> events, Boolean groupDevice) {
   if(!groupDevice) {
+    List<String> refusedNames = []
     formatUpnpEventsForDni(events, null, dni, false).each { Map event ->
       String name = event.name.toString()
       if(isPlayerAttributeDisabledByDni(dni, name)) { return }
-      sendChildEventByDni(dni, name, event.value)
+      if(!sendChildEventByDni(dni, name, event.value)) { refusedNames << name }
+    }
+    if(!refusedNames.isEmpty()) {
+      ChildDeviceWrapper player = getChildDevice(dni)
+      if(player != null) {
+        try { player.clearAvtSentValues(refusedNames) }
+        catch(Exception e) { logWarn("Could not clear AVT sent-value marks for ${dni}: ${e.message}") }
+      }
     }
     return
   }
@@ -9812,9 +9822,9 @@ void sendChildEventIfChanged(ChildDeviceWrapper child, String name, Object value
   sendChildEventByDni(child.getDeviceNetworkId()?.toString(), name, value)
 }
 
-void sendChildEventByDni(String dni, String name, Object value) {
-  if(!dni || !name || value == null) { return }
-  emitChildEvent(dni, [name: name, value: value])
+Boolean sendChildEventByDni(String dni, String name, Object value) {
+  if(!dni || !name || value == null) { return false }
+  return emitChildEvent(dni, [name: name, value: value])
 }
 
 String getPlayerDniByRincon(String rincon) {

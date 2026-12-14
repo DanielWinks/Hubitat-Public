@@ -9,6 +9,7 @@ import groovy.util.slurpersupport.GPathResult
 import hubitat.scheduling.AsyncResponse
 import java.io.ByteArrayInputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.time.Instant
 import org.apache.commons.lang3.StringEscapeUtils
 import spock.lang.Shared
@@ -87,6 +88,37 @@ class SonosAdvPlayerSpec extends Specification {
     service.actions.SetVolume.arguments == originalArguments
     driver.parseSonosMessageXML('<Event><title>A &amp; B</title></Event>').getAt('title').text() == 'A & B'
     driver.parseSonosMessageXML('<Event><title>A &lt; B &gt; C &quot;D&quot; &apos;E&apos;</title></Event>').getAt('title').text() == 'A < B > C "D" \'E\''
+  }
+
+  def "track position time parser handles valid and invalid Sonos timestamps"() {
+    expect:
+    driver.parseSonosTimeMillis('00:01:05') == 65000L
+    driver.parseSonosTimeMillis('01:02:03.250') == 3723250L
+    driver.parseSonosTimeMillis('NOT_IMPLEMENTED') == null
+    driver.parseSonosTimeMillis('00:61:00') == null
+    driver.parseSonosTimeMillis('bad') == null
+  }
+
+  def "enabled track position polling issues GetPositionInfo and publishes parsed position"() {
+    given:
+    driver.settings.enableTrackPositionUpdates = true
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.runtimeState.transportStatusSnapshot = [playbackState: 'PLAYBACK_STATE_PLAYING',
+        itemId: 'track-1', trackUri: 'x-sonos-http:song%3a1.mp4']
+    driver.runtimeState.lastTransportPlaybackSnapshot = [trackUri: 'x-sonos-http:song%3a1.mp4']
+
+    when:
+    driver.queryTrackPosition()
+    Map call = driver.asyncCalls.last()
+    String token = call.data.requestToken.toString()
+    driver.trackPositionSoapCallback(new AsyncResponse(status: 200, data:
+        '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><Track>1</Track><TrackURI>x-sonos-http:song%3a1.mp4</TrackURI><RelTime>00:01:05</RelTime></u:GetPositionInfoResponse></s:Body></s:Envelope>'), call.data)
+
+    then:
+    call.params.headers.SOAPAction.endsWith('#GetPositionInfo')
+    driver.device.currentValues.trackPosition == 65L
+    driver.device.currentValues.trackPositionUpdated != null
+    driver.scheduled.any { List row -> row[1] == 'queryTrackPosition' }
   }
 
   def "player endpoint helpers derive URLs from device IP without storing endpoints"() {
@@ -2130,6 +2162,21 @@ class SonosAdvPlayerSpec extends Specification {
     rawConnections.isEmpty()
   }
 
+  def "initialize clears stale track position attributes when preference is disabled"() {
+    given:
+    driver.device.currentValues.trackPosition = 42L
+    driver.device.currentValues.trackPositionUpdated = 123456L
+    driver.metaClass.getParent = { -> new Expando(playerInitRequested: { String dni, String reason -> }) }
+
+    when:
+    driver.initialize()
+
+    then:
+    driver.device.currentValues.trackPosition == 0L
+    driver.device.currentValues.trackPositionUpdated == 0L
+    !driver.scheduled.any { List job -> job[1] == 'queryTrackPosition' }
+  }
+
   def "initializeAfterReload asks the app to sequence setup"() {
     given:
     List<String> reasons = []
@@ -3506,6 +3553,28 @@ class SonosAdvPlayerSpec extends Specification {
     sent.size() == 1
   }
 
+  def "newer unchanged AVT observations suppress an older delayed state"() {
+    given:
+    List<Map> sent = stubAvtParent()
+
+    when:
+    driver.sendAvtToParent([[name: 'status', value: 'playing']], [:], false, [epoch: 1L, sequence: 100L])
+    driver.sendAvtToParent([[name: 'status', value: 'playing']], [:], false, [epoch: 1L, sequence: 102L])
+    driver.sendAvtToParent([[name: 'status', value: 'paused']], [:], false, [epoch: 1L, sequence: 101L])
+
+    then:
+    sent.size() == 1
+    driver.runtimeState[driver.AVT_SENT_RUNTIME_KEY].status == [value: 'playing', sequence: 102L]
+
+    when: "a subsequent current observation changes the state"
+    driver.sendAvtToParent([[name: 'status', value: 'paused']], [:], false, [epoch: 1L, sequence: 103L])
+
+    then:
+    sent.size() == 2
+    sent[1].events == [[name: 'status', value: 'paused']]
+    driver.runtimeState[driver.AVT_SENT_RUNTIME_KEY].status == [value: 'paused', sequence: 103L]
+  }
+
   def "a changed attribute is the only one sent"() {
     given:
     List<Map> sent = stubAvtParent()
@@ -3563,7 +3632,7 @@ class SonosAdvPlayerSpec extends Specification {
     sent[1].epoch == sent[0].epoch
   }
 
-  def "an older notification finishing late cannot make a later change look unchanged"() {
+  def "an older notification finishing late cannot overwrite newer AVT state"() {
     given:
     List<Map> sent = stubAvtParent()
     driver.sendAvtToParent([[name: 'status', value: 'paused']], [:], false, [epoch: 1L, sequence: 10L])
@@ -3572,9 +3641,16 @@ class SonosAdvPlayerSpec extends Specification {
     driver.sendAvtToParent([[name: 'status', value: 'playing']], [:], false, [epoch: 1L, sequence: 9L])
     driver.sendAvtToParent([[name: 'status', value: 'paused']], [:], false, [epoch: 1L, sequence: 11L])
 
-    then: 'the older one was sent (the app gates it by sequence) but the newer paused is still tracked as sent'
-    sent*.sequence == [10L, 9L]
+    then: 'the older one is rejected before it reaches the app, and the newer state stays tracked'
+    sent*.sequence == [10L]
     driver.runtimeState[driver.AVT_SENT_RUNTIME_KEY].status.value == 'paused'
+
+    when: 'a later real change arrives'
+    driver.sendAvtToParent([[name: 'status', value: 'playing']], [:], false, [epoch: 1L, sequence: 12L])
+
+    then:
+    sent*.sequence == [10L, 12L]
+    sent[1].events == [[name: 'status', value: 'playing']]
   }
 
   def "a failed parent call forgets what was claimed so the next notification resends it"() {
@@ -3651,6 +3727,29 @@ class SonosAdvPlayerSpec extends Specification {
 
     then:
     (entry.queue as List<Map>).isEmpty()
+  }
+
+  def "a pending orphan unsubscribe does not coalesce a current SID unsubscribe"() {
+    given:
+    driver.setSid('avTransport', 'uuid:current-avt')
+    Map entry = driver.getUpnpRequestQueue()
+    driver.metaClass.dispatchNextUpnpRequest = { Map target ->
+      if(target.active == null && !((List<Map>)target.queue).isEmpty()) {
+        target.active = ((List<Map>)target.queue).remove(0)
+      }
+    }
+
+    when:
+    String eventUrl = driver.upnpEventUrlForSidKey('avTransport')
+    driver.enqueueUpnpRequest('unsubscribe', null, null, 'avTransport', null, null, eventUrl,
+        [orphanSid: 'uuid:orphan-avt'])
+    driver.enqueueUpnpRequest('unsubscribe', null, 'resubscribeToAVTransport', 'avTransport', null, null, eventUrl)
+
+    then:
+    entry.active.capturedSid == 'uuid:orphan-avt'
+    (entry.queue as List<Map>).size() == 1
+    ((List<Map>)entry.queue)[0].capturedSid == 'uuid:current-avt'
+    ((List<Map>)entry.queue)[0].operation == 'unsubscribe'
   }
 
   def "ZGT failover reevaluation asks the app directly without a driver-side election queue"() {
@@ -4120,6 +4219,40 @@ class SonosAdvPlayerSpec extends Specification {
     driver.upnpRequestQueues.get('SONOS-TEST-DNI').active == null
   }
 
+  def "412 renewal accepts its fresh replacement SID after clearing the rejected owner"() {
+    given:
+    driver.setSid('avTransport', 'uuid:rejected')
+    driver.subscriptionExpiryEpochs.put('SONOS-TEST-DNI-avTransport', Instant.now().getEpochSecond() + 7200L)
+
+    when: "the current renewal is rejected and the scheduled fresh subscribe runs"
+    driver.upnpResubscribeGeneric('resubscribeToAVTransport', 'avTransport', '/avt', 'callback',
+      '/MediaRenderer/AVTransport/Event')
+    rawConnections[0].options.inputReader.call('HTTP/1.1 412 Precondition Failed\r\n\r\n')
+    List retryJob = driver.scheduled.find { List row -> row[1] == 'retryUpnpAvTransport' } as List
+    assert retryJob != null: "412 did not schedule retry; logs=${driver.logs}"
+    Map retryData = retryJob[2].data as Map
+    driver.retryUpnpAvTransport(retryData)
+
+    then:
+    driver.getSid('avTransport') == null
+    driver.upnpRequestQueues.get('SONOS-TEST-DNI').active.operation == 'subscribe'
+    driver.upnpRequestQueues.get('SONOS-TEST-DNI').active.expectedCurrentSid == null
+    rawRequests.size() == 2
+    rawRequests[1].startsWith('SUBSCRIBE /MediaRenderer/AVTransport/Event HTTP/1.1')
+    rawRequests[1].contains('CALLBACK:')
+    !rawRequests[1].contains('SID: uuid:rejected')
+
+    when:
+    rawConnections[1].options.inputReader.call(
+      'HTTP/1.1 200 OK\r\nSID: uuid:replacement-after-412\r\nTIMEOUT: Second-1800\r\n\r\n')
+
+    then:
+    driver.getSid('avTransport') == 'uuid:replacement-after-412'
+    driver.subscriptionExpiryEpochs.get('SONOS-TEST-DNI-avTransport') > Instant.now().getEpochSecond()
+    driver.scheduled.any { List row -> row[1] == 'resubscribeToAVTransport' }
+    !driver.logs.any { String line -> line.contains('Ignoring UPnP SID update') }
+  }
+
   def "late fresh subscribe retry cannot replace a newer SID owner"() {
     given:
     driver.setSid('avTransport', 'uuid:expired')
@@ -4548,6 +4681,49 @@ class SonosAdvPlayerSpec extends Specification {
 
     then:
     driver.getLastTransportPlaybackSnapshot() == null
+  }
+
+  def "AVT sent-value invalidation removes only names refused by the parent"() {
+    given:
+    driver.runtimeState[driver.AVT_SENT_RUNTIME_KEY] = [
+      currentShuffleMode: [value: 'on', sequence: 9L],
+      status: [value: 'playing', sequence: 10L]
+    ]
+
+    when:
+    driver.clearAvtSentValues(['currentShuffleMode'])
+
+    then:
+    driver.runtimeState[driver.AVT_SENT_RUNTIME_KEY] == [
+      status: [value: 'playing', sequence: 10L]
+    ]
+  }
+
+  def "concurrent partial transport snapshots preserve both deltas"() {
+    given:
+    CountDownLatch start = new CountDownLatch(1)
+    Thread statusWriter = new Thread({
+      start.await()
+      driver.recordTransportPlaybackSnapshot([transportState: 'PLAYING'])
+    } as Runnable)
+    Thread trackWriter = new Thread({
+      start.await()
+      driver.recordTransportPlaybackSnapshot([track: '7'])
+    } as Runnable)
+    statusWriter.start()
+    trackWriter.start()
+
+    when:
+    start.countDown()
+    statusWriter.join(2000L)
+    trackWriter.join(2000L)
+    Map snapshot = driver.getLastTransportPlaybackSnapshot()
+
+    then:
+    !statusWriter.isAlive()
+    !trackWriter.isAlive()
+    snapshot.transportState == 'PLAYING'
+    snapshot.track == '7'
   }
 
   def "AVT transport source drives the audio source attributes through the recorded snapshot"() {
@@ -6052,6 +6228,46 @@ class SonosAdvPlayerSpec extends Specification {
 
     then:
     driver.runtimeState.activeTransportCommand == null
+  }
+
+  def "AVTransport NOTIFY confirms an acknowledged command without waiting for the status watchdog"() {
+    given:
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.pause()
+    driver.drainTransportCommandQueue()
+    String id = driver.runtimeState.activeTransportCommand.id
+    driver.transportCommandSoapAcknowledged(id, 'UPnP Pause')
+
+    when:
+    driver.handleAvtNotification(avtBody('<TransportState val="PAUSED_PLAYBACK"/>'))
+
+    then:
+    driver.runtimeState.activeTransportCommand == null
+    driver.scheduled.any { List call -> call[1] == 'drainTransportCommandQueue' }
+  }
+
+  def "additive transport burst keeps the first drain deadline instead of postponing it"() {
+    given:
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+
+    when:
+    driver.enqueueTransportCommand('skipToNextTrack')
+    driver.enqueueTransportCommand('skipToNextTrack')
+    driver.enqueueTransportCommand('skipToPreviousTrack')
+
+    then:
+    driver.scheduled.count { List call -> call[1] == 'drainTransportCommandQueue' } == 1
+    driver.runtimeState.transportCommandDrainScheduled == true
+    driver.runtimeState.transportCommandQueue*.command == [
+      'skipToNextTrack', 'skipToNextTrack', 'skipToPreviousTrack'
+    ]
+
+    when:
+    driver.drainTransportCommandQueue()
+
+    then:
+    !driver.runtimeState.containsKey('transportCommandDrainScheduled')
+    driver.runtimeState.activeTransportCommand.command == 'skipToNextTrack'
   }
 
   def "transport deadline always clears the active slot and lets the queue drain"() {

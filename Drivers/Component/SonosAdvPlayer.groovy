@@ -546,6 +546,10 @@ void publishDiagnosticStateTimed() {
       arguments: [InstanceID: 0],
       outputs: [CurrentTransportState: '', CurrentTransportStatus: '', CurrentSpeed: '']
     ],
+    GetPositionInfo: [
+      arguments: [InstanceID: 0],
+      outputs: [Track: '', TrackDuration: '', TrackMetaData: '', TrackURI: '', RelTime: '', AbsTime: '', RelCount: '', AbsCount: '']
+    ],
     GetDeviceCapabilities: [
       arguments: [InstanceID: 0],
       outputs: [PlayMedia: '', RecMedia: '', RecQualityModes: '']
@@ -1027,9 +1031,13 @@ metadata {
 @Field static final String WS_RETRY_SCHEDULED_KEY = 'wsRetryScheduled'
 @Field static final String TRANSPORT_QUEUE_KEY = 'transportCommandQueue'
 @Field static final String TRANSPORT_ACTIVE_KEY = 'activeTransportCommand'
+@Field static final String TRANSPORT_DRAIN_SCHEDULED_KEY = 'transportCommandDrainScheduled'
 @Field static final String TRANSPORT_STATUS_SNAPSHOT_KEY = 'transportStatusSnapshot'
 @Field static final String TRACK_POSITION_SNAPSHOT_KEY = 'trackPositionSnapshot'
 @Field static final Long TRACK_POSITION_SEEK_TOLERANCE_MILLIS = 2500L
+@Field static final Integer TRACK_POSITION_POLL_INTERVAL_SECONDS = 5
+@Field static final String TRACK_POSITION_POLL_TOKEN_KEY = 'trackPositionPollToken'
+@Field static final String TRACK_POSITION_POLL_IN_FLIGHT_KEY = 'trackPositionPollInFlight'
 @Field static final String ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY = 'announcementPlaybackSnapshot'
 @Field static final Integer TRANSPORT_WATCHDOG_SECONDS = 4
 @Field static final Integer TRANSPORT_MAX_ATTEMPTS = 3
@@ -1481,6 +1489,7 @@ void initializeTimed() {
     logWarn('Cannot initialize this player because its device network ID is missing')
     return
   }
+  synchronizeTrackPositionPreference()
   Boolean firstSinceLoad = claimFirstLoadStartup(dni)
   if(firstSinceLoad) { preparePlayerInitialization(false) }
   requestPlayerStartup(firstSinceLoad ? 'firstSinceLoad' : 'manual', firstSinceLoad)
@@ -2188,7 +2197,7 @@ void clearPendingCommandsForInitialization() {
    'activeParentCoordinatorCommand', 'parentCommandSequence',
    'favoriteLoadRequestId', 'playlistLoadRequestId', 'playlistAddRequestId', 'queueBrowseRequestId',
    'playbackState', 'playbackStateObservedAt', 'htControlTosLinkConnected', 'htControlObservedAt',
-   TRANSPORT_QUEUE_KEY, TRANSPORT_ACTIVE_KEY,
+    TRANSPORT_QUEUE_KEY, TRANSPORT_ACTIVE_KEY, TRANSPORT_DRAIN_SCHEDULED_KEY,
    'groupAnnouncementStream', 'announcementPlaybackRestore', 'directStreamTtsRestore',
    ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY, 'streamTransportIntentGuid'].each { String key ->
     if(!legacyCleanupDone) {
@@ -2276,8 +2285,152 @@ void reconcileChildDevicesTimed() {
 
 void synchronizeTrackPositionPreference() {
   if(!getEnableTrackPositionUpdates()) {
+    unschedule('queryTrackPosition')
+    synchronized(getRuntimeState()) {
+      runtimeState.remove(TRACK_POSITION_POLL_TOKEN_KEY)
+      runtimeState.remove(TRACK_POSITION_POLL_IN_FLIGHT_KEY)
+    }
     device.sendEvent(name: 'trackPosition', value: 0L)
     device.sendEvent(name: 'trackPositionUpdated', value: 0L)
+  } else {
+    Map snapshot = runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] instanceof Map
+        ? (Map)runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] : null
+    if(snapshot?.playbackState?.toString() == 'PLAYBACK_STATE_PLAYING') {
+      scheduleTrackPositionQuery()
+    } else if(device.currentValue('status')?.toString() == 'playing') {
+      getPlaybackStatus()
+    }
+  }
+}
+
+/** Start or continue low-frequency position polling only while the opt-in preference is enabled and playback runs. */
+void scheduleTrackPositionQuery() {
+  if(!getEnableTrackPositionUpdates()) {
+    unschedule('queryTrackPosition')
+    return
+  }
+  Map snapshot = runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] instanceof Map
+      ? (Map)runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] : null
+  if(snapshot?.playbackState?.toString() == 'PLAYBACK_STATE_PLAYING') {
+    runIn(TRACK_POSITION_POLL_INTERVAL_SECONDS, 'queryTrackPosition', [overwrite: true])
+  } else {
+    unschedule('queryTrackPosition')
+    synchronized(getRuntimeState()) {
+      runtimeState.remove(TRACK_POSITION_POLL_TOKEN_KEY)
+      runtimeState.remove(TRACK_POSITION_POLL_IN_FLIGHT_KEY)
+    }
+  }
+}
+
+/** Query the supported AVTransport position action on demand; the callback re-arms this while playing. */
+void queryTrackPosition() {
+  if(!getEnableTrackPositionUpdates()) {
+    unschedule('queryTrackPosition')
+    return
+  }
+  Map snapshot = runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] instanceof Map
+      ? new LinkedHashMap((Map)runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY]) : null
+  if(snapshot?.playbackState?.toString() != 'PLAYBACK_STATE_PLAYING') { return }
+  String host = getLocalUpnpHostForGroupOperation()
+  if(!host) {
+    logDebug('Cannot query track position because the local UPnP host is unavailable')
+    scheduleTrackPositionQuery()
+    return
+  }
+  String requestToken = UUID.randomUUID().toString()
+  synchronized(getRuntimeState()) {
+    if(runtimeState[TRACK_POSITION_POLL_IN_FLIGHT_KEY] == true) { return }
+    runtimeState[TRACK_POSITION_POLL_TOKEN_KEY] = requestToken
+    runtimeState[TRACK_POSITION_POLL_IN_FLIGHT_KEY] = true
+  }
+  Map params = getSoapActionParams(host, AVTransport, 'GetPositionInfo')
+  postAsyncHttp('trackPositionSoapCallback', params, [
+      requestToken: requestToken,
+      trackUri: snapshot.trackUri?.toString(),
+      itemId: snapshot.itemId?.toString()
+  ])
+}
+
+void trackPositionSoapCallback(AsyncResponse response, Map data = null) {
+  String requestToken = data?.requestToken?.toString()
+  synchronized(getRuntimeState()) {
+    if(!requestToken || runtimeState[TRACK_POSITION_POLL_TOKEN_KEY]?.toString() != requestToken) { return }
+    runtimeState.remove(TRACK_POSITION_POLL_IN_FLIGHT_KEY)
+  }
+  if(!getEnableTrackPositionUpdates()) { return }
+  Map snapshot = runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] instanceof Map
+      ? new LinkedHashMap((Map)runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY]) : null
+  if(snapshot?.playbackState?.toString() != 'PLAYBACK_STATE_PLAYING') { return }
+  String requestedTrackUri = data?.trackUri?.toString()
+  String currentTrackUri = runtimeState.lastTransportPlaybackSnapshot instanceof Map
+      ? ((Map)runtimeState.lastTransportPlaybackSnapshot).trackUri?.toString() : null
+  String normalizedRequestedTrackUri = normalizeAvtUri(requestedTrackUri) ?: requestedTrackUri
+  String normalizedCurrentTrackUri = normalizeAvtUri(currentTrackUri) ?: currentTrackUri
+  if(normalizedRequestedTrackUri && normalizedCurrentTrackUri &&
+      normalizedRequestedTrackUri != normalizedCurrentTrackUri) {
+    logDebug('Dropping stale track-position response after a track URI change')
+    scheduleTrackPositionQuery()
+    return
+  }
+  GPathResult reply = transportSoapReply(response, 'GetPositionInfo')
+  if(reply == null) {
+    logDebug("UPnP GetPositionInfo failed (HTTP ${response?.status}): ${response?.getErrorMessage()}")
+    scheduleTrackPositionQuery()
+    return
+  }
+  Long positionMillis = parseSonosTimeMillis(findDirectXmlChild(reply, 'RelTime')?.text()?.trim())
+  String trackNumber = findDirectXmlChild(reply, 'Track')?.text()?.trim()
+  String trackUri = findDirectXmlChild(reply, 'TrackURI')?.text()?.trim()
+  if(positionMillis == null) {
+    logDebug('UPnP GetPositionInfo returned no valid RelTime position')
+    scheduleTrackPositionQuery()
+    return
+  }
+  String normalizedResponseTrackUri = normalizeAvtUri(trackUri) ?: trackUri
+  if(normalizedRequestedTrackUri && normalizedResponseTrackUri &&
+      normalizedRequestedTrackUri != normalizedResponseTrackUri) {
+    logDebug('Dropping stale track-position response for a different TrackURI')
+    scheduleTrackPositionQuery()
+    return
+  }
+  Long observedAt = now()
+  String positionItemId = snapshot.itemId?.toString() ?: (trackUri ?: (trackNumber ?: data?.itemId?.toString()))
+  observeTransportPlaybackStatus([
+      playbackState: snapshot.playbackState?.toString(),
+      itemId: positionItemId,
+      positionMillis: positionMillis
+  ])
+  setTrackPosition(positionMillis.intdiv(1000L), observedAt)
+  synchronized(getRuntimeState()) {
+    Map latest = runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] instanceof Map
+        ? new LinkedHashMap((Map)runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY]) : [:]
+    latest.positionMillis = positionMillis
+    latest.observedAt = observedAt
+    runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] = latest
+    if(runtimeState.lastTransportPlaybackSnapshot instanceof Map) {
+      Map transport = new LinkedHashMap((Map)runtimeState.lastTransportPlaybackSnapshot)
+      transport.positionMillis = positionMillis
+      transport.observedAt = observedAt
+      runtimeState.lastTransportPlaybackSnapshot = transport
+    }
+  }
+  scheduleTrackPositionQuery()
+}
+
+@CompileStatic
+Long parseSonosTimeMillis(String value) {
+  if(!value || value == 'NOT_IMPLEMENTED') { return null }
+  String[] parts = value.split(':')
+  if(parts.length != 3) { return null }
+  try {
+    long hours = Long.parseLong(parts[0])
+    long minutes = Long.parseLong(parts[1])
+    BigDecimal seconds = new BigDecimal(parts[2])
+    if(hours < 0L || minutes < 0L || minutes >= 60L || seconds < 0G || seconds >= 60G) { return null }
+    double millis = (((double)hours * 3600.0d) + ((double)minutes * 60.0d) + seconds.doubleValue()) * 1000.0d
+    return Math.round(millis)
+  } catch(Exception ignored) {
+    return null
   }
 }
 
@@ -4975,30 +5128,62 @@ List<Map> claimChangedAvtEvents(List<Map> outgoing, Long sequence) {
       String name = event?.name?.toString()
       if(!name || !event.containsKey('value')) { return }
       Map last = sent[name]
-      if(last != null && last.value == event.value) { return }
+      if(last != null && (last.sequence as Long) > sequence) { return }
+      if(last != null && last.value == event.value) {
+        // Even an unchanged value is a newer observation. Advance its sequence
+        // so an older, delayed notification cannot publish a conflicting value.
+        if((last.sequence as Long) < sequence) { sent[name] = [value: event.value, sequence: sequence] }
+        return
+      }
       changed << event
-      if(last == null || (last.sequence as Long) <= sequence) { sent[name] = [value: event.value, sequence: sequence] }
+      sent[name] = [value: event.value, sequence: sequence]
     }
   }
   return changed
+}
+
+/** Forget only AVT values whose parent-side child publication was refused. */
+void clearAvtSentValues(List<String> names) {
+  if(names == null || names.isEmpty()) { return }
+  synchronized(runtimeState) {
+    Object existing = runtimeState[AVT_SENT_RUNTIME_KEY]
+    if(existing instanceof Map) {
+      Map<String, Map> sent = (Map<String, Map>)existing
+      names.each { String name -> sent.remove(name) }
+    }
+  }
 }
 
 void sendAvtToParent(List<Map> events, Map matchKeys, Boolean rematch = false, Map observedStamp = null) {
   if(parent == null) { return }
   List<Map> outgoing = events != null ? new ArrayList<Map>(events) : []
   Map newKeys = matchKeys != null ? new LinkedHashMap(matchKeys) : [:]
+  Map<String, String> allMatchKeys = null
   if(!newKeys.isEmpty()) {
-    Map merged = runtimeState.avtMatchKeys instanceof Map ? new LinkedHashMap((Map)runtimeState.avtMatchKeys) : [:]
-    Long readAt = now()
-    merged.putAll(newKeys)
-    runtimeState.avtMatchKeys = merged
-    // Unlocked read-modify-write: a later line whose 'stored' lacks keys an overlapping earlier line added shows a lost update.
-    logDiagnostic("avtMatchKeys RMW added=${newKeys.keySet()}, stored=${merged.keySet()}, readAt=${readAt}, wroteAt=${now()}")
+    Map<String, String> merged = [:]
+    Long readAt = 0L
+    Long wroteAt = 0L
+    synchronized(runtimeState) {
+      merged = runtimeState.avtMatchKeys instanceof Map
+          ? new LinkedHashMap<String, String>((Map<String, String>)runtimeState.avtMatchKeys) : [:]
+      readAt = now()
+      merged.putAll(newKeys as Map<String, String>)
+      runtimeState.avtMatchKeys = merged
+      wroteAt = now()
+      allMatchKeys = new LinkedHashMap<String, String>(merged)
+    }
+    logDiagnostic("avtMatchKeys merged under runtime lock added=${newKeys.keySet()}, stored=${merged.keySet()}, readAt=${readAt}, wroteAt=${wroteAt}")
+  } else if(rematch) {
+    synchronized(runtimeState) {
+      if(runtimeState.avtMatchKeys instanceof Map) {
+        allMatchKeys = new LinkedHashMap<String, String>((Map<String, String>)runtimeState.avtMatchKeys)
+      }
+    }
   }
-  if((!newKeys.isEmpty() || rematch) && runtimeState.avtMatchKeys instanceof Map) {
+  if((!newKeys.isEmpty() || rematch) && allMatchKeys != null) {
     // A rematch follows a finished catalog browse, so it never starts another one.
     if(!rematch) { ensureFavoritesAndPlaylistsLoaded() }
-    outgoing.addAll(buildFavoriteMatchEvents((Map<String, String>)runtimeState.avtMatchKeys))
+    outgoing.addAll(buildFavoriteMatchEvents(allMatchKeys))
   }
   if(outgoing.isEmpty()) { return }
   Map stamp = observedStamp ?: stampParentPayload([:])
@@ -5375,15 +5560,23 @@ Map<String, Object> buildTransportSnapshotDelta(Map<String, String> attrs, Map<S
 
 /** Merge a coordinator's AVT delta into the transient transport snapshot and return the merged copy. */
 Map<String, Object> recordTransportPlaybackSnapshot(Map<String, Object> delta) {
-  Map<String, Object> merged = runtimeState.lastTransportPlaybackSnapshot instanceof Map
-      ? new LinkedHashMap<String, Object>((Map<String, Object>)runtimeState.lastTransportPlaybackSnapshot) : [:]
-  if(delta.isEmpty()) { return merged }
-  Long readAt = now()
-  merged.putAll(delta)
-  merged.observedAt = now()
-  runtimeState.lastTransportPlaybackSnapshot = merged
-  // Unlocked read-modify-write: a later line whose 'stored' lacks fields an overlapping earlier line added shows a lost update.
-  logDiagnostic("lastTransportPlaybackSnapshot RMW delta=${delta.keySet()}, stored=${merged.keySet()}, readAt=${readAt}, wroteAt=${now()}")
+  Map<String, Object> merged = [:]
+  Long readAt = 0L
+  Long wroteAt = 0L
+  synchronized(runtimeState) {
+    merged = runtimeState.lastTransportPlaybackSnapshot instanceof Map
+        ? new LinkedHashMap<String, Object>((Map<String, Object>)runtimeState.lastTransportPlaybackSnapshot) : [:]
+    if(!delta.isEmpty()) {
+      readAt = now()
+      merged.putAll(delta)
+      merged.observedAt = now()
+      runtimeState.lastTransportPlaybackSnapshot = merged
+      wroteAt = now()
+    }
+  }
+  if(!delta.isEmpty()) {
+    logDiagnostic("lastTransportPlaybackSnapshot merged under runtime lock delta=${delta.keySet()}, stored=${merged.keySet()}, readAt=${readAt}, wroteAt=${wroteAt}")
+  }
   return new LinkedHashMap<String, Object>(merged)
 }
 
@@ -5480,7 +5673,17 @@ void handleAvtNotification(String xmlBody, Map observedStamp = null) {
     requestCoordinatorEventsFromParent(avt.coordinatorRincon.toString())
     return
   }
-  observeUpnpPlaybackSource(recordTransportPlaybackSnapshot((Map<String, Object>)avt.transport))
+  Map<String, Object> transportSnapshot = recordTransportPlaybackSnapshot((Map<String, Object>)avt.transport)
+  observeUpnpPlaybackSource(transportSnapshot)
+  String transportState = transportSnapshot.transportState?.toString()
+  String playbackState = transportState == 'PLAYING' ? 'PLAYBACK_STATE_PLAYING' :
+      (transportState == 'PAUSED_PLAYBACK' ? 'PLAYBACK_STATE_PAUSED' :
+      (transportState == 'STOPPED' || transportState == 'NO_MEDIA_PRESENT' ? 'PLAYBACK_STATE_IDLE' :
+      (transportState == 'TRANSITIONING' ? 'PLAYBACK_STATE_BUFFERING' : null)))
+  if(playbackState) {
+    observeTransportPlaybackStatus([playbackState: playbackState])
+    scheduleTrackPositionQuery()
+  }
   sendAvtToParent((List<Map>)avt.events, (Map)avt.matchKeys, false, stamp)
 }
 
@@ -6184,15 +6387,21 @@ void enqueueUpnpRequest(String operation, String method, String resub, String si
     }
     request.lifecycleGeneration = entry.generation
     Map active = entry.active as Map
-    // Coalesce identical outcomes only. Opposite operations retain their order.
+    // Coalesce identical outcomes only. For unsubscribe, service identity is not
+    // sufficient: an orphan SID and this player's current SID are distinct work.
     List<Map> sameServicePending = (entry.queue as List<Map>).findAll { Map queued -> queued.sidKey == sidKey }
-    Map lastSameService = sameServicePending ? sameServicePending.last() : null
-    Boolean duplicate = lastSameService != null
-      ? lastSameService.operation == operation
-      : (active != null && active.operation == operation && active.sidKey == sidKey)
-    if(orphanSid != null) {
-      // Each orphan SID is its own request; only the same SID is a duplicate.
-      duplicate = ((entry.queue as List<Map>) + (active != null ? [active] : [])).any { Map queued -> queued.capturedSid == orphanSid }
+    List<Map> existingSameService = new ArrayList<Map>(sameServicePending)
+    if(active != null && active.sidKey == sidKey) { existingSameService.add(active) }
+    Boolean duplicate = false
+    if(operation == 'unsubscribe') {
+      duplicate = existingSameService.any { Map queued ->
+        queued.operation == operation && queued.sidKey == sidKey && queued.capturedSid == request.capturedSid
+      }
+    } else {
+      Map lastSameService = sameServicePending ? sameServicePending.last() : null
+      duplicate = lastSameService != null
+        ? lastSameService.operation == operation
+        : (active != null && active.operation == operation && active.sidKey == sidKey)
     }
     if(!duplicate) { (entry.queue as List<Map>).add(request); added = true }
     pendingDepth = (entry.queue as List<Map>).size()
@@ -6486,6 +6695,11 @@ void completeUpnpCurrent(Map entry, Map request, Map response, String error) {
     } else if(status == 412 && request.operation != 'unsubscribe') {
       if(request.expectedCurrentSid && getSid(request.sidKey as String) == request.expectedCurrentSid) {
         deleteSid(request.sidKey as String)
+        // The 412 invalidated this SID at Sonos and the local owner was just
+        // cleared. The retry is a fresh SUBSCRIBE whose expected owner is now
+        // null; retaining the rejected SID here would cause its replacement
+        // response to be mistaken for a stale ownership change.
+        request.expectedCurrentSid = null
       }
       logDebug("UPnP renewal rejected with 412 guid=${request.guid} sidKey=${request.sidKey} hadSid=${request.sid != null}; scheduling fresh subscribe after ${UPNP_RETRY_BASE_DELAY_SECONDS}s")
       retryScheduled = scheduleUpnpRetry(request, UPNP_RETRY_BASE_DELAY_SECONDS)
@@ -8371,6 +8585,7 @@ void transportStatusSoapCallback(AsyncResponse response, Map data = null) {
       runtimeState.playbackState = transportState
       runtimeState.playbackStateObservedAt = now()
       observeTransportPlaybackStatus([playbackState: playbackState])
+      scheduleTrackPositionQuery()
     } catch(Exception e) {
       logWarn("Could not parse UPnP playback-status response: ${e.message}")
       if(active != null && active.statusQueryPending == true) {
@@ -8426,13 +8641,19 @@ void enqueueTransportCommand(String command) {
     queued.add(item)
     runtimeState[TRANSPORT_QUEUE_KEY] = queued
     logDebug("Queued transport command ${command} (${item.id}); pending=${queued.size()}")
-    runIn(1, 'drainTransportCommandQueue', [overwrite: true])
+    // Schedule the first drain once. Replacing this job for each subsequent
+    // additive command lets a sustained skip stream postpone its own start.
+    if(runtimeState[TRANSPORT_ACTIVE_KEY] == null && runtimeState[TRANSPORT_DRAIN_SCHEDULED_KEY] != true) {
+      runtimeState[TRANSPORT_DRAIN_SCHEDULED_KEY] = true
+      runIn(1, 'drainTransportCommandQueue', [overwrite: true])
+    }
   }
 }
 
 void drainTransportCommandQueue() {
   Map active = null
   synchronized(getRuntimeState()) {
+    runtimeState.remove(TRANSPORT_DRAIN_SCHEDULED_KEY)
     if(runtimeState[TRANSPORT_ACTIVE_KEY] instanceof Map) { return }
     List<Map> queued = runtimeState[TRANSPORT_QUEUE_KEY] instanceof List
         ? new ArrayList<Map>((List<Map>)runtimeState[TRANSPORT_QUEUE_KEY])
@@ -8587,9 +8808,12 @@ void retryUnconfirmedTransportCommand(Map data = [:]) {
 void observeTransportPlaybackStatus(Map eventData) {
   synchronized(getRuntimeState()) {
     if(!(eventData instanceof Map)) { return }
-    Map snapshot = [playbackState: eventData.playbackState?.toString(),
-        itemId: eventData.itemId?.toString(), positionMillis: eventData.positionMillis,
-        observedAt: now()]
+    Map snapshot = runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] instanceof Map
+        ? new LinkedHashMap((Map)runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY]) : [:]
+    if(eventData.containsKey('playbackState')) { snapshot.playbackState = eventData.playbackState?.toString() }
+    if(eventData.containsKey('itemId')) { snapshot.itemId = eventData.itemId?.toString() }
+    if(eventData.containsKey('positionMillis')) { snapshot.positionMillis = eventData.positionMillis }
+    snapshot.observedAt = now()
     runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] = snapshot
     Map active = runtimeState[TRANSPORT_ACTIVE_KEY] instanceof Map
         ? (Map)runtimeState[TRANSPORT_ACTIVE_KEY] : null
@@ -8660,7 +8884,10 @@ void finishTransportCommand(Map active, Boolean succeeded, String detail) {
       logWarn("Transport command ${active.command} (${active.id}) received a successful UPnP response but was not confirmed by playback status; no retry: ${detail}")
     }
     else { logWarn("Transport command ${active.command} (${active.id}) failed: ${detail}") }
-    runIn(1, 'drainTransportCommandQueue', [overwrite: true])
+    if(runtimeState[TRANSPORT_DRAIN_SCHEDULED_KEY] != true) {
+      runtimeState[TRANSPORT_DRAIN_SCHEDULED_KEY] = true
+      runIn(1, 'drainTransportCommandQueue', [overwrite: true])
+    }
   }
 }
 

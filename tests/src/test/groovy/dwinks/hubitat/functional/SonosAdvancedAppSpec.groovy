@@ -40,6 +40,8 @@ class SonosAppPlayerDouble extends ChildDeviceWrapper {
   void stop() { commands << [name: 'stop'] }
   Integer avtSnapshotResends = 0
   void resendAvtSnapshot() { avtSnapshotResends++ }
+  List<List<String>> clearedAvtSentValues = []
+  void clearAvtSentValues(List<String> names) { clearedAvtSentValues << new ArrayList<String>(names) }
   Integer codeRevisionMigrations = 0
   void applyCodeRevisionMigration() { codeRevisionMigrations++ }
 
@@ -2812,6 +2814,18 @@ class SonosAdvancedAppSpec extends Specification {
     !appScript.state.containsKey('childStateDrainScheduled')
     !appScript.scheduled.any { List call -> call[1] == 'drainQueuedChildEvents' }
     appScript.logs.any { String line -> line.contains('Could not emit transportStatus') }
+  }
+
+  def "refused AVT publication clears the player's sent-value mark for a later natural observation"() {
+    given:
+    coordinator.metaClass.sendEvent = { Map event -> throw new RuntimeException('LimitExceededException: simulated load refusal') }
+
+    when:
+    appScript.sendAvtEventsToDni(coordinator.deviceNetworkId, [[name: 'currentShuffleMode', value: 'on']], false)
+
+    then:
+    coordinator.clearedAvtSentValues == [['currentShuffleMode']]
+    appScript.scheduled.isEmpty()
   }
 
   def "child attribute events use the app's sendEvent by DNI and keep the unit"() {
