@@ -93,6 +93,29 @@ class ICalEventsSpec extends Specification {
     listed*.startMillis == [tomorrow, tomorrow.plusHours(1), tomorrow.plusHours(3), tomorrow.plusWeeks(1).plusHours(2)]
       .collect { it.toInstant().toEpochMilli() }
     listed*.allDay == [false, false, false, false]
+    Map identities = new JsonSlurper().parseText(driver.events.find { it.name == 'eventIdentityJson' }.value as String)
+    identities.ids[2][0] == identities.ids[3][0]
+    identities.ids[2][1] == tomorrow.plusHours(2).toInstant().toEpochMilli()
+    identities.ids[3][1] == listed[3].startMillis
+    identities.ids[0][1] == null
+  }
+
+  def "stable identities do not displace listed events or send raw UIDs and venues"() {
+    given:
+    List events = (1..32).collect { int i ->
+      [summary: 'Trip', uid: "private-${i}@home", location: 'Private address', startMillis: 1000000000000L + i]
+    }
+    String list = driver.buildUpcomingEventsJson(events)
+    String json = driver.buildEventIdentityJson(events, list)
+    Map identity = new JsonSlurper().parseText(json)
+
+    expect:
+    json.length() <= 1024
+    !json.contains('private-')
+    !json.contains('Private address')
+    identity.listHash == list.hashCode()
+    identity.ids.size() == new JsonSlurper().parseText(list).size()
+    identity.ids[0][0] != identity.ids[1][0]
   }
 
   def "imports AsyncResponse itself, which the hub requires and the test loader would hide"() {

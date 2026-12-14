@@ -35,7 +35,7 @@ class MorningAnnouncementSpec extends Specification {
     assert appFile.exists(), "Could not find ${appFile.absolutePath}"
     app = ScriptLoader.load(appFile)
     app.metaClass.downloadHubFile = { String name ->
-      if (!files.containsKey(name)) { throw new IOException("missing ${name}") }
+      if (!files.containsKey(name)) { throw new java.nio.file.NoSuchFileException(name) }
       files[name]
     }
     app.metaClass.uploadHubFile = { String name, byte[] bytes -> files[name] = bytes }
@@ -161,7 +161,7 @@ class MorningAnnouncementSpec extends Specification {
     day          || mentioned | brief
     '2026-12-22' || false     | false
     '2026-12-28' || true      | true
-    '2027-01-05' || true      | false
+    '2027-01-05' || true      | true
     '2027-01-06' || false     | false
   }
 
@@ -363,8 +363,10 @@ Output rules:
     userMessages[2].contains('CALENDAR NAME: Trash')
     userMessages[3].contains('CALENDAR SEGMENT (Family) [HIGHEST PRIORITY]:\nsegment 2.')
     userMessages[3].contains('CALENDAR SEGMENT (Trash):\nsegment 3.')
-    app.state.lastAnnouncement == 'segment 4.'
-    new String(files['morningAnnouncement-42.txt'], 'UTF-8') == 'segment 4.'
+    app.state.lastAnnouncement.startsWith('segment 4.')
+    app.state.lastAnnouncement.contains('Dinner')
+    app.state.lastAnnouncement.contains('Recycling')
+    new String(files['morningAnnouncement-42.txt'], 'UTF-8') == app.state.lastAnnouncement
     !app.state.containsKey('chain')
     files.keySet() == ['morningAnnouncement-42.txt'] as Set
   }
@@ -381,27 +383,157 @@ Output rules:
     ]).getBytes('UTF-8')
   }
 
-  def "an event heard before is a reminder only when it is #daysAway days away: #reminder"() {
+  def "an event heard before stays a reminder when it is #daysAway days away"() {
     given:
-    long start = app.now() + daysAway * 86400000L + 7200000L
+    long morning = at('2026-12-08 05:30')
+    long start = morning + daysAway * 86400000L + 7200000L
     MockDevice device = calendarDevice('Family', [event('Party', start)])
     app.settings.calendarEventsDevice = device
     rememberYesterday(device, 'Party', start)
 
     when:
-    Map calendar = app.readCalendars(app.now(), app.loadMemory())[0]
+    Map calendar = app.readCalendars(morning, app.readMemory())[0]
     String content = app.buildCalendarContent(calendar)
 
     then:
-    content.contains('ALREADY ANNOUNCED') == reminder
+    content.contains('ALREADY ANNOUNCED')
+    !calendar.fresh
     content.contains('Party')
     calendar.events.contains('Party')
     !calendar.events.contains('ALREADY')
 
     where:
-    daysAway || reminder
-    4        || true
-    0        || false
+    daysAway << [3, 1, 0]
+  }
+
+  def "cadence #cadence and priority #priority for a known event #days days out"() {
+    given:
+    long morning = at('2026-12-08 05:30')
+    long start = at('2026-12-08 14:00') + days * 86400000L
+    MockDevice device = calendarDevice('Family', [event('Party', start)])
+    app.settings.calendarEventsDevice = device
+    app.settings.calendarCadence1 = cadence
+    app.settings.calendarContext1 = priority ? 'Highest priority' : ''
+    Map memory = [events: [("${device.id}|${start}|Party".toString()): [mentioned: ['2026-12-07']]]]
+
+    expect:
+    !app.readCalendars(morning, memory).isEmpty() == included
+    app.readCalendars(morning, [events: [:]])[0].fresh.contains('Party')
+
+    where:
+    days | cadence    | priority || included
+    7    | null       | false    || true
+    6    | null       | false    || false
+    4    | 'daily'    | false    || true
+    4    | 'standard' | false    || false
+    3    | 'quiet'    | false    || false
+    2    | 'quiet'    | true     || true
+    2    | null       | false    || false
+    1    | 'quiet'    | false    || true
+    0    | 'quiet'    | false    || true
+  }
+
+  private void setOccurrence(MockDevice device, long start, Long original, String venue) {
+    String json = JsonOutput.toJson([event('Practice', start)])
+    device.currentValues.upcomingEventsJson = json
+    device.currentValues.eventIdentityJson = JsonOutput.toJson([listHash: json.hashCode(), ids: [['team', original, venue]]])
+  }
+
+  def "a moved occurrence overrides quiet days, but another in the same series is only a reminder"() {
+    given:
+    long start = app.now() + 4 * 86400000L
+    MockDevice device = calendarDevice('Family', [])
+    app.settings.calendarEventsDevice = device
+    app.settings.aiMode = 'off'
+    app.settings.calendarCadence1 = 'quiet'
+    setOccurrence(device, start, start, 'gym')
+    app.generateScheduledAnnouncement()
+
+    when:
+    setOccurrence(device, start + 3600000L, start, 'field')
+    app.generateScheduledAnnouncement()
+
+    then:
+    app.state.lastAnnouncement.contains('Rescheduled')
+    app.state.lastAnnouncement.contains('Location changed')
+    storedMemory().events.size() == 1
+    app.readCalendars(app.now(), storedMemory()).isEmpty()
+
+    when:
+    setOccurrence(device, start + 86400000L, start + 86400000L, 'field')
+    Map next = app.readCalendars(app.now(), storedMemory())[0]
+
+    then:
+    !next.fresh
+    next.reminders.contains('Practice')
+    !next.reminders.contains('Rescheduled')
+
+    when: 'an identity list from a different refresh must never be applied'
+    device.currentValues.upcomingEventsJson = JsonOutput.toJson([event('Other', start)])
+
+    then:
+    app.readCalendars(app.now(), storedMemory())[0].fresh.endsWith(': Other')
+    !app.readCalendars(app.now(), storedMemory())[0].fresh.contains('changed')
+  }
+
+  def "cosmetic edits stay quiet and changed notes use previously delivered facts"() {
+    given:
+    long start = app.now() + 4 * 86400000L
+    MockDevice device = linkedCalendar(['Trip': start])
+    app.settings.calendarCadence1 = 'quiet'
+    List requests = stubDetails()
+    device.currentValues.eventInfo0Json = JsonOutput.toJson([summary: 'Trip', starts: [start], link: LINK, notes: 'Bring a lunch.'])
+    app.generateScheduledAnnouncement()
+    runToEnd()
+
+    when:
+    device.currentValues.eventInfo0Json = JsonOutput.toJson([summary: 'Trip', starts: [start],
+      link: LINK + '?utm_source=calendar', notes: 'Bring  a lunch!'])
+
+    then:
+    app.readCalendars(app.now(), storedMemory()).isEmpty()
+
+    when:
+    requests.clear()
+    device.currentValues.eventInfo0Json = JsonOutput.toJson([summary: 'Trip', starts: [start], link: LINK, notes: 'Bring a lunch and boots.'])
+    app.generateScheduledAnnouncement()
+    runToEnd()
+
+    then:
+    requests[0].messages[1].content.contains('ALREADY TOLD: A winter wonderland')
+    requests[0].messages[1].content.contains('and boots')
+    requests.any { it.messages[1].content.contains('Updated details') }
+    !app.state.lastAnnouncement.contains('winter wonderland')
+    !new String(files[app.memoryFileName()]).contains('Bring a lunch and boots')
+  }
+
+  def "a previously told legacy event is not a change when its UID first becomes available"() {
+    given:
+    long start = app.now() + 4 * 86400000L
+    MockDevice device = linkedCalendar(['Practice': start])
+    setOccurrence(device, start, null, 'gym')
+    rememberYesterday(device, 'Practice', start)
+    Map memory = storedMemory()
+    String key = "${device.id}|practice|${LINK}"
+    memory.details = [(key): [detail: 'Team practice.', essentials: 'Bring water.', told: app.memoryDate(app.now() - 86400000L)]]
+    files[app.memoryFileName()] = JsonOutput.toJson(memory).bytes
+    app.settings.calendarCadence1 = 'quiet'
+
+    expect:
+    app.readCalendars(app.now(), app.readMemory()).isEmpty()
+
+    when: 'a daily reminder records the association without retelling the details'
+    app.settings.calendarCadence1 = 'daily'
+    List requests = stubDetails()
+    app.generateScheduledAnnouncement()
+    runToEnd()
+    device.currentValues.eventInfo0Json = JsonOutput.toJson([summary: 'Practice', starts: [start], link: LINK + '?utm_source=daily'])
+    Map calendar = app.readCalendars(app.now(), app.readMemory())[0]
+
+    then:
+    requests.every { !it.tools }
+    calendar.reminders.contains('Practice')
+    app.planDetails([calendar], app.readMemory()).isEmpty()
   }
 
   def "only a scheduled run is remembered"() {
@@ -440,7 +572,8 @@ Output rules:
 
     then:
     storedMemory().events.values()*.summary == ['Party']
-    storedMemory().announcements*.text == ['spoken.']
+    storedMemory().announcements*.text == [app.state.lastAnnouncement]
+    app.state.lastAnnouncement.contains('Party')
   }
 
   def "history older than 30 days is pruned"() {
@@ -458,18 +591,175 @@ Output rules:
     storedMemory().announcements*.text == ['new']
   }
 
-  def "a damaged memory file is ignored and clearing empties it"() {
+  def "a damaged memory file survives generation until explicitly cleared"() {
     given:
     files[app.memoryFileName()] = 'not json'.getBytes('UTF-8')
 
-    expect:
-    app.loadMemory() == [events: [:], announcements: [], details: [:]]
+    when:
+    app.settings.aiMode = 'off'
+    app.generateScheduledAnnouncement()
+
+    then:
+    app.readMemory() == null
+    new String(files[app.memoryFileName()], 'UTF-8') == 'not json'
+    files['morningAnnouncement-42.txt']
 
     when:
     app.appButtonHandler('clearMemory')
 
     then:
     storedMemory() == [events: [:], announcements: [], details: [:]]
+  }
+
+  def "a transient read failure does not overwrite memory with an empty history"() {
+    given:
+    linkedCalendar(['Trip': app.now() + 86400000L])
+    files[app.memoryFileName()] = 'original'.bytes
+    app.metaClass.downloadHubFile = { String name -> throw new IOException('busy') }
+    List requests = stubDetails()
+
+    when:
+    app.generateScheduledAnnouncement()
+    runToEnd()
+
+    then:
+    new String(files[app.memoryFileName()]) == 'original'
+    requests.every { !it.tools }
+    app.state.lastAnnouncement.contains('Trip')
+  }
+
+  def "scheduled speech records events only after a successful URL publication: #outcome"() {
+    given:
+    enableSpeech()
+    app.settings.aiMode = 'off'
+    app.settings.calendarEventsDevice = calendarDevice('Family', [event('Lunch', app.now() + 86400000L)])
+    int calls = 0
+    stubSpeech { Map body -> new byte[++calls == 1 || outcome == 'failure' ? 10 : 9000] }
+    app.metaClass.setGlobalVar = { String name, Object value -> outcome != 'no variable' }
+
+    when:
+    app.generateScheduledAnnouncement()
+
+    then:
+    !files.containsKey(app.memoryFileName())
+
+    when:
+    runToEnd()
+
+    then:
+    calls == 2
+    files.containsKey(app.memoryFileName()) == (outcome == 'success')
+    outcome != 'success' || storedMemory().events.values()*.summary == ['Lunch']
+
+    where:
+    outcome << ['failure', 'no variable', 'success']
+  }
+
+  def "a failed text publication deletes stale text and never records it as heard"() {
+    given:
+    app.settings.aiMode = 'off'
+    files['morningAnnouncement-42.txt'] = 'yesterday'.bytes
+    app.metaClass.uploadHubFile = { String name, byte[] bytes ->
+      if (name.endsWith('.txt')) { throw new IOException('full') }
+      files[name] = bytes
+    }
+
+    when:
+    app.generateScheduledAnnouncement()
+
+    then:
+    files.isEmpty()
+  }
+
+  def "#mode restores alerts and omitted occurrences without repeating a covered event"() {
+    given:
+    app.settings.aiMode = mode
+    app.settings.openRouterApiKey = 'key'
+    app.settings.weatherAlertsDevice = new MockDevice()
+    app.settings.weatherAlertsDevice.currentValues.alertsFriendlyText = 'Winter Storm Warning until noon.'
+    app.settings.calendarEventsDevice = calendarDevice('Family', [
+      event('Dance Class', app.now() + 86400000L), event('Dance Class', app.now() + 172800000L),
+      event('Lunch', app.now() + 86400000L)])
+    stubOpenRouter { String input -> 'Tomorrow is dance class, followed by lunch.' }
+
+    when:
+    app.generateScheduledAnnouncement()
+    runToEnd()
+
+    then:
+    String spoken = app.state.lastAnnouncement.toLowerCase()
+    spoken.startsWith('weather alert: winter storm warning until noon.')
+    spoken.count('dance class') == 2
+    spoken.count('lunch') == 1
+    storedMemory().events.size() == 3
+
+    where:
+    mode << ['multiStage', 'singlePass']
+  }
+
+  def "December 14 paraphrases do not trigger a second partial announcement after the sign-off"() {
+    given:
+    String speech = '''Good morning, it's Monday, December fourteenth.
+
+School is closed next Monday, December twenty-first, through Wednesday, January sixth.
+
+As for today, the Stevenson second-grade traditions poster is due. It's due today, made on the provided cardstock, with only the finished poster sent back. The toiletry drive runs through Friday. The Stevenson toiletry drive also runs on school days through January 20, so send travel-size shampoo and conditioner with your child.
+
+Tomorrow is the Stevenson PTO Dine & Donate at Aladdin's.
+
+On Thursday, the kindness challenge sheet is due, and there's Library Gingerbread Giants at 6 PM.
+
+On Friday, there's the Stevenson third-grade winter party, and the Stevenson second-grade winter party at 10:15 AM. The Grandview library luminary sale also runs through Sunday.
+
+This weekend, on Saturday and Sunday, there's COSI's Season of Celebrations and the Letters to Santa drop-off.
+
+Have a good one.'''
+    List titles = ['Stevenson second-grade traditions poster due', 'Stevenson kindness challenge sheet due',
+                   'COSI Season of Celebrations', 'School closed', 'Stevenson toiletry drive',
+                   'Stevenson PTO Dine & Donate at Aladdin’s', 'Library Gingerbread Giants',
+                   'Stevenson third-grade winter party', 'Stevenson second-grade winter party',
+                   'Grandview library luminary sale', 'Letters to Santa drop-off']
+    List events = titles.collect { String title -> [summary: title, startMillis: 1L, line: "today: ${title}"] }
+    List details = [
+      [title: 'Stevenson toiletry drive', text: 'The Stevenson toiletry drive runs on school days through January 20, so send travel-size shampoo and conditioner with your child.'],
+      [title: titles[0], text: 'The traditions poster is due Monday, made on the provided cardstock, with only the finished poster sent back.']
+    ]
+
+    expect:
+    app.checkedAnnouncement(speech, [[mentions: events]], '', details) == speech
+  }
+
+  def "omitted facts and events are recovered before #closing"() {
+    given:
+    String opening = 'Today is the school fundraiser. Bring 5 dollars.'
+    List events = [[summary: 'School fundraiser', startMillis: 1L, line: 'today: School fundraiser'],
+                   [summary: 'Soccer practice', startMillis: 2L, line: 'tomorrow: Soccer practice']]
+    List details = [[title: 'School fundraiser', text: 'Bring 10 dollars for the school fundraiser.']]
+
+    expect:
+    app.checkedAnnouncement(opening + separator + closing, [[mentions: events]], '', details) ==
+      opening + ' tomorrow: Soccer practice. Bring 10 dollars for the school fundraiser. ' + closing
+
+    where:
+    separator | closing
+    '\n\n'    | 'Have a good one.'
+    ' '       | 'Enjoy your Monday!'
+    ' '       | 'That wraps up the morning.'
+  }
+
+  def "generation budget includes notes fallback and speech retry and preferences preserve pending work"() {
+    given:
+    app.settings.stageDelaySeconds = 3
+    int base = app.computeGenerationTime().maxSeconds
+    app.settings.calendarDetails1 = true
+    enableSpeech()
+
+    when:
+    app.configure()
+
+    then:
+    app.unschedules == ['generateScheduledAnnouncement']
+    app.computeGenerationTime().maxSeconds == base + 12 * 60 + 6 * 3 + 2 * 60 + 11
   }
 
   def "speech is saved as an MP3 and its URL published"() {
@@ -656,6 +946,27 @@ Output rules:
     app.scheduled.clear()
   }
 
+  def "event prompts shorten clear times but retain ambiguous AM or PM in #mode"() {
+    given:
+    linkedCalendar(['School pickup': app.now() + 86400000L])
+    app.settings.aiMode = mode
+    List<Map> requests = stubDetails()
+
+    when:
+    app.generateAnnouncement()
+    runToEnd()
+
+    then:
+    List prompts = requests.collect { it.messages[0].content }.findAll { !it.startsWith('You write the weather') }
+    prompts.size() == count
+    prompts.every { it.contains('9 to 6') && it.contains('school at 3:30') && it.contains('paperwork at 8 PM') }
+
+    where:
+    mode         | count
+    'multiStage' | 3
+    'singlePass' | 2
+  }
+
   def "a linked event is read once, described, and remembered as told"() {
     given:
     linkedCalendar(['Season of Celebrations': app.now() + 3 * 86400000L])
@@ -674,10 +985,20 @@ Output rules:
     weaver.contains('EVENT DETAILS (work each into the sentence')
     weaver.contains('- Season of Celebrations: A winter wonderland with a yeti.')
     requests[1..-2].every { !it.messages[1].content.contains('winter wonderland') }
-    app.state.lastAnnouncement == 'spoken.'
+    app.state.lastAnnouncement.contains('Season of Celebrations')
+    app.state.lastAnnouncement.contains('winter wonderland')
     Map entry = storedMemory().details.values().first()
     entry.told == app.memoryDate(app.now())
     !app.state.containsKey('prep')
+
+    when: 'another run reads the actual file written earlier today'
+    requests.clear()
+    app.generateAnnouncement()
+    runToEnd()
+
+    then:
+    requests.any { it.messages[1].content.contains('ALREADY ANNOUNCED') }
+    requests.every { !it.tools && !it.messages[1].content.contains('winter wonderland') }
   }
 
   def "a manual run saves the description but does not mark it as told"() {
@@ -760,7 +1081,8 @@ Output rules:
     runToEnd()
 
     then:
-    app.state.lastAnnouncement.endsWith('segment. Open noon to three.')
+    app.state.lastAnnouncement.contains('segment. Open noon to three.')
+    app.state.lastAnnouncement.count('Open noon to three.') == 1
   }
 
   def "entries sharing a title and start get no details, since they cannot be told apart"() {
@@ -780,8 +1102,8 @@ Output rules:
     Map calendar = app.readCalendars(app.now(), [events: [:]])[0]
 
     expect:
-    app.planDetails([calendar], [details: [:]], app.now())*.summary == ['A', 'B', 'C', 'D']
-    app.planDetails([calendar, calendar], [details: [:]], app.now()).size() == 4
+    app.planDetails([calendar], [details: [:]])*.summary == ['A', 'B', 'C', 'D']
+    app.planDetails([calendar, calendar], [details: [:]]).size() == 4
   }
 
   def "an answer given without reading the page is discarded"() {
@@ -796,7 +1118,7 @@ Output rules:
     then:
     requests.every { !it.messages[1].content.contains('winter wonderland') }
     storedMemory().details == [:]
-    app.state.lastAnnouncement == 'spoken.'
+    app.state.lastAnnouncement.contains('Season')
   }
 
   def "an event with only notes is described from them, without reading any page"() {
@@ -903,10 +1225,11 @@ Output rules:
 
   def "a long announcement is saved in full to the text file"() {
     given:
+    app.atomicState.activeRunId = 'run'
     String text = 'A long sentence. ' * 200
 
     when:
-    app.storeAnnouncement(text, null)
+    app.storeAnnouncement('run', text, null)
 
     then:
     new String(files['morningAnnouncement-42.txt'], 'UTF-8') == text
@@ -919,7 +1242,7 @@ Output rules:
     app.metaClass.uploadHubFile = { String name, byte[] bytes -> throw new IOException('full') }
 
     when:
-    app.storeAnnouncement('Good morning.', null)
+    app.storeAnnouncement('run', 'Good morning.', null)
 
     then:
     app.state.lastAnnouncement == 'Good morning.'
@@ -980,6 +1303,8 @@ Output rules:
   def "an alert survives when the weather stage fails"() {
     given:
     app.settings.openRouterApiKey = 'key'
+    app.settings.weatherReportDevice = new MockDevice()
+    app.settings.weatherReportDevice.currentValues.forecastSummary = 'Snow.'
     app.settings.weatherAlertsDevice = new MockDevice()
     app.settings.weatherAlertsDevice.currentValues.alertsFriendlyText = 'Winter Storm Warning'
     app.settings.calendarEventsDevice = calendarDevice('Family', [event('Party', app.now() + 7200000L)])
@@ -1002,9 +1327,28 @@ Output rules:
     }
 
     then:
-    weaverInput.contains('Winter Storm Warning')
-    app.state.lastAnnouncement.contains('Winter Storm Warning')
+    weaverInput.contains('Snow.')
+    !weaverInput.contains('Winter Storm Warning')
+    app.state.lastAnnouncement.count('Winter Storm Warning') == 1
     app.state.lastAnnouncement.contains('calendar segment')
+  }
+
+  def "superseded single pass cannot schedule speech under a newer run id"() {
+    given:
+    enableSpeech()
+    app.settings.aiMode = 'singlePass'
+    stubOpenRouter { String input ->
+      app.atomicState.activeRunId = 'new'
+      'stale.'
+    }
+
+    when:
+    app.generateScheduledAnnouncement()
+
+    then:
+    files.isEmpty()
+    app.scheduled.isEmpty()
+    !app.state.lastAnnouncement
   }
 
   def "a stage from a superseded run does nothing"() {

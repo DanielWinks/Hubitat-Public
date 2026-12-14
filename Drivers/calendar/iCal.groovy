@@ -247,6 +247,7 @@ metadata {
     attribute "event3Json", "JSON_OBJECT"           // Fourth event in the list
     attribute "event4Json", "JSON_OBJECT"           // Fifth event in the list
     attribute "upcomingEventsJson", "JSON_OBJECT"   // [{summary,startMillis,allDay,lastDayMillis?}] ongoing and in the look-ahead window
+    attribute "eventIdentityJson", "JSON_OBJECT"   // identifiers aligned with that exact list
     // {summary,link,notes,starts} for events that have notes or a web link, soonest first
     attribute "eventInfo0Json", "JSON_OBJECT"
     attribute "eventInfo1Json", "JSON_OBJECT"
@@ -681,7 +682,7 @@ void processCalendarData(AsyncResponse httpResponse, Map callbackData, LinkedHas
 
         case 'LOCATION':
           // Event location
-          eventData.location = unescapeICalText(propertyParts[1])
+          eventData.location = unescapeICalText(propertyParts[1..-1].join(':'))
           break
 
         case 'RRULE':
@@ -859,7 +860,9 @@ void processCalendarData(AsyncResponse httpResponse, Map callbackData, LinkedHas
   List<Map> eventsInWindow = ongoingEvents.sort { a, b -> a.startMillis <=> b.startMillis } + parsedEvents.findAll { Map event ->
     isDateWithinDays(event.startDate, userSettings.eventLookAheadDays as Integer)
   }
-  sendEvent(name: "upcomingEventsJson", value: buildUpcomingEventsJson(eventsInWindow))
+  String upcoming = buildUpcomingEventsJson(eventsInWindow)
+  sendEvent(name: "eventIdentityJson", value: buildEventIdentityJson(eventsInWindow, upcoming))
+  sendEvent(name: "upcomingEventsJson", value: upcoming)
   buildEventInfoJson(eventsInWindow).eachWithIndex { String info, int index ->
     sendEvent(name: "eventInfo${index}Json", value: info)
   }
@@ -1127,6 +1130,8 @@ Long lastDayMillis(Map eventData, ZonedDateTime start, Long spanDays) {
 Map listedEvent(Map eventData, ZonedDateTime start, Long spanDays) {
   ZonedDateTime local = eventData.isUtc ? start.withZoneSameInstant(ZoneId.of(hubTimeZoneId())) : start
   return [
+    uid: eventData.uid, repeatRule: eventData.repeatRule, replacesMillis: eventData.replacesMillis,
+    location: eventData.location,
     summary: eventData.summary,
     description: eventData.description,
     url: eventData.url,
@@ -1134,6 +1139,32 @@ Map listedEvent(Map eventData, ZonedDateTime start, Long spanDays) {
     startTime: eventData.hasTime ? local.format(FRIENDLY_TIME_FORMATTER) : null,
     lastDayMillis: lastDayMillis(eventData, local, spanDays)
   ]
+}
+
+// Keep identity out of the 1024-character event list so no events are displaced.
+// The list fingerprint prevents a reader mixing two successive refreshes. Never
+// expose the UID (often an email address) or venue in this attribute.
+@groovy.transform.CompileStatic
+String buildEventIdentityJson(List<Map> events, String upcoming) {
+  List<List> ids = []
+  int count = ((List) new groovy.json.JsonSlurper().parseText(upcoming)).size()
+  for (Map event : events.take(count)) {
+    String uid = event.get('uid')?.toString()?.trim()
+    String venue = event.get('location')?.toString()?.trim()?.toLowerCase(Locale.US)?.replaceAll('\\s+', ' ')
+    // A moved occurrence keeps the original recurrence-id; a standalone
+    // appointment keeps its UID even when its start changes.
+    Object original = event.get('replacesMillis')
+    if (original == null && event.get('repeatRule')) { original = event.get('startMillis') }
+    ids.add([uid ? UUID.nameUUIDFromBytes(uid.getBytes('UTF-8')).toString().take(18) : null,
+      original, venue ? Integer.toHexString(venue.hashCode()) : null])
+  }
+  Map payload = [listHash: upcoming.hashCode(), ids: ids]
+  String json = JsonOutput.toJson(payload)
+  while (json.length() > MAX_ATTRIBUTE_LENGTH && ids) {
+    ids.remove(ids.size() - 1)
+    json = JsonOutput.toJson(payload)
+  }
+  return json
 }
 
 /**
