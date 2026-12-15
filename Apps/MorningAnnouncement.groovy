@@ -1455,10 +1455,19 @@ private String spokenWords(String text) {
 // identity, change detection or alert preservation.
 @CompileStatic
 private String coverageWords(String text) {
+  Map<String, String> spokenExpansions = [
+    '1st': 'first', '2nd': 'second', '3rd': 'third', '4th': 'fourth', '5th': 'fifth',
+    '6th': 'sixth', '7th': 'seventh', '8th': 'eighth', '9th': 'ninth', '10th': 'tenth',
+    '11th': 'eleventh', '12th': 'twelfth',
+    'dr': 'doctor', 'mr': 'mister', 'mrs': 'missus', 'ms': 'miss',
+    'mtg': 'meeting', 'appt': 'appointment', 'bday': 'birthday', 'xmas': 'christmas'
+  ]
   String words = spokenWords(text.replaceAll("(?i)['’]s\\b", ''))
-  String reduced = words.replaceAll('\\b(?:a|an|the|is|are|was|were|will|be|also|of|on|at|for|to|from|with|and|it|its|your)\\b', ' ')
+  List<String> expanded = words.tokenize().collect { String token -> spokenExpansions.get(token) ?: token }
+  String normalized = expanded ? ' ' + expanded.join(' ') + ' ' : words
+  String reduced = normalized.replaceAll('\\b(?:a|an|the|is|are|was|were|will|be|also|of|on|at|for|to|from|with|and|it|its|your)\\b', ' ')
     .trim().replaceAll('\\s+', ' ')
-  return reduced ? ' ' + reduced + ' ' : words
+  return reduced ? ' ' + reduced + ' ' : normalized
 }
 
 // A detail can span two sentences and be rephrased or reordered. Look for
@@ -1483,21 +1492,92 @@ private boolean detailCovered(String speech, Map detail) {
   return false
 }
 
-// Both final prompts request a one-sentence sign-off. Reserve the last
-// sentence regardless of its wording, including when it shares a paragraph.
+@CompileStatic
+private List<Integer> sentenceStarts(String trimmed) {
+  List<Integer> starts = [0]
+  java.util.regex.Matcher matcher = (trimmed =~ /(?:[.!?]["'”’)\]]*\s+|\n+)/)
+  while (matcher.find()) {
+    String gap = matcher.group()
+    if (gap.startsWith('.')) {
+      String before = trimmed.substring(0, matcher.start())
+      java.util.regex.Matcher abbrev = (before =~ /(?i)(?:^|\s)(mr|mrs|ms|dr|st)$/)
+      if (abbrev.find()) { continue }
+    }
+    if (matcher.end() < trimmed.length()) {
+      starts.add(matcher.end())
+    }
+  }
+  return starts
+}
+
+// Both final prompts request a one-sentence sign-off, though models sometimes
+// write two closing sentences. Reserve the entire trailing sign-off block.
 @CompileStatic
 private String insertBeforeClosing(String text, List<String> missing) {
   if (!missing) { return text }
+  String closingPattern =
+    '(?is)^(?:have |enjoy |take care|stay |see you|goodbye|make it |wishing |that\'?s all|that is all|that\'?s it|that is it|that wraps up|good luck|talk to you|until tomorrow|bye\\b).*'
   String extra = missing.join(' ')
   String trimmed = text.trim()
-  java.util.regex.Matcher boundary = (trimmed =~ /(?:[.!?]\s+|\n+)(?=[^.!?\n]+[.!?]*$)/)
-  if (boundary.find()) {
-    return trimmed.substring(0, boundary.start() + 1).trim() + ' ' + extra + ' ' + trimmed.substring(boundary.end())
+  List<Integer> starts = sentenceStarts(trimmed)
+  if (starts.size() == 1) {
+    if (trimmed ==~ closingPattern) {
+      return extra + ' ' + trimmed
+    }
+    return trimmed + ' ' + extra
   }
-  if (trimmed ==~ /(?is)^(?:have |enjoy |take care|stay |see you|goodbye|make it |wishing ).*/) {
-    return extra + ' ' + trimmed
+  int splitIndex = starts.size() - 1
+  while (splitIndex > 1) {
+    String candidate = trimmed.substring(starts.get(splitIndex - 1), starts.get(splitIndex)).trim()
+    if (candidate.length() <= 120 && candidate ==~ closingPattern) {
+      splitIndex--
+    } else {
+      break
+    }
   }
-  return trimmed + ' ' + extra
+  int splitAt = starts.get(splitIndex).intValue()
+  String before = trimmed.substring(0, splitAt).trim()
+  String closing = trimmed.substring(splitAt).trim()
+  return before ? before + ' ' + extra + ' ' + closing : extra + ' ' + closing
+}
+
+// Match multi-word titles when words are reordered or separated (e.g. "the
+// third-grade winter party at Stevenson"), consuming each matched token once.
+@CompileStatic
+private String consumeTitleWindow(String words, List<String> parts) {
+  if (parts.size() < 2) { return null }
+  List<String> tokens = words.tokenize()
+  if (tokens.size() < parts.size()) { return null }
+  int width = parts.size() * 2 + 4
+  for (int i = 0; i < tokens.size(); i++) {
+    if (!parts.contains(tokens.get(i))) { continue }
+    int end = Math.min(tokens.size(), i + width)
+    List<Integer> matched = []
+    boolean ok = true
+    for (String part : parts) {
+      int found = -1
+      for (int j = i; j < end; j++) {
+        if (tokens.get(j) == part && !matched.contains(j)) {
+          found = j
+          break
+        }
+      }
+      if (found < 0) {
+        ok = false
+        break
+      }
+      matched.add(found)
+    }
+    if (ok) {
+      Set<Integer> drop = new HashSet<Integer>(matched)
+      List<String> remaining = []
+      for (int k = 0; k < tokens.size(); k++) {
+        if (!drop.contains(k)) { remaining.add(tokens.get(k)) }
+      }
+      return remaining ? ' ' + remaining.join(' ') + ' ' : ' '
+    }
+  }
+  return null
 }
 
 // Count each title once per distinct start. Check details against the original
@@ -1518,19 +1598,25 @@ private String checkedAnnouncement(String text, List<Map> calendars, String aler
     // A shared school or organization name may be spoken only once. Require
     // the entire remaining phrase and don't drop a grade, number or short title.
     List<String> parts = title.tokenize()
-    if (at < 0 && parts.size() >= 4 && parts.get(1) != 'grade' && parts.get(0) ==~ /\p{L}+/) {
+    if (at < 0 && parts.size() >= 3 && parts.get(1) != 'grade' && parts.get(0) ==~ /\p{L}+/) {
       String prefix = ' ' + parts.get(0) + ' '
       if (speech.contains(prefix) && events.any { Map other ->
         other.get('summary') != event.get('summary') && coverageWords(other.get('summary').toString()).startsWith(prefix)
       }) {
         title = title.substring(prefix.length() - 1)
+        parts = title.tokenize()
         at = words.indexOf(title)
       }
     }
-    if (at < 0) {
-      missing.add("${event.line}.".toString())
-    } else {
+    if (at >= 0) {
       words = words.substring(0, at) + ' ' + words.substring(at + title.length())
+    } else {
+      String consumed = consumeTitleWindow(words, parts)
+      if (consumed != null) {
+        words = consumed
+      } else {
+        missing.add("${event.line}.".toString())
+      }
     }
   }
   details.each { Map detail ->
