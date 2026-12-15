@@ -2816,12 +2816,53 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.logs.any { String line -> line.contains('Could not emit transportStatus') }
   }
 
-  def "refused AVT publication clears the player's sent-value mark for a later natural observation"() {
+  def "refused follower AVT publication clears the coordinator sent-value mark"() {
     given:
-    coordinator.metaClass.sendEvent = { Map event -> throw new RuntimeException('LimitExceededException: simulated load refusal') }
+    appScript.childEventSink = { Object dni, Map event ->
+      if(dni == follower.deviceNetworkId) {
+        throw new RuntimeException('LimitExceededException: simulated load refusal')
+      }
+      appScript.children.find { Object child -> child.deviceNetworkId == dni }?.sendEvent(new LinkedHashMap(event))
+    }
 
     when:
-    appScript.sendAvtEventsToDni(coordinator.deviceNetworkId, [[name: 'currentShuffleMode', value: 'on']], false)
+    appScript.sendAvtEventsToDni(follower.deviceNetworkId,
+      [[name: 'currentShuffleMode', value: 'on']], false, coordinator.deviceNetworkId)
+
+    then:
+    coordinator.clearedAvtSentValues == [['currentShuffleMode']]
+    follower.clearedAvtSentValues.isEmpty()
+    appScript.scheduled.isEmpty()
+  }
+
+  def "a refused derived artwork size requests republication of the coordinator source URI"() {
+    given:
+    group.currentValues.switch = 'on'
+    appScript.childEventSink = { Object dni, Map event ->
+      if(event.name == 'albumArtMedium') { throw new RuntimeException('LimitExceededException') }
+    }
+
+    when:
+    appScript.sendAvtEventsToDni(group.deviceNetworkId,
+      [[name: 'albumArtURI', value: 'http://example.test/art.jpg']], true, coordinator.deviceNetworkId)
+
+    then:
+    coordinator.clearedAvtSentValues == [['albumArtURI']]
+  }
+
+  def "refused active group-device AVT publication clears the coordinator sent-value mark"() {
+    given:
+    group.currentValues.switch = 'on'
+    appScript.childEventSink = { Object dni, Map event ->
+      if(dni == group.deviceNetworkId) {
+        throw new RuntimeException('LimitExceededException: simulated group load refusal')
+      }
+      appScript.children.find { Object child -> child.deviceNetworkId == dni }?.sendEvent(new LinkedHashMap(event))
+    }
+
+    when:
+    appScript.sendAvtEventsToDni(group.deviceNetworkId,
+      [[name: 'currentShuffleMode', value: 'on']], true, coordinator.deviceNetworkId)
 
     then:
     coordinator.clearedAvtSentValues == [['currentShuffleMode']]
@@ -8413,6 +8454,357 @@ class SonosAdvancedAppSpec extends Specification {
     'HIGH'   | false        | []
     'REGULAR' | false       | [['sonos-clip-9', 'corr-1']]
     'REGULAR' | true        | []
+  }
+
+  def "reportZgtSubscriptionLost evicts the ZGT owner and schedules re-election"() {
+    given:
+    installStartupClock()
+    appScript.startupWriteZgtElection(coordinator.deviceNetworkId)
+    appScript.scheduled.clear()
+
+    when:
+    Boolean ok = appScript.playerAppRequest([
+      version: 1, channel: 'playerAppRequest', action: 'reportZgtSubscriptionLost',
+      sourceDni: coordinator.deviceNetworkId, requestId: 'zgt-lost-1'
+    ])
+
+    then:
+    ok
+    appScript.atomicState[appScript.READY_FOR_ZGT_STATE_KEY] == null
+    appScript.scheduled.any { List job -> job[1] == 'requestZgtReelection' && job[2].data.excludeDni == coordinator.deviceNetworkId }
+  }
+
+  def "disabled check evicts a ZGT owner that no longer holds a live ZGT subscription"() {
+    given:
+    installStartupClock()
+    reportZgt(['RINCON_COORD': 'RINCON_COORD', 'RINCON_FOLLOW': 'RINCON_FOLLOW'])
+    coordinator.startupOwnsZgtValue = false
+    appScript.scheduled.clear()
+    appScript.asyncCalls.clear()
+
+    when:
+    appScript.checkPlayerDisabledChanges()
+
+    then:
+    appScript.atomicState[appScript.READY_FOR_ZGT_STATE_KEY] == null
+    appScript.asyncCalls.isEmpty()
+    appScript.scheduled.any { List job -> job[1] == 'requestZgtReelection' && job[2].data.excludeDni == coordinator.deviceNetworkId }
+  }
+
+  def "disabled check heals topology drift from GetZoneGroupState and evicts a silent ZGT owner"() {
+    given:
+    Map clock = installStartupClock()
+    reportZgt(['RINCON_COORD': 'RINCON_COORD', 'RINCON_FOLLOW': 'RINCON_FOLLOW'])
+    appScript.scheduled.clear()
+    appScript.asyncCalls.clear()
+    String soapBody = '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetZoneGroupStateResponse xmlns:u="urn:schemas-upnp-org:service:ZoneGroupTopology:1"><ZoneGroupState>' +
+      '&lt;ZoneGroups&gt;' +
+      '&lt;ZoneGroup Coordinator="RINCON_COORD" ID="RINCON_COORD:2"&gt;' +
+      '&lt;ZoneGroupMember UUID="RINCON_COORD" ZoneName="Living Room" Location="http://192.0.2.10:1400/xml/device_description.xml"/&gt;' +
+      '&lt;ZoneGroupMember UUID="RINCON_SUB_INVISIBLE" ZoneName="Living Room (Sub)" Invisible="1" Location="http://192.0.2.99:1400/xml/device_description.xml"/&gt;' +
+      '&lt;ZoneGroupMember UUID="RINCON_FOLLOW" ZoneName="Kitchen" Location="http://192.0.2.11:1400/xml/device_description.xml"/&gt;' +
+      '&lt;/ZoneGroup&gt;' +
+      '&lt;/ZoneGroups&gt;' +
+      '</ZoneGroupState></u:GetZoneGroupStateResponse></s:Body></s:Envelope>'
+
+    when: 'the probe interval has not yet elapsed'
+    appScript.checkPlayerDisabledChanges()
+
+    then: 'no unnecessary GetZoneGroupState poll runs'
+    appScript.asyncCalls.isEmpty()
+
+    when: 'the probe interval elapses and GetZoneGroupState returns changed membership plus a bonded invisible sub'
+    clock.millis = (clock.millis as Long) + 250_000L
+    appScript.checkPlayerDisabledChanges()
+
+    then: 'one health probe is posted to the ZGT owner'
+    appScript.asyncCalls.size() == 1
+    appScript.asyncCalls[0].cb == 'zgtHealthProbeCallback'
+
+    when:
+    Map probeData = appScript.asyncCalls[0].data as Map
+    appScript.zgtHealthProbeCallback(new hubitat.scheduling.AsyncResponse(status: 200, data: soapBody), probeData)
+    runScheduledCallbacks(['publishZgtPlayerAttributes'])
+
+    then: 'Hubitat topology heals immediately without counting invisible bonded members, and silent-owner confirmation is scheduled'
+    follower.currentValue('isGrouped') == 'on'
+    follower.currentValue('groupCoordinatorId') == 'RINCON_COORD'
+    appScript.atomicState[appScript.ZGT_PAYLOAD_STATE_KEY].followersByCoordinator['RINCON_COORD'] == ['RINCON_FOLLOW']
+    appScript.scheduled.any { List job -> job[1] == 'confirmSilentZgtOwner' }
+
+    when: 'confirmSilentZgtOwner runs without any NOTIFY advancing lastPayloadAt'
+    Map confirmData = appScript.scheduled.find { List job -> job[1] == 'confirmSilentZgtOwner' }[2].data as Map
+    appScript.scheduled.removeAll { List job -> job[1] == 'confirmSilentZgtOwner' }
+    appScript.confirmSilentZgtOwner(confirmData)
+
+    then: 'the silent owner is evicted and re-election is scheduled'
+    appScript.atomicState[appScript.READY_FOR_ZGT_STATE_KEY] == null
+    appScript.scheduled.any { List job -> job[1] == 'requestZgtReelection' && job[2].data.excludeDni == coordinator.deviceNetworkId }
+  }
+
+  def "confirmSilentZgtOwner spares an owner whose ZGT delivery arrived right after the probe"() {
+    given:
+    Map clock = installStartupClock()
+    reportZgt(['RINCON_COORD': 'RINCON_COORD', 'RINCON_FOLLOW': 'RINCON_FOLLOW'])
+    Long probeStartedAt = (clock.millis as Long) + 10_000L
+    Long revision = appScript.zgtElectionRevision(appScript.normalizeZgtElection(appScript.atomicState[appScript.READY_FOR_ZGT_STATE_KEY], probeStartedAt))
+    clock.millis = probeStartedAt + 50L
+    appScript.recordZgtPayloadDelivery(coordinator.deviceNetworkId)
+    appScript.scheduled.clear()
+
+    when:
+    appScript.confirmSilentZgtOwner([ownerDni: coordinator.deviceNetworkId, electionRevision: revision, probeStartedAt: probeStartedAt])
+
+    then:
+    appScript.atomicState[appScript.READY_FOR_ZGT_STATE_KEY]?.dni == coordinator.deviceNetworkId
+    !appScript.scheduled.any { List job -> job[1] == 'requestZgtReelection' }
+  }
+
+  def "disabled check evicts an unreachable ZGT owner and queries an alternate enabled player"() {
+    given:
+    Map clock = installStartupClock()
+    reportZgt(['RINCON_COORD': 'RINCON_COORD', 'RINCON_FOLLOW': 'RINCON_FOLLOW'])
+    clock.millis = (clock.millis as Long) + 250_000L
+    appScript.asyncCalls.clear()
+    appScript.scheduled.clear()
+
+    when:
+    appScript.checkPlayerDisabledChanges()
+    Map probeData = appScript.asyncCalls[0].data as Map
+    appScript.asyncCalls.clear()
+    appScript.zgtHealthProbeCallback(new hubitat.scheduling.AsyncResponse(status: 500, errorMessage: 'No route to host'), probeData)
+
+    then: 'the unreachable owner is evicted and a fallback probe queries another enabled speaker'
+    appScript.atomicState[appScript.READY_FOR_ZGT_STATE_KEY] == null
+    appScript.scheduled.any { List job -> job[1] == 'requestZgtReelection' && job[2].data.excludeDni == coordinator.deviceNetworkId }
+    appScript.asyncCalls.size() == 1
+    appScript.asyncCalls[0].cb == 'zgtHealthProbeCallback'
+    appScript.asyncCalls[0].data.fallbackAttempt == true
+    appScript.asyncCalls[0].data.probedDni != coordinator.deviceNetworkId
+  }
+
+  def "disabled check starts ZGT re-election when no owner is stored despite enabled players"() {
+    given:
+    installStartupClock()
+    clearZgtElection()
+    List<String> reevaluated = []
+    [coordinator, follower, extra].each { SonosAppPlayerDouble player ->
+      String dni = player.deviceNetworkId
+      player.metaClass.reevaluateZgtElection = { -> reevaluated << dni }
+    }
+
+    when:
+    appScript.checkPlayerDisabledChanges()
+
+    then:
+    reevaluated.contains(coordinator.deviceNetworkId)
+  }
+
+  // ---------------------------------------------------------------------------
+  // SA-12 / SA-13 / SA-16: Requested ZGT freshness & stale AVT replay protection
+  // ---------------------------------------------------------------------------
+
+  def "stale requested ZGT payload older than a newer live delivery is dropped without reverting topology or evicting owner"() {
+    given:
+    Map clock = installStartupClock()
+    reportZgt(['RINCON_COORD': 'RINCON_COORD', 'RINCON_FOLLOW': 'RINCON_FOLLOW'])
+    runScheduledCallbacks(['publishZgtPlayerAttributes'])
+    Long staleDispatchedAt = clock.millis as Long
+
+    when: 'live grouping occurs and the ZGT owner delivers the updated topology'
+    clock.millis = staleDispatchedAt + 2_000L
+    reportZgt(['RINCON_COORD': 'RINCON_COORD,RINCON_FOLLOW'])
+    runScheduledCallbacks(['publishZgtPlayerAttributes'])
+    appScript.scheduled.clear()
+
+    and: 'the pre-grouping GetZoneGroupState response finally lands with its earlier dispatch timestamp'
+    clock.millis = staleDispatchedAt + 4_000L
+    appScript.setZgtPayload([
+      sourceDni: extra.deviceNetworkId,
+      requested: true,
+      requestedAt: staleDispatchedAt,
+      followersByCoordinator: ['RINCON_COORD': [], 'RINCON_FOLLOW': []],
+      groupNamesById: ['RINCON_COORD:1': 'Living Room', 'RINCON_FOLLOW:1': 'Kitchen']
+    ])
+
+    then: 'the stale requested topology is ignored and the healthy ZGT owner is not evicted'
+    follower.currentValue('isGrouped') == 'on'
+    follower.currentValue('groupCoordinatorId') == 'RINCON_COORD'
+    appScript.atomicState[appScript.ZGT_PAYLOAD_STATE_KEY].followersByCoordinator['RINCON_COORD'] == ['RINCON_FOLLOW']
+    !appScript.scheduled.any { List job -> job[1] == 'confirmSilentZgtOwner' }
+
+    when: 'a fresh GetZoneGroupState dispatched after the live delivery reports genuine drift'
+    clock.millis = staleDispatchedAt + 5_000L
+    appScript.setZgtPayload([
+      sourceDni: extra.deviceNetworkId,
+      requested: true,
+      requestedAt: staleDispatchedAt + 4_500L,
+      followersByCoordinator: ['RINCON_COORD': [], 'RINCON_FOLLOW': []],
+      groupNamesById: ['RINCON_COORD:1': 'Living Room', 'RINCON_FOLLOW:1': 'Kitchen']
+    ])
+    runScheduledCallbacks(['publishZgtPlayerAttributes'])
+
+    then: 'the fresher requested ZGT heals topology as intended'
+    follower.currentValue('isGrouped') == 'off'
+    follower.currentValue('groupCoordinatorId') == 'RINCON_FOLLOW'
+  }
+
+  def "stale ZGT health probe from before a newer live delivery does not warn or overwrite topology"() {
+    given:
+    Map clock = installStartupClock()
+    reportZgt(['RINCON_COORD': 'RINCON_COORD', 'RINCON_FOLLOW': 'RINCON_FOLLOW'])
+    clock.millis = (clock.millis as Long) + 250_000L
+    appScript.asyncCalls.clear()
+    appScript.checkPlayerDisabledChanges()
+    Map probeData = appScript.asyncCalls[0].data as Map
+    String staleSoap = '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetZoneGroupStateResponse xmlns:u="urn:schemas-upnp-org:service:ZoneGroupTopology:1"><ZoneGroupState>' +
+      '&lt;ZoneGroups&gt;&lt;ZoneGroup Coordinator="RINCON_COORD" ID="RINCON_COORD:1"&gt;&lt;ZoneGroupMember UUID="RINCON_COORD" ZoneName="Living Room" Location="http://192.0.2.10:1400/xml/device_description.xml"/&gt;&lt;/ZoneGroup&gt;&lt;/ZoneGroups&gt;' +
+      '</ZoneGroupState></u:GetZoneGroupStateResponse></s:Body></s:Envelope>'
+
+    when: 'a newer live ZGT delivery updates topology while the health probe is still in flight'
+    clock.millis = (clock.millis as Long) + 200L
+    reportZgt(['RINCON_COORD': 'RINCON_COORD,RINCON_FOLLOW'])
+    appScript.scheduled.clear()
+    appScript.logs.clear()
+    appScript.zgtHealthProbeCallback(new hubitat.scheduling.AsyncResponse(status: 200, data: staleSoap), probeData)
+
+    then:
+    appScript.atomicState[appScript.ZGT_PAYLOAD_STATE_KEY].followersByCoordinator['RINCON_COORD'] == ['RINCON_FOLLOW']
+    !appScript.logs.any { String line -> line.contains('ZGT health check detected topology drift') }
+    !appScript.scheduled.any { List job -> job[1] == 'confirmSilentZgtOwner' }
+  }
+
+  def "delayed requestCoordinatorEvents replay from a former coordinator is rejected after coordinator move or separation"() {
+    given:
+    reportZgt(['RINCON_COORD': 'RINCON_COORD,RINCON_FOLLOW', 'RINCON_EXTRA': 'RINCON_EXTRA'])
+    runScheduledCallbacks(['publishZgtPlayerAttributes'])
+    appScript.putAvtEvents(coordinator.deviceNetworkId, [
+      [name: 'currentTrackName', value: 'Arc Track'],
+      [name: 'currentRepeatAllMode', value: 'off']
+    ], 1L, 1L)
+    runScheduledCallbacks(['applyAvtCallback'])
+    appScript.putAvtEvents(extra.deviceNetworkId, [
+      [name: 'currentTrackName', value: 'Bedroom Track'],
+      [name: 'currentRepeatAllMode', value: 'on']
+    ], 1L, 1L)
+    runScheduledCallbacks(['applyAvtCallback'])
+    appScript.scheduled.clear()
+
+    when: 'follower queues a replay from former coordinator Arc before moving to Bedroom'
+    appScript.requestCoordinatorEvents('RINCON_COORD', follower.deviceNetworkId)
+    Map heldArcReplay = appScript.scheduled.find { List job -> job[1] == 'applyAvtCallback' }[2].data as Map
+    appScript.scheduled.clear()
+
+    and: 'follower moves to Bedroom BEFORE ZGT updates from Arc to Bedroom, then ZGT catches up'
+    appScript.requestCoordinatorEvents('RINCON_EXTRA', follower.deviceNetworkId)
+    runScheduledCallbacks(['applyAvtCallback'])
+
+    then: 'Bedroom replay succeeds immediately even while ZGT still lags behind AVT'
+    follower.currentValue('currentTrackName') == 'Bedroom Track'
+    follower.currentValue('currentRepeatAllMode') == 'on'
+
+    when: 'ZGT catches up and delayed Arc replay + late non-replay Arc push arrive'
+    reportZgt(['RINCON_COORD': 'RINCON_COORD', 'RINCON_EXTRA': 'RINCON_EXTRA,RINCON_FOLLOW'])
+    runScheduledCallbacks(['publishZgtPlayerAttributes'])
+    appScript.applyAvtCallback(heldArcReplay)
+    appScript.applyAvtEvents(coordinator.deviceNetworkId, [[name: 'currentTrackName', value: 'Late Arc Broadcast']], [follower.deviceNetworkId])
+
+    then: 'neither overwrites the follower current coordinator state'
+    follower.currentValue('currentTrackName') == 'Bedroom Track'
+    follower.currentValue('currentRepeatAllMode') == 'on'
+
+    when: 'follower queues a replay from Bedroom, ungroups, receives solo AVT, and the held Bedroom replay arrives late'
+    appScript.scheduled.clear()
+    appScript.requestCoordinatorEvents('RINCON_EXTRA', follower.deviceNetworkId)
+    Map heldBedroomReplay = appScript.scheduled.find { List job -> job[1] == 'applyAvtCallback' }[2].data as Map
+    appScript.scheduled.clear()
+    reportZgt(['RINCON_COORD': 'RINCON_COORD', 'RINCON_EXTRA': 'RINCON_EXTRA', 'RINCON_FOLLOW': 'RINCON_FOLLOW'])
+    runScheduledCallbacks(['publishZgtPlayerAttributes'])
+    appScript.putAvtEvents(follower.deviceNetworkId, [[name: 'currentTrackName', value: 'Solo Track']], 1L, 2L)
+    runScheduledCallbacks(['applyAvtCallback'])
+    appScript.applyAvtCallback(heldBedroomReplay)
+
+    then:
+    follower.currentValue('currentTrackName') == 'Solo Track'
+  }
+
+  def "ZGT health probe HTTP failure does not evict an owner that delivered after probeStartedAt"() {
+    given:
+    Map clock = installStartupClock()
+    reportZgt(['RINCON_COORD': 'RINCON_COORD', 'RINCON_FOLLOW': 'RINCON_FOLLOW'])
+    clock.millis = (clock.millis as Long) + 250_000L
+    appScript.asyncCalls.clear()
+    appScript.scheduled.clear()
+
+    when: 'a probe starts, the owner delivers a live ZGT payload, and then the probe fails with HTTP 500'
+    appScript.checkPlayerDisabledChanges()
+    Map probeData = appScript.asyncCalls[0].data as Map
+    appScript.asyncCalls.clear()
+    clock.millis = (probeData.probeStartedAt as Long) + 50L
+    appScript.recordZgtPayloadDelivery(coordinator.deviceNetworkId)
+    appScript.zgtHealthProbeCallback(new hubitat.scheduling.AsyncResponse(status: 500, errorMessage: 'Transient error'), probeData)
+
+    then: 'the live owner is spared and no fallback eviction runs'
+    appScript.atomicState[appScript.READY_FOR_ZGT_STATE_KEY]?.dni == coordinator.deviceNetworkId
+    !appScript.scheduled.any { List job -> job[1] == 'requestZgtReelection' }
+    appScript.asyncCalls.isEmpty()
+  }
+
+  def "stale requested ZGT payload is still dropped after app memory reset and on equal-timestamp boundary"() {
+    given:
+    Map clock = installStartupClock()
+    reportZgt(['RINCON_COORD': 'RINCON_COORD,RINCON_FOLLOW'])
+    runScheduledCallbacks(['publishZgtPlayerAttributes'])
+    Long observedAt = clock.millis as Long
+
+    when: 'app memory is cleared (simulating code save or reboot) and an older or equal-timestamp requested ZGT arrives'
+    appScript.resetAppRuntimeMemory()
+    appScript.scheduled.clear()
+    appScript.setZgtPayload([
+      sourceDni: extra.deviceNetworkId,
+      requested: true,
+      requestedAt: observedAt - 1L,
+      followersByCoordinator: ['RINCON_COORD': [], 'RINCON_FOLLOW': []],
+      groupNamesById: ['RINCON_COORD:1': 'Living Room', 'RINCON_FOLLOW:1': 'Kitchen']
+    ])
+    appScript.setZgtPayload([
+      sourceDni: extra.deviceNetworkId,
+      requested: true,
+      requestedAt: observedAt,
+      followersByCoordinator: ['RINCON_COORD': [], 'RINCON_FOLLOW': []],
+      groupNamesById: ['RINCON_COORD:1': 'Living Room', 'RINCON_FOLLOW:1': 'Kitchen']
+    ])
+
+    then: 'both stale and equal-timestamp requested payloads are dropped using the persisted observedAt watermark'
+    appScript.atomicState[appScript.ZGT_PAYLOAD_STATE_KEY].followersByCoordinator['RINCON_COORD'] == ['RINCON_FOLLOW']
+    !appScript.scheduled.any { List job -> job[1] == 'publishZgtPlayerAttributes' }
+  }
+
+  def "putAvtEvents entry path accepts a newer epoch after restart and still rejects a delayed prior-coordinator replay"() {
+    given:
+    reportZgt(['RINCON_COORD': 'RINCON_COORD,RINCON_FOLLOW', 'RINCON_EXTRA': 'RINCON_EXTRA'])
+    runScheduledCallbacks(['publishZgtPlayerAttributes'])
+    appScript.putAvtEvents(coordinator.deviceNetworkId, [[name: 'currentTrackName', value: 'Old Epoch Track']], 1L, 5L)
+    runScheduledCallbacks(['applyAvtCallback'])
+    appScript.putAvtEvents(extra.deviceNetworkId, [[name: 'currentTrackName', value: 'New Coord Track']], 1L, 1L)
+    runScheduledCallbacks(['applyAvtCallback'])
+    appScript.scheduled.clear()
+
+    when: 'a replay from coordinator is queued, follower moves to extra, and coordinator later reports on a newer epoch'
+    appScript.requestCoordinatorEvents('RINCON_COORD', follower.deviceNetworkId)
+    Map heldReplay = appScript.scheduled.find { List job -> job[1] == 'applyAvtCallback' }[2].data as Map
+    appScript.scheduled.clear()
+    appScript.requestCoordinatorEvents('RINCON_EXTRA', follower.deviceNetworkId)
+    runScheduledCallbacks(['applyAvtCallback'])
+    reportZgt(['RINCON_COORD': 'RINCON_COORD', 'RINCON_EXTRA': 'RINCON_EXTRA,RINCON_FOLLOW'])
+    runScheduledCallbacks(['publishZgtPlayerAttributes'])
+    appScript.putAvtEvents(coordinator.deviceNetworkId, [[name: 'currentTrackName', value: 'Fresh Epoch Track']], 2L, 1L)
+    runScheduledCallbacks(['applyAvtCallback'])
+    appScript.applyAvtCallback(heldReplay)
+
+    then: 'coordinator accepts the new epoch for itself while follower keeps New Coord Track'
+    coordinator.currentValue('currentTrackName') == 'Fresh Epoch Track'
+    follower.currentValue('currentTrackName') == 'New Coord Track'
   }
 
 }

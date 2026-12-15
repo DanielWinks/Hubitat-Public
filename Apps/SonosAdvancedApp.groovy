@@ -421,6 +421,12 @@ preferences {
 @Field static final String ZGT_GRANTED_MEMORY_KEY = 'zgtGrantedPlayers'
 @Field static final String ZGT_FAILED_CANDIDATES_MEMORY_KEY = 'zgtFailedCandidates'
 @Field static final String ZGT_REELECTION_SWEEP_MEMORY_KEY = 'zgtReelectionSweep'
+@Field static final String ZGT_HEALTH_PROBE_MEMORY_KEY = 'zgtHealthProbe'
+@Field static final String ZGT_LAST_UPDATE_AT_MEMORY_KEY = 'zgtLastUpdateAt'
+@Field static final String AVT_DEST_OWNER_MEMORY_KEY = 'avtDestOwner'
+@Field static final Long ZGT_HEALTH_PROBE_INTERVAL_MS = 240000L
+@Field static final Integer ZGT_HEALTH_CONFIRM_SECONDS = 5
+@Field static final String ZGT_GET_STATE_SOAP_BODY = '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:GetZoneGroupState xmlns:u="urn:schemas-upnp-org:service:ZoneGroupTopology:1"/></s:Body></s:Envelope>'
 // Volume recalculation requests merge into one pending request per burst.
 @Field static final String PENDING_VOLUME_RECALC_MEMORY_KEY = 'pendingVolumeRecalculation'
 @Field static final String PLAYER_STARTUP_SESSION_MEMORY_KEY = 'playerStartupSession'
@@ -658,6 +664,7 @@ preferences {
   DEVICE_COMMAND_CLEAR_TIMES_STATE_KEY, PENDING_GROUP_STATE_QUEUE_KEY, CATALOG_SNAPSHOTS_MEMORY_KEY, GROUP_COMMAND_INBOX_MEMORY_KEY,
   UNMUTE_RESTORE_LEVELS_MEMORY_KEY, HUB_SESSION_MEMORY_KEY, ZGT_RELEASE_REQUESTS_MEMORY_KEY,
   ZGT_ELECTION_SESSION_MEMORY_KEY, ZGT_GRANTED_MEMORY_KEY, ZGT_FAILED_CANDIDATES_MEMORY_KEY, ZGT_REELECTION_SWEEP_MEMORY_KEY,
+  ZGT_HEALTH_PROBE_MEMORY_KEY, ZGT_LAST_UPDATE_AT_MEMORY_KEY, AVT_DEST_OWNER_MEMORY_KEY,
   PENDING_VOLUME_RECALC_MEMORY_KEY, ZGT_DROP_LOG_MEMORY_KEY, HUB_LOAD_WARNING_MEMORY_KEY,
   PLAYER_STARTUP_SESSION_MEMORY_KEY, PLAYER_STARTUP_RETRY_MEMORY_KEY, CODE_REVISION_CHECKED_MEMORY_KEY,
   PENDING_GROUP_ASSEMBLIES_MEMORY_KEY
@@ -2155,6 +2162,7 @@ void checkPlayerDisabledChanges() {
   }
   disabled.sort()
   if(disabled != before) { state[DISABLED_PLAYERS_STATE_KEY] = disabled }
+  checkZgtOwnerHealth()
 }
 
 /** Forget a player's failed startup attempts, so the next topology report can queue it at once. */
@@ -5678,6 +5686,263 @@ void checkZgtElectionPayload() {
 }
 
 /**
+ * Periodically verify the active ZGT owner still exists, holds a live ZGT subscription, and has not silently stopped
+ * delivering topology changes while keeping an open WebSocket and unchanged IP.
+ */
+void checkZgtOwnerHealth() {
+  if(isPlayerStartupMode()) { return }
+  Long nowMs = now()
+  Map election = null
+  Boolean sweepActive = false
+  Map storedSnapshot = null
+  Long lastProbeAt = null
+  synchronized(appLock('zgt')) {
+    election = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], nowMs)
+    sweepActive = appMemory().get(ZGT_REELECTION_SWEEP_MEMORY_KEY) != null
+    storedSnapshot = atomicState[ZGT_PAYLOAD_STATE_KEY] instanceof Map
+        ? (Map)atomicState[ZGT_PAYLOAD_STATE_KEY] : null
+    Object probeObj = appMemory().get(ZGT_HEALTH_PROBE_MEMORY_KEY)
+    if(probeObj instanceof Map && ((Map)probeObj).startedAt instanceof Number) {
+      lastProbeAt = ((Number)((Map)probeObj).startedAt).longValue()
+    }
+  }
+  if(sweepActive) { return }
+  if(election == null) {
+    Boolean hasEnabledPlayer = getCurrentPlayerDevices().any { ChildDeviceWrapper child -> !isPlayerDisabled(child) }
+    if(hasEnabledPlayer) { requestZgtReelection([:]) }
+    return
+  }
+  String ownerDni = election.dni?.toString()
+  if(!zgtSubscriberAlive(election, nowMs)) {
+    evictZgtSubscriber(ownerDni, 'ZGT subscriber is no longer alive')
+    return
+  }
+  if(election.lastPayloadAt == null) { return }
+  if(!startupDriverOwnsZgt(ownerDni)) {
+    evictZgtSubscriber(ownerDni, 'ZGT owner no longer holds a live ZGT subscription')
+    return
+  }
+  if(!(storedSnapshot?.followersByCoordinator instanceof Map)) { return }
+  Long lastDeliveryAt = election.lastPayloadAt instanceof Number
+      ? ((Number)election.lastPayloadAt).longValue() : 0L
+  Long referenceAt = Math.max(lastProbeAt ?: 0L, lastDeliveryAt)
+  if(nowMs - referenceAt < ZGT_HEALTH_PROBE_INTERVAL_MS) { return }
+  Long electionRevision = null
+  synchronized(appLock('zgt')) {
+    Map current = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], nowMs)
+    if(current == null || current.dni?.toString() != ownerDni || current.lastPayloadAt == null) { return }
+    electionRevision = zgtElectionRevision(current)
+    appMemory().put(ZGT_HEALTH_PROBE_MEMORY_KEY, [startedAt: nowMs, ownerDni: ownerDni, revision: electionRevision])
+  }
+  sendZgtHealthProbe(ownerDni, electionRevision, nowMs, ownerDni, false)
+}
+
+void sendZgtHealthProbe(String ownerDni, Long electionRevision, Long probeStartedAt, String targetDni,
+    Boolean fallbackAttempt) {
+  ChildDeviceWrapper target = targetDni ? getChildDevice(targetDni) : null
+  String host = target?.getDataValue('deviceIp')?.toString()?.trim()
+  String port = (target?.getDataValue('upnpPort')?.toString()?.trim()) ?: '1400'
+  if(!host) {
+    if(!fallbackAttempt) {
+      evictZgtSubscriber(ownerDni, 'ZGT owner deviceIp is missing')
+      sendAlternateZgtHealthProbe(ownerDni, electionRevision, probeStartedAt)
+    }
+    return
+  }
+  Map params = [
+    uri: "http://${host}:${port}/ZoneGroupTopology/Control".toString(),
+    headers: [
+      'Content-Type': 'text/xml; charset="utf-8"',
+      SOAPACTION: '"urn:schemas-upnp-org:service:ZoneGroupTopology:1#GetZoneGroupState"'
+    ],
+    body: ZGT_GET_STATE_SOAP_BODY,
+    timeout: 5
+  ]
+  Map callbackData = [
+    ownerDni: ownerDni,
+    probedDni: targetDni,
+    electionRevision: electionRevision,
+    probeStartedAt: probeStartedAt,
+    fallbackAttempt: fallbackAttempt
+  ]
+  asynchttpPost('zgtHealthProbeCallback', params, callbackData)
+}
+
+void sendAlternateZgtHealthProbe(String excludeDni, Long electionRevision, Long probeStartedAt) {
+  List<ChildDeviceWrapper> candidates = getCurrentPlayerDevices().findAll { ChildDeviceWrapper child ->
+    String dni = child?.getDeviceNetworkId()?.toString()
+    dni && dni != excludeDni && !isPlayerDisabled(child) && child.getDataValue('deviceIp')?.toString()?.trim()
+  }.sort { ChildDeviceWrapper child ->
+    child.getDataValue(HAS_BATTERY_DEVICE_DATA_KEY)?.equalsIgnoreCase('true') ? 1 : 0
+  }
+  if(!candidates.isEmpty()) {
+    sendZgtHealthProbe(excludeDni, electionRevision, probeStartedAt,
+        candidates[0].getDeviceNetworkId()?.toString(), true)
+  }
+}
+
+void zgtHealthProbeCallback(AsyncResponse response, Map data) {
+  if(data == null) { return }
+  String ownerDni = data.ownerDni?.toString()
+  String probedDni = data.probedDni?.toString() ?: ownerDni
+  Long electionRevision = (data.electionRevision ?: 0L) as Long
+  Long probeStartedAt = (data.probeStartedAt ?: now()) as Long
+  Boolean fallbackAttempt = data.fallbackAttempt == true
+  Boolean stillCurrent = false
+  Boolean deliveryPredatesProbe = true
+  Long nowMs = now()
+  synchronized(appLock('zgt')) {
+    Map current = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], nowMs)
+    stillCurrent = current != null && current.dni?.toString() == ownerDni &&
+        zgtElectionRevision(current) == electionRevision
+    if(stillCurrent && current.lastPayloadAt instanceof Number) {
+      deliveryPredatesProbe = ((Number)current.lastPayloadAt).longValue() < probeStartedAt
+    }
+  }
+  if(response == null || response.status != 200 || response.hasError()) {
+    logDebug("ZGT health probe failed for ${probedDni} (HTTP ${response?.status ?: 'none'})")
+    if(!fallbackAttempt && stillCurrent && deliveryPredatesProbe) {
+      evictZgtSubscriber(ownerDni, "ZGT owner failed health query (${response?.status ?: 'error'})")
+      sendAlternateZgtHealthProbe(ownerDni, electionRevision, probeStartedAt)
+    }
+    return
+  }
+  Map<String, Object> parsed = parseZoneGroupStateForHealth(response.getData()?.toString())
+  if(parsed == null || !(parsed.followersByCoordinator instanceof Map) ||
+      ((Map)parsed.followersByCoordinator).isEmpty()) {
+    logDebug("ZGT health probe returned unreadable ZoneGroupState from ${probedDni}")
+    if(!fallbackAttempt && stillCurrent && deliveryPredatesProbe) {
+      evictZgtSubscriber(ownerDni, 'ZGT owner returned unreadable ZoneGroupState')
+      sendAlternateZgtHealthProbe(ownerDni, electionRevision, probeStartedAt)
+    }
+    return
+  }
+  Map<String, List<String>> liveFollowers = sortedZgtFollowers((Map<String, List<String>>)parsed.followersByCoordinator)
+  Map<String, List<String>> storedFollowers = [:]
+  Boolean ownerHasDelivered = false
+  deliveryPredatesProbe = false
+  Boolean staleBeforeLiveUpdate = false
+  synchronized(appLock('zgt')) {
+    Long lastAt = lastZgtUpdateAt()
+    staleBeforeLiveUpdate = lastAt != null && probeStartedAt <= lastAt
+    Map snapshot = atomicState[ZGT_PAYLOAD_STATE_KEY] instanceof Map ? (Map)atomicState[ZGT_PAYLOAD_STATE_KEY] : [:]
+    if(snapshot.followersByCoordinator instanceof Map) {
+      storedFollowers = sortedZgtFollowers((Map<String, List<String>>)snapshot.followersByCoordinator)
+    }
+    Map current = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], nowMs)
+    stillCurrent = current != null && current.dni?.toString() == ownerDni &&
+        zgtElectionRevision(current) == electionRevision
+    if(stillCurrent && current.lastPayloadAt instanceof Number) {
+      ownerHasDelivered = true
+      deliveryPredatesProbe = ((Number)current.lastPayloadAt).longValue() < probeStartedAt
+    }
+  }
+  if(staleBeforeLiveUpdate) {
+    logDebug("Ignoring stale ZGT health probe from ${probedDni} (probeStartedAt=${probeStartedAt})")
+    return
+  }
+  if(liveFollowers != storedFollowers) {
+    logWarn("ZGT health check detected topology drift (probed=${probedDni}); healing Hubitat topology")
+    setZgtPayload([
+      sourceDni: probedDni,
+      requested: true,
+      requestedAt: probeStartedAt,
+      skipSilentOwnerConfirm: true,
+      followersByCoordinator: liveFollowers,
+      groupNamesById: parsed.groupNamesById,
+      groupIdsByCoordinator: parsed.groupIdsByCoordinator,
+      endpoints: parsed.endpoints
+    ])
+    if(!fallbackAttempt && stillCurrent && ownerHasDelivered && deliveryPredatesProbe) {
+      runIn(ZGT_HEALTH_CONFIRM_SECONDS, 'confirmSilentZgtOwner', [
+        overwrite: false,
+        data: [ownerDni: ownerDni, electionRevision: electionRevision, probeStartedAt: probeStartedAt]
+      ])
+    }
+  }
+}
+
+void confirmSilentZgtOwner(Map data) {
+  String ownerDni = data?.ownerDni?.toString()
+  if(!ownerDni || data?.electionRevision == null || data?.probeStartedAt == null) { return }
+  Long electionRevision = (data.electionRevision as Number).longValue()
+  Long probeStartedAt = (data.probeStartedAt as Number).longValue()
+  Boolean silentFailure = false
+  synchronized(appLock('zgt')) {
+    Map current = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], now())
+    if(current != null && current.dni?.toString() == ownerDni &&
+        zgtElectionRevision(current) == electionRevision && current.lastPayloadAt instanceof Number) {
+      silentFailure = ((Number)current.lastPayloadAt).longValue() < probeStartedAt
+    }
+  }
+  if(silentFailure) {
+    logWarn("Evicting ZGT owner ${ownerDni}: topology changed without a ZGT subscription delivery")
+    evictZgtSubscriber(ownerDni, 'silent ZGT owner missed topology change')
+  }
+}
+
+@CompileStatic
+Map<String, Object> parseZoneGroupStateForHealth(String soapBody) {
+  if(!soapBody || !soapBody.trim()) { return null }
+  try {
+    XmlSlurper parser = new XmlSlurper()
+    GPathResult envelope = parser.parseText(soapBody)
+    GPathResult stateNode = findXmlDescendantByLocalName(envelope, 'ZoneGroupState')
+    String stateXml = stateNode?.text()?.toString()
+    if(!stateXml || !stateXml.trim()) { return null }
+    GPathResult stateParsed = parser.parseText(stateXml)
+    GPathResult wrapped = findDirectXmlChild(stateParsed, 'ZoneGroups')
+    GPathResult zoneGroupsNode = wrapped != null ? wrapped : stateParsed
+    Map<String, List<String>> followersByCoordinator = [:]
+    Map<String, String> groupNamesById = [:]
+    Map<String, String> groupIdsByCoordinator = [:]
+    List<Map<String, Object>> endpoints = []
+    for(Object groupObj : zoneGroupsNode.children()) {
+      if(!(groupObj instanceof GPathResult)) { continue }
+      GPathResult group = (GPathResult)groupObj
+      if(xmlLocalName(group) != 'ZoneGroup') { continue }
+      String coordId = group['@Coordinator']?.toString()?.trim()
+      if(!coordId) { continue }
+      String groupId = group['@ID']?.toString()?.trim() ?: coordId
+      List<String> followers = []
+      String coordName = null
+      for(Object memberObj : group.children()) {
+        if(!(memberObj instanceof GPathResult)) { continue }
+        GPathResult member = (GPathResult)memberObj
+        if(xmlLocalName(member) != 'ZoneGroupMember') { continue }
+        Boolean invisible = member['@Invisible']?.toString() == '1'
+        String memberId = member['@UUID']?.toString()?.trim()
+        String memberName = member['@ZoneName']?.toString()
+        String location = member['@Location']?.toString()?.trim()
+        if(memberId && location) { endpoints.add([id: (Object)memberId, location: (Object)location]) }
+        for(Object satObj : member.children()) {
+          if(!(satObj instanceof GPathResult)) { continue }
+          GPathResult sat = (GPathResult)satObj
+          if(xmlLocalName(sat) != 'Satellite') { continue }
+          String satId = sat['@UUID']?.toString()?.trim()
+          String satLocation = sat['@Location']?.toString()?.trim()
+          if(satId && satLocation) { endpoints.add([id: (Object)satId, location: (Object)satLocation]) }
+        }
+        if(memberId == coordId) { coordName = memberName }
+        if(!invisible && memberId && memberId != coordId && !followers.contains(memberId)) {
+          followers.add(memberId)
+        }
+      }
+      followers.sort(false)
+      followersByCoordinator[coordId] = followers
+      String gname = group['@ZoneGroupName']?.toString()?.trim() ?: coordName ?: coordId
+      groupNamesById[groupId] = gname
+      groupIdsByCoordinator[coordId] = groupId
+    }
+    if(followersByCoordinator.isEmpty()) { return null }
+    return [followersByCoordinator: (Object)followersByCoordinator, groupNamesById: (Object)groupNamesById,
+      groupIdsByCoordinator: (Object)groupIdsByCoordinator, endpoints: (Object)endpoints]
+  } catch(Exception ignored) {
+    return null
+  }
+}
+
+/**
  * Ask the other players to repeat their election request, one at a time. The first eligible player to ask wins, so
  * asking everyone at once only makes N requests for one election; each ask is its own callback and is skipped once an
  * election exists.
@@ -5777,6 +6042,9 @@ Boolean playerAppRequestHandler(Object event) {
         return true
       case 'reportPlayerOffline':
         evictZgtSubscriber(playerDni, 'player reported offline')
+        return true
+      case 'reportZgtSubscriptionLost':
+        evictZgtSubscriber(playerDni, 'ZGT subscription lost')
         return true
       case 'needCurrentlyPlayingStates':
         runInMillis(1, 'republishCurrentlyPlayingStates', [
@@ -9097,14 +9365,31 @@ void setZgtPayload(Map<String, Object> payload) {
     }
     Boolean publish = false
     Boolean membershipChanged = false
+    String confirmOwnerDni = null
+    Long confirmRevision = null
+    List<List<String>> avtCoordinatorTransitions = []
     Long zgtWaitStart = now()
     synchronized(appLock('zgt')) {
       noteLockWait('zgt', zgtWaitStart)
       // The owner check and the topology write share the lock the election changes under, so a report that passed
       // the check cannot land after a handoff. A payload a player fetched on request (GetZoneGroupState) is not a
-      // subscription delivery, so any player may send it.
+      // subscription delivery, so any player may send it as long as it is newer than the last authoritative update.
       if(payload.requested != true && !acceptZgtSource(payload.sourceDni?.toString())) { return }
       if(!acceptSequence("${payload.sourceDni}:zgt".toString(), payload.epoch, payload.sequence)) { return }
+      Long requestedAt = payload.requestedAt instanceof Number ? ((Number)payload.requestedAt).longValue() : null
+      Long lastUpdateAt = lastZgtUpdateAt()
+      if(payload.requested == true && requestedAt != null && lastUpdateAt != null && requestedAt <= lastUpdateAt) {
+        logDebug("Dropping stale requested ZGT payload from ${payload.sourceDni}: requestedAt=${requestedAt} <= lastUpdateAt=${lastUpdateAt}")
+        return
+      }
+      if(payload.requested == true) {
+        if(requestedAt != null) {
+          appMemory().put(ZGT_LAST_UPDATE_AT_MEMORY_KEY, lastUpdateAt != null ? Math.max(lastUpdateAt, requestedAt) : requestedAt)
+        }
+      } else {
+        long acceptedAt = now()
+        appMemory().put(ZGT_LAST_UPDATE_AT_MEMORY_KEY, lastUpdateAt != null ? Math.max(lastUpdateAt, acceptedAt) : acceptedAt)
+      }
       Object previousSnapshot = atomicState[ZGT_PAYLOAD_STATE_KEY]
       if(payload.requested != true) { recordZgtPayloadDelivery(payload.sourceDni?.toString()) }
       state[ZGT_LAST_REPORT_STATE_KEY] = [sourcePlayerDni: payload.sourceDni?.toString(), observedAt: now()]
@@ -9121,11 +9406,39 @@ void setZgtPayload(Map<String, Object> payload) {
         // Group membership changes move every derived group volume and mute value.
         membershipChanged = rosterMembershipByCoordinator(previous) !=
             rosterMembershipByCoordinator(buildZgtEventProjection(snapshot, false))
+        if(previousSnapshot instanceof Map) {
+          Map rawPrevFollowers = ((Map)previousSnapshot).followersByCoordinator instanceof Map
+              ? (Map)((Map)previousSnapshot).followersByCoordinator : [:]
+          Map<String, String> oldCoordinators = zgtCoordinatorByPlayer((Map<String, List<String>>)rawPrevFollowers)
+          Map<String, String> newCoordinators = zgtCoordinatorByPlayer(followersByCoordinator)
+          Set<String> trackedRincons = new LinkedHashSet<String>(oldCoordinators.keySet())
+          trackedRincons.addAll(newCoordinators.keySet())
+          trackedRincons.each { String rincon ->
+            String oldCoord = oldCoordinators[rincon] ?: rincon
+            String newCoord = newCoordinators[rincon] ?: rincon
+            if(oldCoord != newCoord) { avtCoordinatorTransitions << [rincon, newCoord] }
+          }
+        }
+        if(membershipChanged && payload.requested == true && payload.skipSilentOwnerConfirm != true &&
+            previousSnapshot instanceof Map) {
+          Map currentElection = normalizeZgtElection(atomicState[READY_FOR_ZGT_STATE_KEY], zgtWaitStart)
+          if(currentElection != null && currentElection.lastPayloadAt instanceof Number) {
+            confirmOwnerDni = currentElection.dni?.toString()
+            confirmRevision = zgtElectionRevision(currentElection)
+          }
+        }
       }
     }
     if(publish) { runInMillis(1, 'publishZgtPlayerAttributes', [overwrite: true]) }
+    if(!avtCoordinatorTransitions.isEmpty()) { recordZgtAvtDestinationTransitions(avtCoordinatorTransitions) }
     if(publish && payload.endpoints instanceof List) { observePlayerEndpoints((List<Map>)payload.endpoints) }
     if(membershipChanged) { queueVolumeRecalculation([], [], true) }
+    if(confirmOwnerDni) {
+      runIn(ZGT_HEALTH_CONFIRM_SECONDS, 'confirmSilentZgtOwner', [
+        overwrite: false,
+        data: [ownerDni: confirmOwnerDni, electionRevision: confirmRevision, probeStartedAt: zgtWaitStart]
+      ])
+    }
     if(publish && payload.requested != true) {
       String token = null
       Long revision = null
@@ -9289,51 +9602,53 @@ String getPlayerNameForRincon(String rincon) {
 /** Publish all topology attributes to every player child, including singleton/reset states. */
 void publishZgtPlayerAttributes() {
   timedExecution('publishZgtPlayerAttributes') {
-    Map payload = atomicState[ZGT_PAYLOAD_STATE_KEY] instanceof Map ? (Map)atomicState[ZGT_PAYLOAD_STATE_KEY] : [:]
-    Map<String, List<String>> followers = payload.followersByCoordinator instanceof Map
-        ? (Map<String, List<String>>)payload.followersByCoordinator : [:]
-    Map<String, String> groupNames = payload.groupNamesById instanceof Map
-        ? (Map<String, String>)payload.groupNamesById : [:]
-    Map<String, String> coordinatorByPlayer = [:]
-    Map<String, String> groupIdByCoordinator = [:]
-    followers.each { String coordinator, List<String> ids ->
-      String groupId = zgtGroupIdForCoordinator(payload, coordinator)
-      if(!groupId) { return }
-      groupIdByCoordinator[coordinator] = groupId
-      coordinatorByPlayer[coordinator] = coordinator
-      (ids ?: []).each { String rincon -> coordinatorByPlayer[rincon] = coordinator }
-    }
-    followers = sortedZgtFollowers(followers)
-    getCurrentPlayerDevices().each { ChildDeviceWrapper player ->
-      String rincon = player?.getDataValue('id')?.toString() ?: player?.getDeviceNetworkId()?.toString()
-      if(!rincon) { return }
-      String coordinator = coordinatorByPlayer[rincon] ?: rincon
-      String groupId = groupIdByCoordinator[coordinator] ?: ''
-      List<String> members = groupId ? [coordinator] + (followers[coordinator] ?: []) : [rincon]
-      members = members.findAll { String id -> id }.unique()
-      String coordinatorName = getPlayerNameForRincon(coordinator)
-      List<String> memberNames = members.collect { String id -> getPlayerNameForRincon(id) }
-      Map<String, Object> attributes = [
-        groupCoordinatorId: coordinator,
-        groupCoordinatorName: coordinatorName,
-        groupId: groupId,
-        groupMemberCount: members.size(),
-        groupMemberNames: memberNames.toString(),
-        // The driver names each group from its own ZoneGroupName or its coordinator; a player outside any
-        // reported group is named after itself.
-        groupName: (groupId ? groupNames[groupId]?.toString() : null) ?: coordinatorName,
-        groupPlayerIds: members.join(','),
-        isGroupCoordinator: rincon == coordinator ? 'on' : 'off',
-        isGrouped: members.size() > 1 ? 'on' : 'off'
-      ]
-      sendChildAttributeEvents(player, changedChildAttributes(player, attributes))
-    }
-    if(!isPlayerStartupMode()) { publishZgtGroupAttributes(followers, payload) }
-    // Every accepted topology delivery ends here, so this is where a returning speaker is noticed.
-    startupQueueUnstartedPlayers(coordinatorByPlayer.keySet())
-    // A new execution reads the attributes just sent.
-    if(appMemory().get(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)) {
-      runInMillis(1, 'evaluatePendingGroupAssemblies', [overwrite: true])
+    synchronized(appLock('publish:zgt')) {
+      Map payload = atomicState[ZGT_PAYLOAD_STATE_KEY] instanceof Map ? (Map)atomicState[ZGT_PAYLOAD_STATE_KEY] : [:]
+      Map<String, List<String>> followers = payload.followersByCoordinator instanceof Map
+          ? (Map<String, List<String>>)payload.followersByCoordinator : [:]
+      Map<String, String> groupNames = payload.groupNamesById instanceof Map
+          ? (Map<String, String>)payload.groupNamesById : [:]
+      Map<String, String> coordinatorByPlayer = [:]
+      Map<String, String> groupIdByCoordinator = [:]
+      followers.each { String coordinator, List<String> ids ->
+        String groupId = zgtGroupIdForCoordinator(payload, coordinator)
+        if(!groupId) { return }
+        groupIdByCoordinator[coordinator] = groupId
+        coordinatorByPlayer[coordinator] = coordinator
+        (ids ?: []).each { String rincon -> coordinatorByPlayer[rincon] = coordinator }
+      }
+      followers = sortedZgtFollowers(followers)
+      getCurrentPlayerDevices().each { ChildDeviceWrapper player ->
+        String rincon = player?.getDataValue('id')?.toString() ?: player?.getDeviceNetworkId()?.toString()
+        if(!rincon) { return }
+        String coordinator = coordinatorByPlayer[rincon] ?: rincon
+        String groupId = groupIdByCoordinator[coordinator] ?: ''
+        List<String> members = groupId ? [coordinator] + (followers[coordinator] ?: []) : [rincon]
+        members = members.findAll { String id -> id }.unique()
+        String coordinatorName = getPlayerNameForRincon(coordinator)
+        List<String> memberNames = members.collect { String id -> getPlayerNameForRincon(id) }
+        Map<String, Object> attributes = [
+          groupCoordinatorId: coordinator,
+          groupCoordinatorName: coordinatorName,
+          groupId: groupId,
+          groupMemberCount: members.size(),
+          groupMemberNames: memberNames.toString(),
+          // The driver names each group from its own ZoneGroupName or its coordinator; a player outside any
+          // reported group is named after itself.
+          groupName: (groupId ? groupNames[groupId]?.toString() : null) ?: coordinatorName,
+          groupPlayerIds: members.join(','),
+          isGroupCoordinator: rincon == coordinator ? 'on' : 'off',
+          isGrouped: members.size() > 1 ? 'on' : 'off'
+        ]
+        sendChildAttributeEvents(player, changedChildAttributes(player, attributes))
+      }
+      if(!isPlayerStartupMode()) { publishZgtGroupAttributes(followers, payload) }
+      // Every accepted topology delivery ends here, so this is where a returning speaker is noticed.
+      startupQueueUnstartedPlayers(coordinatorByPlayer.keySet())
+      // A new execution reads the attributes just sent.
+      if(appMemory().get(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)) {
+        runInMillis(1, 'evaluatePendingGroupAssemblies', [overwrite: true])
+      }
     }
   }
 }
@@ -9469,13 +9784,23 @@ void processUpnpNotification(Map notification) {
   else if(service == 'AlarmRunning') { processAlarmRunningNotification(notification) }
 }
 
+Long lastZgtUpdateAt() {
+  Object lastAtObj = appMemory().get(ZGT_LAST_UPDATE_AT_MEMORY_KEY)
+  if(lastAtObj instanceof Number) { return ((Number)lastAtObj).longValue() }
+  Object storedReport = state[ZGT_LAST_REPORT_STATE_KEY]
+  if(storedReport instanceof Map && ((Map)storedReport).observedAt instanceof Number) {
+    return ((Number)((Map)storedReport).observedAt).longValue()
+  }
+  return null
+}
+
 /**
  * A speaker that could not be reached when startup ran is skipped, and nothing else retries it. When it comes back,
  * Sonos sends the ZGT owner a new topology that lists it. Queue startup for every listed, enabled player that has not
  * been set up since its driver loaded, unless the running session is already starting it. Reports queue a player that
  * stays unset up no more often than STARTUP_RETRY_DELAYS_MS allows; a report that arrives during a wait schedules one
- * recheck, since no later report may come. Runs from scheduled callbacks, so it may call child devices; it holds no app lock
- * while doing so.
+ * recheck, since no later report may come. Runs from scheduled callbacks (`publishZgtPlayerAttributes` under
+ * `publish:zgt`); child lookups are read-only and no `zgt` or `work` lock is held.
  */
 void startupQueueUnstartedPlayers(Collection<String> listedRincons) {
   Set<String> rincons = new LinkedHashSet<String>((listedRincons ?: []).findAll { String id -> id })
@@ -9579,6 +9904,7 @@ void putAvtEvents(String dni, List<Map> events, Object epoch, Object sequence) {
     store[dni] = new ArrayList<Map>(latestByName.values())
   }
   if(incoming.isEmpty()) { return }
+  advanceAvtDestinationOwner(dni, dni)
   runInMillis(1, 'applyAvtCallback', [overwrite: false, data: [dni: dni, events: incoming, epoch: epoch, sequence: sequence]])
 }
 
@@ -9714,6 +10040,72 @@ List<Map> getStoredAvtEvents(String dni) {
   }
 }
 
+/** Thread-safe per-destination AVT ownership map ([coordinatorDni, generation] by player DNI). */
+ConcurrentHashMap<String, Map> avtDestOwnerMap() {
+  ConcurrentHashMap<String, Object> memory = appMemory()
+  Object existing = memory.get(AVT_DEST_OWNER_MEMORY_KEY)
+  if(existing instanceof ConcurrentHashMap) { return (ConcurrentHashMap<String, Map>)existing }
+  ConcurrentHashMap<String, Map> created = new ConcurrentHashMap<String, Map>()
+  Object previous = memory.putIfAbsent(AVT_DEST_OWNER_MEMORY_KEY, created)
+  return previous instanceof ConcurrentHashMap ? (ConcurrentHashMap<String, Map>)previous : created
+}
+
+/** Advance and record the active AVT source owner for targetDni; returns the new generation. */
+Long advanceAvtDestinationOwner(String targetDni, String ownerDni) {
+  if(!targetDni || !ownerDni) { return null }
+  ConcurrentHashMap<String, Map> owners = avtDestOwnerMap()
+  Long nextGeneration
+  synchronized(appLock("avt:dest:${targetDni}".toString())) {
+    Map existing = owners.get(targetDni)
+    Long prevGeneration = existing?.generation instanceof Number ? ((Number)existing.generation).longValue() : 0L
+    nextGeneration = prevGeneration + 1L
+    owners.put(targetDni, [coordinatorDni: ownerDni, generation: nextGeneration])
+  }
+  return nextGeneration
+}
+
+/** Update destination AVT owners after a ZGT coordinator change so stale replays from old coordinators are rejected. */
+void recordZgtAvtDestinationTransitions(List<List<String>> transitions) {
+  if(!transitions) { return }
+  ConcurrentHashMap<String, Map> owners = avtDestOwnerMap()
+  transitions.each { List<String> pair ->
+    if(pair == null || pair.size() < 2) { return }
+    String playerDni = getPlayerDniByRincon(pair[0])
+    if(!playerDni) { return }
+    String newOwnerDni = getPlayerDniByRincon(pair[1]) ?: playerDni
+    synchronized(appLock("avt:dest:${playerDni}".toString())) {
+      Map existing = owners.get(playerDni)
+      if(existing == null || existing.coordinatorDni?.toString() != newOwnerDni) {
+        Long prevGeneration = existing?.generation instanceof Number ? ((Number)existing.generation).longValue() : 0L
+        owners.put(playerDni, [coordinatorDni: newOwnerDni, generation: prevGeneration + 1L])
+      }
+    }
+  }
+}
+
+String resolvePlayerRinconByDni(String dni) {
+  if(!dni) { return null }
+  return getCurrentPlayerDevices().find { ChildDeviceWrapper player ->
+    player?.getDeviceNetworkId()?.toString() == dni
+  }?.getDataValue('id')?.toString()
+}
+
+@CompileStatic
+String getZgtCoordinatorRincon(Map payload, String playerRincon) {
+  if(payload == null || !playerRincon) { return null }
+  Object raw = payload.followersByCoordinator
+  if(!(raw instanceof Map)) { return null }
+  Map followersByCoordinator = (Map)raw
+  if(followersByCoordinator.containsKey(playerRincon)) { return playerRincon }
+  for(Object entryObj : followersByCoordinator.entrySet()) {
+    Map.Entry entry = (Map.Entry)entryObj
+    if(entry.value instanceof Collection && ((Collection)entry.value).any { Object id -> id?.toString() == playerRincon }) {
+      return entry.key?.toString()
+    }
+  }
+  return null
+}
+
 /** A follower just started following this coordinator RINCON; replay the coordinator's cached AVT to it. */
 void requestCoordinatorEvents(String coordinatorRincon, String followerDni) {
   String coordinatorDni = getPlayerDniByRincon(coordinatorRincon)
@@ -9721,13 +10113,15 @@ void requestCoordinatorEvents(String coordinatorRincon, String followerDni) {
     logDebug("Ignoring coordinator AVT request from ${followerDni ?: 'unknown'}: coordinator ${coordinatorRincon ?: 'unknown'} is not a known player")
     return
   }
+  Long replayGeneration = advanceAvtDestinationOwner(followerDni, coordinatorDni)
   if(getStoredAvtEvents(coordinatorDni).isEmpty()) {
     logDebug("No cached AVT for coordinator ${coordinatorRincon}; asking it to resend its last full AVT for ${followerDni}")
     // The player sends only changed attributes, so a cleared cache is refilled by asking for the last full set.
     runInMillis(1, 'requestAvtSnapshotCallback', [overwrite: false, data: [dni: coordinatorDni]])
     return
   }
-  runInMillis(1, 'applyAvtCallback', [overwrite: false, data: [dni: coordinatorDni, targetDnis: [followerDni]]])
+  runInMillis(1, 'applyAvtCallback',
+      [overwrite: false, data: [dni: coordinatorDni, targetDnis: [followerDni], replayGeneration: replayGeneration]])
 }
 
 void requestAvtSnapshotCallback(Map data) {
@@ -9743,6 +10137,7 @@ void applyAvtCallback(Map data) {
   List<Map> events
   List<String> targets = data.targetDnis instanceof Collection
       ? ((Collection)data.targetDnis).collect { Object id -> id.toString() } : null
+  Long replayGeneration = data.replayGeneration instanceof Number ? ((Number)data.replayGeneration).longValue() : null
   // Claim and publish under one per-coordinator lock so apply order matches sequence order.
   synchronized(appLock("publish:${dni}:avt".toString())) {
     if(data.events instanceof List) {
@@ -9753,7 +10148,7 @@ void applyAvtCallback(Map data) {
     } else {
       events = getStoredAvtEvents(dni)
     }
-    applyAvtEvents(dni, events, targets)
+    applyAvtEvents(dni, events, targets, replayGeneration)
   }
 }
 
@@ -9761,36 +10156,65 @@ void applyAvtCallback(Map data) {
  * Apply AVT events from a coordinator to its player targets (default: the coordinator and every follower
  * in its group, plus group devices). An explicit target list limits delivery to those player DNIs.
  */
-void applyAvtEvents(String coordinatorDni, List<Map> events, List<String> targetDnis = null) {
+void applyAvtEvents(String coordinatorDni, List<Map> events, List<String> targetDnis = null, Long replayGeneration = null) {
   if(!coordinatorDni || !events) { return }
   List<String> playerTargets = targetDnis ?: getGroupMemberDnis(coordinatorDni)
-  playerTargets.each { String dni -> sendAvtEventsToDni(dni, events, false) }
+  playerTargets.each { String dni -> sendAvtEventsToDni(dni, events, false, coordinatorDni, replayGeneration) }
   if(targetDnis == null) {
     getGroupDeviceDnisForCoordinator(getPlayerRinconByDni(coordinatorDni)).each { String dni ->
-      sendAvtEventsToDni(dni, events, true)
+      sendAvtEventsToDni(dni, events, true, coordinatorDni)
     }
   }
 }
 
-void sendAvtEventsToDni(String dni, List<Map> events, Boolean groupDevice) {
+void sendAvtEventsToDni(String dni, List<Map> events, Boolean groupDevice, String coordinatorDni = null,
+    Long replayGeneration = null) {
+  String sourceDni = coordinatorDni ?: dni
   if(!groupDevice) {
     List<String> refusedNames = []
-    formatUpnpEventsForDni(events, null, dni, false).each { Map event ->
-      String name = event.name.toString()
-      if(isPlayerAttributeDisabledByDni(dni, name)) { return }
-      if(!sendChildEventByDni(dni, name, event.value)) { refusedNames << name }
+    Boolean crossDeviceWrite = dni != sourceDni
+    String sourceRincon = crossDeviceWrite ? resolvePlayerRinconByDni(sourceDni) : null
+    String targetRincon = crossDeviceWrite ? resolvePlayerRinconByDni(dni) : null
+    ConcurrentHashMap<String, Map> owners = avtDestOwnerMap()
+    synchronized(appLock("avt:dest:${dni}".toString())) {
+      Map owner = owners.get(dni)
+      if(replayGeneration != null) {
+        if(owner?.coordinatorDni?.toString() != sourceDni ||
+            !(owner?.generation instanceof Number) ||
+            ((Number)owner.generation).longValue() != replayGeneration.longValue()) {
+          logDebug("Dropping stale coordinator AVT replay from ${sourceDni} to ${dni} (generation=${replayGeneration})")
+          return
+        }
+      } else if(!crossDeviceWrite && owner != null && owner.coordinatorDni?.toString() != dni) {
+        logDebug("Dropping stale self AVT update for ${dni}: current owner is ${owner.coordinatorDni}")
+        return
+      }
+      if(replayGeneration == null && crossDeviceWrite && targetRincon && sourceRincon) {
+        Map zgtPayload = atomicState[ZGT_PAYLOAD_STATE_KEY] instanceof Map ? (Map)atomicState[ZGT_PAYLOAD_STATE_KEY] : null
+        String liveCoordRincon = getZgtCoordinatorRincon(zgtPayload, targetRincon)
+        if(liveCoordRincon != null && liveCoordRincon != sourceRincon) {
+          logDebug("Dropping coordinator AVT push from ${sourceDni} to ${dni}: live ZGT coordinator is ${liveCoordRincon}")
+          return
+        }
+        if(owner != null && owner.coordinatorDni?.toString() != sourceDni) {
+          logDebug("Dropping coordinator AVT push from ${sourceDni} to ${dni}: destination owner is ${owner.coordinatorDni}")
+          return
+        }
+      }
+      formatUpnpEventsForDni(events, null, dni, false).each { Map event ->
+        String name = event.name.toString()
+        if(isPlayerAttributeDisabledByDni(dni, name)) { return }
+        if(!sendChildEventByDni(dni, name, event.value)) { refusedNames << (event.sourceName ?: name).toString() }
+      }
     }
     if(!refusedNames.isEmpty()) {
-      ChildDeviceWrapper player = getChildDevice(dni)
-      if(player != null) {
-        try { player.clearAvtSentValues(refusedNames) }
-        catch(Exception e) { logWarn("Could not clear AVT sent-value marks for ${dni}: ${e.message}") }
-      }
+      clearCoordinatorAvtSentValues(sourceDni, dni, refusedNames)
     }
     return
   }
   ChildDeviceWrapper group = getChildDevice(dni)
   if(group == null) { return }
+  List<String> refusedNames = []
   // The active check and the writes share the group's lock with its switch change and reset.
   synchronized(appLock("group:${dni}".toString())) {
     List<Map> deliverable = events
@@ -9800,7 +10224,22 @@ void sendAvtEventsToDni(String dni, List<Map> events, Boolean groupDevice) {
     }
     if(!deliverable) { return }
     formatUpnpEventsForDni(deliverable, null, dni, true).each { Map event ->
-      sendChildEventByDni(dni, event.name.toString(), event.value)
+      String name = event.name.toString()
+      if(!sendChildEventByDni(dni, name, event.value)) { refusedNames << (event.sourceName ?: name).toString() }
+    }
+  }
+  if(!refusedNames.isEmpty()) {
+    clearCoordinatorAvtSentValues(sourceDni, dni, refusedNames)
+  }
+}
+
+/** A rejected destination publication must invalidate the originating coordinator's AVT marks. */
+void clearCoordinatorAvtSentValues(String coordinatorDni, String destinationDni, List<String> names) {
+  ChildDeviceWrapper coordinator = coordinatorDni ? getChildDevice(coordinatorDni) : null
+  if(coordinator != null) {
+    try { coordinator.clearAvtSentValues(names) }
+    catch(Exception e) {
+      logWarn("Could not clear AVT sent-value marks for coordinator ${coordinatorDni} after refusal to ${destinationDni}: ${e.message}")
     }
   }
 }
@@ -10272,7 +10711,9 @@ List<Map> formatUpnpEventsForDni(List<Map> events, String artworkSourceId, Strin
     if(!name || !event.containsKey('value')) { return }
     if(name == 'albumArtURI') {
       Map<String, Object> art = albumArtAttributesForFanout(event.value?.toString(), artworkSourceId, disableArtEvents)
-      art.each { String attributeName, Object value -> formatted << [name: attributeName, value: value] }
+      art.each { String attributeName, Object value ->
+        formatted << [name: attributeName, value: value, sourceName: name]
+      }
     } else if(name == 'nextTrackAlbumArtURI') {
       String uri = event.value?.toString()
       String resolved = resolveAlbumArtUrl(uri, artworkSourceId)

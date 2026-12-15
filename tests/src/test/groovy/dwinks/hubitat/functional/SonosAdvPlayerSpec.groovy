@@ -103,22 +103,129 @@ class SonosAdvPlayerSpec extends Specification {
     given:
     driver.settings.enableTrackPositionUpdates = true
     driver.device.dataValues.deviceIp = '192.168.1.50'
-    driver.runtimeState.transportStatusSnapshot = [playbackState: 'PLAYBACK_STATE_PLAYING',
-        itemId: 'track-1', trackUri: 'x-sonos-http:song%3a1.mp4']
-    driver.runtimeState.lastTransportPlaybackSnapshot = [trackUri: 'x-sonos-http:song%3a1.mp4']
+    driver.handleAvtNotification(avtBody('<TransportState val="PLAYING"/><CurrentTrackURI val="x-sonos-http:song%3a1.mp4"/>'))
 
     when:
-    driver.queryTrackPosition()
+    driver.queryTrackPosition(driver.scheduled.find { it[1] == 'queryTrackPosition' }[2].data)
     Map call = driver.asyncCalls.last()
-    String token = call.data.requestToken.toString()
     driver.trackPositionSoapCallback(new AsyncResponse(status: 200, data:
         '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><Track>1</Track><TrackURI>x-sonos-http:song%3a1.mp4</TrackURI><RelTime>00:01:05</RelTime></u:GetPositionInfoResponse></s:Body></s:Envelope>'), call.data)
 
     then:
     call.params.headers.SOAPAction.endsWith('#GetPositionInfo')
     driver.device.currentValues.trackPosition == 65L
+    driver.getLastTransportPlaybackSnapshot().positionMillis == 65000L
     driver.device.currentValues.trackPositionUpdated != null
     driver.scheduled.any { List row -> row[1] == 'queryTrackPosition' }
+
+    when: 'a new queue item with the same URI starts before the next sample returns'
+    driver.queryTrackPosition([token: driver.runtimeState.trackPositionPollToken])
+    Map late = driver.asyncCalls.last()
+    driver.handleAvtNotification(avtBody('<CurrentTrack val="2"/>'))
+    driver.trackPositionSoapCallback(new AsyncResponse(status: 200, data:
+        '<Envelope><Body><GetPositionInfoResponse><Track>1</Track><RelTime>00:01:12</RelTime></GetPositionInfoResponse></Body></Envelope>'), late.data)
+
+    then:
+    driver.getLastTransportPlaybackSnapshot().positionMillis == null
+    driver.runtimeState.transportStatusSnapshot.itemId == null
+    driver.device.currentValues.trackPosition == 0L
+    driver.runtimeState.trackPositionPollToken != late.data.requestToken
+  }
+
+  def "position poll deadline survives repeated AVT and a lost callback; pause retires ownership"() {
+    given:
+    driver.settings.enableTrackPositionUpdates = true
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    String body = avtBody('<TransportState val="PLAYING"/><CurrentTrackURI val="song"/>')
+    driver.handleAvtNotification(body)
+    String first = driver.runtimeState.trackPositionPollToken
+
+    when:
+    driver.handleAvtNotification(body)
+    driver.queryTrackPosition([token: first])
+    Map lost = driver.asyncCalls.last().data
+    driver.queryTrackPosition([token: lost.requestToken])
+    String replacement = driver.runtimeState.trackPositionPollToken
+    driver.trackPositionSoapCallback(new AsyncResponse(status: 500), lost)
+
+    then:
+    driver.asyncCalls.count { it.cb == 'trackPositionSoapCallback' } == 2
+    replacement != lost.requestToken
+    driver.runtimeState.trackPositionPollToken == replacement
+
+    when:
+    driver.handleAvtNotification(avtBody('<TransportState val="PAUSED_PLAYBACK"/>'))
+    driver.queryTrackPosition([token: replacement])
+
+    then:
+    driver.runtimeState.trackPositionPollToken == null
+    driver.asyncCalls.count { it.cb == 'trackPositionSoapCallback' } == 2
+  }
+
+  def "late status query cannot restart polling after a newer pause"() {
+    given:
+    driver.settings.enableTrackPositionUpdates = true
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.getPlaybackStatus()
+    Map query = driver.asyncCalls.last().data
+    driver.handleAvtNotification(avtBody('<TransportState val="PAUSED_PLAYBACK"/>'))
+
+    when:
+    driver.transportStatusSoapCallback(new AsyncResponse(status: 200, data:
+      '<Envelope><Body><GetTransportInfoResponse><CurrentTransportState>PLAYING</CurrentTransportState></GetTransportInfoResponse></Body></Envelope>'), query)
+
+    then:
+    driver.runtimeState.transportStatusSnapshot.playbackState == 'PLAYBACK_STATE_PAUSED'
+    driver.runtimeState.trackPositionPollToken == null
+  }
+
+  def "position dispatch failure relinquishes the request and arms the next poll"() {
+    given:
+    driver.settings.enableTrackPositionUpdates = true
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.runtimeState.transportStatusSnapshot = [playbackState: 'PLAYBACK_STATE_PLAYING']
+    driver.runtimeState.lastTransportPlaybackSnapshot = [trackUri: 'song']
+    driver.metaClass.postAsyncHttp = { String callback, Map params, Map data -> throw new IOException('offline') }
+
+    when:
+    driver.queryTrackPosition()
+
+    then:
+    driver.scheduled.last()[0] == 5
+    driver.scheduled.last()[2].data.token == driver.runtimeState.trackPositionPollToken
+    driver.logs.any { it.contains('Could not dispatch position poll') }
+  }
+
+  def "pre-Next GetPositionInfo cannot confirm skip or poison position snapshot and track change clears positionObservedAt"() {
+    given:
+    driver.settings.enableTrackPositionUpdates = true
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.handleAvtNotification(avtBody('<TransportState val="PLAYING"/><CurrentTrack val="1"/><CurrentTrackURI val="x-sonos-http:song%3a1.mp4"/>'))
+    driver.queryTrackPosition([token: driver.runtimeState.trackPositionPollToken])
+    Map initialPoll = driver.asyncCalls.last()
+    driver.trackPositionSoapCallback(new AsyncResponse(status: 200, data:
+        '<Envelope><Body><GetPositionInfoResponse><Track>1</Track><TrackURI>x-sonos-http:song%3a1.mp4</TrackURI><RelTime>00:01:00</RelTime></GetPositionInfoResponse></Body></Envelope>'), initialPoll.data)
+    driver.queryTrackPosition([token: driver.runtimeState.trackPositionPollToken])
+    Map preNextPoll = driver.asyncCalls.last()
+
+    when: 'Next is dispatched before the in-flight GetPositionInfo returns a smaller elapsed time'
+    driver.enqueueTransportCommand('skipToNextTrack')
+    driver.drainTransportCommandQueue()
+    Map activeCommand = driver.runtimeState.activeTransportCommand
+    driver.trackPositionSoapCallback(new AsyncResponse(status: 200, data:
+        '<Envelope><Body><GetPositionInfoResponse><Track>1</Track><TrackURI>x-sonos-http:song%3a1.mp4</TrackURI><RelTime>00:00:10</RelTime></GetPositionInfoResponse></Body></Envelope>'), preNextPoll.data)
+
+    then: 'the pre-Next poll neither confirms Next nor overwrites the skip baseline or announcement snapshot'
+    driver.runtimeState.activeTransportCommand?.id == activeCommand.id
+    driver.runtimeState.transportStatusSnapshot.positionMillis == 60000L
+    driver.getLastTransportPlaybackSnapshot().positionMillis == 60000L
+
+    when: 'the track changes on AVT'
+    driver.handleAvtNotification(avtBody('<CurrentTrack val="2"/><CurrentTrackURI val="x-sonos-http:song%3a2.mp4"/>'))
+
+    then: 'both positionMillis and positionObservedAt are cleared'
+    driver.getLastTransportPlaybackSnapshot().positionMillis == null
+    driver.getLastTransportPlaybackSnapshot().positionObservedAt == null
   }
 
   def "player endpoint helpers derive URLs from device IP without storing endpoints"() {
@@ -1188,9 +1295,9 @@ class SonosAdvPlayerSpec extends Specification {
     driver.announcementPlaybackSeekRestored(new hubitat.scheduling.AsyncResponse(status: 200), trackRequest.data)
     Map positionRequest = driver.asyncCalls.last()
     driver.announcementPlaybackSeekRestored(new hubitat.scheduling.AsyncResponse(status: 200), positionRequest.data)
-    Map modeRequest = driver.asyncCalls.last()
-    driver.announcementPlaybackPlayModeRestored(new hubitat.scheduling.AsyncResponse(status: 200), modeRequest.data)
-    Map playRequest = driver.asyncCalls.last()
+    Map modeRequest = driver.asyncCalls.find { it.cb == 'modeWriteCallback' }
+    driver.modeWriteCallback(new hubitat.scheduling.AsyncResponse(status: 200), modeRequest.data)
+    Map playRequest = driver.asyncCalls.find { it.cb == 'announcementPlaybackTransportRestored' }
     driver.announcementPlaybackTransportRestored(new hubitat.scheduling.AsyncResponse(status: 200), playRequest.data)
 
     then:
@@ -1199,6 +1306,7 @@ class SonosAdvPlayerSpec extends Specification {
     trackRequest.params.body.contains('<Target>3</Target>')
     positionRequest.params.body.contains('<Unit>REL_TIME</Unit>')
     positionRequest.params.body.contains('<Target>00:01:05</Target>')
+    modeRequest.cb == 'modeWriteCallback'
     modeRequest.params.body.contains('<NewPlayMode>REPEAT_ALL</NewPlayMode>')
     playRequest.params.headers.SOAPAction.endsWith('#Play')
     driver.runtimeState.announcementPlaybackSnapshot == null
@@ -1359,7 +1467,7 @@ class SonosAdvPlayerSpec extends Specification {
     given:
     driver.runtimeState.lastTransportPlaybackSnapshot = [
       currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '2', positionMillis: 41000L,
-      playMode: 'NORMAL', transportState: 'PLAYING'
+      positionObservedAt: System.currentTimeMillis(), playMode: 'NORMAL', transportState: 'PLAYING'
     ]
     List<Map> held = []
     Closure record = { String what ->
@@ -1429,11 +1537,470 @@ class SonosAdvPlayerSpec extends Specification {
     playerStateMessages().findAll { it.phase == 'PLAYBACK_RESTORED' }*.restored == [false]
   }
 
+  def "missing first AVT defers interruption once then leaves playback and volume alone"() {
+    when:
+    driver.componentPlayStreamWithRestoreLocal('http://example.test/speech', 2, 4G)
+    Map retry = driver.scheduled.find { it[1] == 'retryAnnouncementStart' }[2].data
+    driver.retryAnnouncementStart(retry)
+
+    then:
+    driver.asyncCalls.isEmpty()
+    driver.runtimeState.directStreamTtsRestore == null
+    driver.scheduled.count { it[1] == 'retryAnnouncementStart' } == 1
+
+    when: 'AVT arrives at the retry with a seekable source that has no captured position'
+    driver.playerPlayGroupAnnouncementStream('http://example.test/speech', 4G, 'group')
+    Map groupRetry = driver.scheduled.last()[2].data
+    driver.handleAvtNotification(avtBody('<TransportState val="PLAYING"/><AVTransportURI val="radio"/>'))
+    driver.retryAnnouncementStart(groupRetry)
+
+    then: 'the retry captures a position before it interrupts'
+    Map capture = driver.asyncCalls.find { it.cb == 'announcementPositionCaptureCallback' }
+    capture != null
+    driver.runtimeState.announcementPlaybackSnapshot == null
+
+    when: 'the capture completes and the deferred start proceeds'
+    driver.announcementPositionCaptureCallback(new hubitat.scheduling.AsyncResponse(status: 200, data:
+      '<Envelope><Body><GetPositionInfoResponse><Track>1</Track><RelTime>00:00:07</RelTime></GetPositionInfoResponse></Body></Envelope>'), capture.data)
+
+    then:
+    driver.runtimeState.announcementPlaybackSnapshot.currentUri == 'radio'
+    driver.runtimeState.announcementPlaybackSnapshot.positionMillis == 7000L
+    driver.runtimeState.groupAnnouncementStream.correlationId == 'group'
+  }
+
+  def "a paused source restored to its position is complete even when Pause is rejected from STOPPED"() {
+    given:
+    driver.runtimeState.announcementPlaybackSnapshot = [
+      correlationId: 'paused-guid', currentUri: 'x-sonos-http:song.mp4', track: '1', positionMillis: 51000L,
+      transportState: 'PAUSED_PLAYBACK'
+    ]
+
+    when:
+    driver.restoreGroupAnnouncementPlayback('paused-guid')
+    driver.announcementPlaybackUriRestored(new hubitat.scheduling.AsyncResponse(status: 200), driver.asyncCalls.last().data)
+    driver.announcementPlaybackSeekRestored(new hubitat.scheduling.AsyncResponse(status: 200), driver.asyncCalls.last().data)
+    driver.announcementPlaybackSeekRestored(new hubitat.scheduling.AsyncResponse(status: 200), driver.asyncCalls.last().data)
+    Map pause = driver.asyncCalls.find { it.cb == 'announcementPlaybackTransportRestored' }
+    driver.announcementPlaybackTransportRestored(new hubitat.scheduling.AsyncResponse(status: 500), pause.data)
+
+    then:
+    pause.params.headers.SOAPAction.endsWith('#Pause')
+    playerStateMessages().any { Map event ->
+      event.phase == 'PLAYBACK_RESTORED' && event.correlationId == 'paused-guid' && event.restored == true
+    }
+  }
+
+  def "a lost position capture is retried once, then the announcement leaves playback and volume alone"() {
+    given:
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '2', transportState: 'PLAYING'
+    ]
+
+    when: 'the first fetch response is lost and the 3-second fallback fires'
+    driver.componentPlayStreamWithRestoreLocal('http://example.test/speech', 2, 4G)
+    Map first = driver.scheduled.find { it[1] == 'retryAnnouncementStart' }[2].data
+    driver.retryAnnouncementStart(first)
+
+    then: 'one more capture is sent and the start stays deferred'
+    driver.asyncCalls.count { it.cb == 'announcementPositionCaptureCallback' } == 2
+    driver.runtimeState.announcementPlaybackSnapshot == null
+    driver.asyncCalls.every { it.cb != 'setAVTransportURIAndPlayCallback' }
+
+    when: 'the second response is lost as well'
+    driver.asyncCalls.clear()
+    Map second = driver.scheduled.findAll { it[1] == 'retryAnnouncementStart' }.last()[2].data
+    driver.retryAnnouncementStart(second)
+
+    then: 'the interruption is declined rather than losing the position'
+    driver.asyncCalls.isEmpty()
+    driver.runtimeState.announcementPlaybackSnapshot == null
+    driver.runtimeState.directStreamTtsRestore == null
+    driver.logs.any { it.contains('position-capture-failed') }
+  }
+
+  def "a lost position capture fails a group announcement promptly"() {
+    given:
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '2', transportState: 'PAUSED_PLAYBACK'
+    ]
+
+    when:
+    driver.playerPlayGroupAnnouncementStream('http://example.test/speech', 4G, 'group-lost')
+    driver.retryAnnouncementStart(driver.scheduled.last()[2].data)
+    driver.retryAnnouncementStart(driver.scheduled.last()[2].data)
+
+    then:
+    driver.runtimeState.groupAnnouncementStream == null
+    playerStateMessages().any { Map event ->
+      event.kind == 'groupAnnouncementProgress' && event.correlationId == 'group-lost' && event.phase == 'FAILED'
+    }
+  }
+
+  def "a cached position is trusted only while fresh; stopped and radio sources need none"() {
+    expect:
+    driver.needsPositionCapture([transportState: 'PLAYING', currentUri: 'x-rincon-queue:R#0', positionMillis: 5000L,
+      positionObservedAt: System.currentTimeMillis()]) == false
+    driver.needsPositionCapture([transportState: 'PLAYING', currentUri: 'x-rincon-queue:R#0', positionMillis: 5000L,
+      positionObservedAt: System.currentTimeMillis() - 20000L])
+    driver.needsPositionCapture([transportState: 'PLAYING', currentUri: 'x-rincon-queue:R#0', positionMillis: 5000L])
+    driver.needsPositionCapture([transportState: 'PAUSED_PLAYBACK', currentUri: 'x-rincon-queue:R#0'])
+    !driver.needsPositionCapture([transportState: 'STOPPED', currentUri: 'x-rincon-queue:R#0'])
+    !driver.needsPositionCapture([transportState: 'NO_MEDIA_PRESENT', currentUri: ''])
+    !driver.needsPositionCapture([transportState: 'PLAYING', currentUri: 'x-sonosapi-stream:s1'])
+  }
+
+  def "a position reply for another track is discarded and a non-positionable reply drops a stale position"() {
+    given:
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '2', trackUri: 'x-sonos-http:song-a.mp4',
+      positionMillis: 9000L, positionObservedAt: System.currentTimeMillis() - 30000L, transportState: 'PLAYING'
+    ]
+    driver.componentPlayStreamWithRestoreLocal('http://example.test/speech', 2, 4G)
+    Map capture = driver.asyncCalls.find { it.cb == 'announcementPositionCaptureCallback' }
+
+    when: 'Sonos has already moved on to track 3'
+    driver.announcementPositionCaptureCallback(new hubitat.scheduling.AsyncResponse(status: 200, data:
+      '<Envelope><Body><GetPositionInfoResponse><Track>3</Track><TrackURI>x-sonos-http:song-b.mp4</TrackURI>' +
+      '<RelTime>00:00:02</RelTime></GetPositionInfoResponse></Body></Envelope>'), capture.data)
+
+    then: 'nothing is attached to the old track and the start waits'
+    driver.runtimeState.lastTransportPlaybackSnapshot.positionMillis == 9000L
+    driver.runtimeState.announcementPlaybackSnapshot == null
+
+    when: 'the matching track reports a position'
+    driver.announcementPositionCaptureCallback(new hubitat.scheduling.AsyncResponse(status: 200, data:
+      '<Envelope><Body><GetPositionInfoResponse><Track>2</Track><TrackURI>x-sonos-http:song-a.mp4</TrackURI>' +
+      '<RelTime>00:01:12</RelTime></GetPositionInfoResponse></Body></Envelope>'), capture.data)
+
+    then: 'the fresh reading replaces the stale one'
+    driver.runtimeState.announcementPlaybackSnapshot.positionMillis == 72000L
+  }
+
+  def "a source that cannot report a position is interrupted without a stale one"() {
+    given:
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '1', positionMillis: 9000L,
+      positionObservedAt: System.currentTimeMillis() - 30000L, transportState: 'PLAYING'
+    ]
+    driver.componentPlayStreamWithRestoreLocal('http://example.test/speech', 2, 4G)
+    Map capture = driver.asyncCalls.find { it.cb == 'announcementPositionCaptureCallback' }
+
+    when:
+    driver.announcementPositionCaptureCallback(new hubitat.scheduling.AsyncResponse(status: 200, data:
+      '<Envelope><Body><GetPositionInfoResponse><Track>1</Track><RelTime>NOT_IMPLEMENTED</RelTime>' +
+      '</GetPositionInfoResponse></Body></Envelope>'), capture.data)
+
+    then:
+    driver.runtimeState.announcementPlaybackSnapshot.currentUri == 'x-rincon-queue:RINCON_TEST#0'
+    driver.runtimeState.announcementPlaybackSnapshot.positionMillis == null
+    driver.runtimeState.directStreamTtsRestore != null
+  }
+
+  def "deferred announcement aborts when a newer transport intent supersedes it"() {
+    when: 'no snapshot exists, so the announcement defers with a reserved intent'
+    driver.componentPlayStreamWithRestoreLocal('http://example.test/speech', 2, 4G)
+    Map retry = driver.scheduled.find { it[1] == 'retryAnnouncementStart' }[2].data
+
+    and: 'a concurrent user transport command changes the intent before the retry fires'
+    driver.runtimeState.streamTransportIntentGuid = 'newer-user-intent'
+    driver.retryAnnouncementStart(retry)
+
+    then:
+    driver.asyncCalls.isEmpty()
+    driver.runtimeState.directStreamTtsRestore == null
+    driver.logs.any { it.contains('superseded-by-newer-transport-intent') }
+
+    when: 'a group announcement is superseded the same way'
+    driver.playerPlayGroupAnnouncementStream('http://example.test/speech', 4G, 'group-superseded')
+    Map groupRetry = driver.scheduled.last()[2].data
+    driver.runtimeState.streamTransportIntentGuid = 'newer-user-intent'
+    driver.retryAnnouncementStart(groupRetry)
+
+    then:
+    driver.asyncCalls.isEmpty()
+    playerStateMessages().any { Map event ->
+      event.kind == 'groupAnnouncementProgress' && event.correlationId == 'group-superseded' && event.phase == 'FAILED'
+    }
+
+    when: 'a user transport command cancels the pending token outright, the retry is silent'
+    driver.componentPlayStreamWithRestoreLocal('http://example.test/speech', 2, 4G)
+    Map cancelledRetry = driver.scheduled.last()[2].data
+    driver.recordStreamTransportIntent('stop')
+    driver.retryAnnouncementStart(cancelledRetry)
+
+    then:
+    driver.asyncCalls.isEmpty()
+    driver.runtimeState.directStreamTtsRestore == null
+  }
+
+  def "a stop issued after an announcement validated its start is never overwritten (direct and group)"() {
+    given:
+    List<BigDecimal> volumes = []
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '2', transportState: 'STOPPED'
+    ]
+    driver.metaClass.componentSetGroupLevelLocal = { BigDecimal level ->
+      volumes.add(level)
+      // The user's Stop lands between the announcement's validation and its URI dispatch.
+      if(volumes.size() == 1) { delegate.recordStreamTransportIntent('stop') }
+    }
+
+    when: 'a direct stream announcement starts immediately'
+    driver.componentPlayStreamWithRestoreLocal('http://example.test/speech', 2, 4G)
+
+    then: 'the stream is never loaded and no announcement state survives'
+    driver.asyncCalls.every { it.cb != 'setAVTransportURIAndPlayCallback' }
+    driver.runtimeState.directStreamTtsRestore == null
+    driver.runtimeState.announcementPlaybackSnapshot == null
+    driver.scheduled.every { it[1] != 'restoreDirectStreamTts' }
+
+    when: 'a group announcement starts under the same interleaving'
+    volumes.clear()
+    driver.playerPlayGroupAnnouncementStream('http://example.test/speech', 4G, 'group-stop')
+
+    then:
+    driver.asyncCalls.every { it.cb != 'setAVTransportURIAndPlayCallback' }
+    driver.runtimeState.groupAnnouncementStream == null
+    driver.runtimeState.announcementPlaybackSnapshot == null
+    playerStateMessages().any { Map event ->
+      event.kind == 'groupAnnouncementProgress' && event.correlationId == 'group-stop' && event.phase == 'FAILED'
+    }
+  }
+
+  def "a genuine stop cancels a deferred group announcement and the parent is told at the retry"() {
+    when:
+    driver.playerPlayGroupAnnouncementStream('http://example.test/speech', 4G, 'group-cancel')
+    Map retry = driver.scheduled.last()[2].data
+    driver.recordStreamTransportIntent('stop')
+    driver.retryAnnouncementStart(retry)
+
+    then:
+    driver.asyncCalls.isEmpty()
+    playerStateMessages().any { Map event ->
+      event.kind == 'groupAnnouncementProgress' && event.correlationId == 'group-cancel' && event.phase == 'FAILED'
+    }
+    driver.runtimeState.cancelledGroupAnnouncements.isEmpty()
+
+    when: 'the same retry fires again'
+    int before = playerStateMessages().size()
+    driver.retryAnnouncementStart(retry)
+
+    then: 'the parent is not told twice'
+    playerStateMessages().size() == before
+  }
+
+  def "announcement play mode restore defers to a newer explicit mode change"() {
+    given:
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    Long captured = driver.currentPlayModeSequence()
+    driver.runtimeState.announcementPlaybackSnapshot = [
+      correlationId: 'mode-guid', currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '3',
+      playMode: 'SHUFFLE', playModeSequence: captured, transportState: 'PLAYING'
+    ]
+    driver.runtimeState.groupAnnouncementStream = [correlationId: 'mode-guid', uri: 'http://example.test/tts.mp3',
+      phase: 'ACTIVE', activeObserved: true]
+
+    when: 'the user changes shuffle explicitly while the announcement is active'
+    driver.setShuffle('off')
+    Map explicitMode = driver.asyncCalls.find { it.cb == 'modeWriteCallback' }
+    driver.modeWriteCallback(new hubitat.scheduling.AsyncResponse(status: 200), explicitMode.data)
+
+    and: 'the restore runs and its play-mode write folds into the serialized lane'
+    driver.restoreGroupAnnouncementPlayback('mode-guid')
+    Map uriRequest = driver.asyncCalls.find { it.cb == 'announcementPlaybackUriRestored' }
+    driver.announcementPlaybackUriRestored(new hubitat.scheduling.AsyncResponse(status: 200), uriRequest.data)
+    Map seekRequest = driver.asyncCalls.find { it.cb == 'announcementPlaybackSeekRestored' }
+    driver.announcementPlaybackSeekRestored(new hubitat.scheduling.AsyncResponse(status: 200), seekRequest.data)
+    Map playRequest = driver.asyncCalls.find { it.cb == 'announcementPlaybackTransportRestored' }
+    driver.announcementPlaybackTransportRestored(new hubitat.scheduling.AsyncResponse(status: 200), playRequest.data)
+
+    then: 'the newer shuffle-off wins: the restore write keeps repeat but never resurrects shuffle'
+    List<Map> modeCalls = driver.asyncCalls.findAll { it.cb == 'modeWriteCallback' }
+    modeCalls.size() == 2
+    modeCalls[1].params.body.contains('<NewPlayMode>REPEAT_ALL</NewPlayMode>')
+    !modeCalls[1].params.body.contains('SHUFFLE')
+    playerStateMessages().any { Map event -> event.phase == 'PLAYBACK_RESTORED' && event.restored == true }
+  }
+
+  def "raw transport status stores normalized playback state for takeover detection"() {
+    given:
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'http://example.test/new-track.mp3', transportState: 'PLAYING'
+    ]
+    driver.getPlaybackStatus()
+    Map query = driver.asyncCalls.find { it.cb == 'transportStatusSoapCallback' }
+
+    when:
+    driver.transportStatusSoapCallback(new hubitat.scheduling.AsyncResponse(status: 200, data:
+      '<Envelope><Body><GetTransportInfoResponse><CurrentTransportState>PLAYING</CurrentTransportState></GetTransportInfoResponse></Body></Envelope>'), query.data)
+
+    then:
+    driver.runtimeState.playbackState == 'PLAYBACK_STATE_PLAYING'
+    driver.isExternalPlaybackActive('http://example.test/tts.mp3')
+
+    when: 'the transport stays the queue while the announcement track plays'
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', trackUri: 'http://example.test/tts.mp3', transportState: 'PLAYING'
+    ]
+    driver.runtimeState.playbackState = 'PLAYBACK_STATE_PLAYING'
+
+    then: 'that is the announcement itself, not a takeover'
+    !driver.isExternalPlaybackActive('http://example.test/tts.mp3')
+
+    when: 'the track identity changes under the same queue'
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', trackUri: 'http://example.test/new-track.mp3', transportState: 'PLAYING'
+    ]
+
+    then: 'the takeover is detected'
+    driver.isExternalPlaybackActive('http://example.test/tts.mp3')
+
+    when: 'the new source is still loading (idle transport)'
+    driver.runtimeState.playbackState = 'PLAYBACK_STATE_IDLE'
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', trackUri: 'http://example.test/new-track.mp3', transportState: 'STOPPED'
+    ]
+
+    then: 'the identity change alone proves the takeover'
+    driver.isExternalPlaybackActive('http://example.test/tts.mp3')
+
+    when: 'the snapshot still identifies the pre-announcement source being restored'
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', transportState: 'STOPPED'
+    ]
+
+    then: 'the source being restored is never a takeover'
+    !driver.isExternalPlaybackActive('http://example.test/tts.mp3', 'x-rincon-queue:RINCON_TEST#0')
+
+    when: 'the transport is cleared with no replacement track'
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: '', trackUri: '', transportState: 'NO_MEDIA_PRESENT'
+    ]
+
+    then: 'an empty identity is not a takeover; restore may proceed'
+    !driver.isExternalPlaybackActive('http://example.test/tts.mp3')
+
+    when: 'the direct stream restore checks takeover against transport identity, not a raw state'
+    driver.runtimeState.playbackState = 'PLAYBACK_STATE_PLAYING'
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'http://example.test/new-track.mp3', transportState: 'PLAYING'
+    ]
+    driver.runtimeState.directStreamTtsRestore = [correlationId: 'x', streamUri: 'http://example.test/tts.mp3',
+      duration: 2, previousGroupVolume: 10, announcementVolume: 0]
+    driver.runtimeState.announcementPlaybackSnapshot = [correlationId: 'x', currentUri: 'x-rincon-queue:RINCON_TEST#0',
+      announcementUri: 'http://example.test/tts.mp3', transportState: 'PLAYING']
+    driver.asyncCalls.clear()
+    driver.restoreDirectStreamTts([correlationId: 'x'])
+
+    then: 'restore is skipped and the captured snapshot is discarded'
+    driver.asyncCalls.isEmpty()
+    driver.runtimeState.announcementPlaybackSnapshot == null
+    driver.runtimeState.directStreamTtsRestore == null
+  }
+
+  def "takeover detection knows a queued source by its track URI and ignores a stale or cleared identity"() {
+    given:
+    Map original = [currentUri: 'x-rincon-queue:RINCON_TEST#0', trackUri: 'x-sonos-http:song-a.mp4']
+    driver.runtimeState.playbackState = 'PLAYBACK_STATE_PLAYING'
+    driver.device.currentValues.audioSource = 'https://music.example.test/stale.mp3'
+
+    when: 'the queued track of the pre-announcement source is playing'
+    driver.runtimeState.lastTransportPlaybackSnapshot = [currentUri: original.currentUri, trackUri: original.trackUri]
+
+    then: 'the source being restored is not a takeover'
+    !driver.isExternalPlaybackActive('http://example.test/tts.mp3', original)
+
+    when: 'another track plays under the same queue'
+    driver.runtimeState.lastTransportPlaybackSnapshot = [currentUri: original.currentUri, trackUri: 'x-sonos-http:song-b.mp4']
+
+    then:
+    driver.isExternalPlaybackActive('http://example.test/tts.mp3', original)
+
+    when: 'an observed transport carries no identity while a stale audioSource attribute remains'
+    driver.runtimeState.lastTransportPlaybackSnapshot = [currentUri: '', trackUri: '']
+
+    then: 'the lagging attribute is not evidence of a takeover'
+    !driver.isExternalPlaybackActive('http://example.test/tts.mp3', original)
+  }
+
+  def "a new transport URI without a track URI drops the previous source's track identity"() {
+    given:
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', trackUri: 'x-sonos-http:song-a.mp4', transportState: 'PLAYING'
+    ]
+
+    when:
+    driver.recordTransportPlaybackSnapshot([currentUri: 'x-sonosapi-hls:new-source', transportState: 'STOPPED'])
+
+    then:
+    driver.runtimeState.lastTransportPlaybackSnapshot.trackUri == null
+    driver.runtimeState.lastTransportPlaybackSnapshot.currentUri == 'x-sonosapi-hls:new-source'
+    driver.isExternalPlaybackActive('http://example.test/tts.mp3', [currentUri: 'x-rincon-queue:RINCON_TEST#0'])
+  }
+
+  def "a transport command issued during a playback restore stops the remaining restore stages"() {
+    given:
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', trackUri: 'http://example.test/tts.mp3', transportState: 'PLAYING'
+    ]
+    driver.runtimeState.announcementPlaybackSnapshot = [
+      correlationId: 'stage-guid', currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '3',
+      announcementUri: 'http://example.test/tts.mp3', transportState: 'PLAYING'
+    ]
+    driver.runtimeState.groupAnnouncementStream = [correlationId: 'stage-guid', uri: 'http://example.test/tts.mp3',
+      phase: 'ACTIVE', activeObserved: true]
+
+    when: 'the restore dispatches its transport URI'
+    driver.restoreGroupAnnouncementPlayback('stage-guid')
+    Map uriRequest = driver.asyncCalls.find { it.cb == 'announcementPlaybackUriRestored' }
+    driver.asyncCalls.clear()
+
+    and: 'the user loads other content before the URI callback arrives'
+    driver.recordStreamTransportIntent('setAVTransportURIAndPlay')
+    driver.announcementPlaybackUriRestored(new hubitat.scheduling.AsyncResponse(status: 200), uriRequest.data)
+
+    then: 'no seek, mode or play is sent over the newer command'
+    driver.asyncCalls.isEmpty()
+    driver.runtimeState.announcementPlaybackRestore == null
+    driver.runtimeState.announcementPlaybackSnapshot == null
+    playerStateMessages().any { Map event ->
+      event.kind == 'groupAnnouncementProgress' && event.correlationId == 'stage-guid' &&
+          event.phase == 'PLAYBACK_RESTORED' && event.restored == false && event.skipped == 'external-playback'
+    }
+  }
+
+  def "direct stream TTS restore sends the group volume restoration exactly once"() {
+    given:
+    List<BigDecimal> volumes = []
+    driver.metaClass.componentSetGroupLevelLocal = { BigDecimal level -> volumes.add(level) }
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.device.currentValues.volume = 0
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', trackUri: 'x-sonos-http:song-a.mp4', transportState: 'PLAYING'
+    ]
+    driver.runtimeState.announcementPlaybackSnapshot = [
+      correlationId: 'once-guid', currentUri: 'x-rincon-queue:RINCON_TEST#0', trackUri: 'x-sonos-http:song-a.mp4',
+      announcementUri: 'http://example.test/tts.mp3', transportState: 'PLAYING',
+      previousGroupVolume: 10, announcementVolume: 0
+    ]
+    driver.runtimeState.directStreamTtsRestore = [correlationId: 'once-guid', streamUri: 'http://example.test/tts.mp3',
+      duration: 2, previousGroupVolume: 10, announcementVolume: 0]
+
+    when:
+    driver.restoreDirectStreamTts([correlationId: 'once-guid'])
+
+    then:
+    volumes == [10G]
+  }
+
   def "group stream captures the pre-TTS transport and keeps it across stream replacement"() {
     given:
     driver.runtimeState.lastTransportPlaybackSnapshot = [
       currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '2', positionMillis: 41000L,
-      transportState: 'PLAYING'
+      positionObservedAt: System.currentTimeMillis(), transportState: 'PLAYING'
     ]
 
     when:
@@ -1464,6 +2031,387 @@ class SonosAdvPlayerSpec extends Specification {
     playerStateMessages().any { Map event ->
       event.phase == 'PLAYBACK_RESTORED' && event.skipped == 'external-playback'
     }
+  }
+
+  def "superseded announcement start restores temporary volume before GRC catches up (direct and group)"() {
+    given:
+    List<BigDecimal> volumes = []
+    driver.device.currentValues.groupVolume = 10
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '2', transportState: 'STOPPED'
+    ]
+    driver.metaClass.componentSetGroupLevelLocal = { BigDecimal level ->
+      volumes.add(level)
+      if(volumes.size() == 1) { delegate.recordStreamTransportIntent('stop') }
+    }
+
+    when: 'a group announcement is superseded immediately after setting volume before GRC updates'
+    driver.playerPlayGroupAnnouncementStream('http://example.test/speech.mp3', 4G, 'vol-abort-group')
+
+    then:
+    volumes == [14G, 10G]
+    driver.runtimeState.groupAnnouncementStream == null
+    playerStateMessages().any { Map event ->
+      event.kind == 'groupAnnouncementProgress' && event.correlationId == 'vol-abort-group' && event.phase == 'FAILED'
+    }
+
+    when: 'a direct announcement experiences the same lagged-GRC abort'
+    volumes.clear()
+    driver.device.currentValues.groupVolume = 10
+    driver.componentPlayStreamWithRestoreLocal('http://example.test/speech.mp3', 2, 4G)
+
+    then:
+    volumes == [4G, 10G]
+    driver.runtimeState.directStreamTtsRestore == null
+  }
+
+  def "verifyAnnouncementVolumeRestore retries stalled zero or non-zero forced restore while respecting user changes"() {
+    given:
+    List<BigDecimal> volumes = []
+    driver.metaClass.componentSetGroupLevelLocal = { BigDecimal level -> volumes.add(level) }
+
+    when: 'forced restore runs for a zero-volume announcement over previousVolume=2 and Sonos remains stuck at 0'
+    driver.device.currentValues.groupVolume = 0
+    driver.restoreTemporaryAnnouncementVolume('verify-zero', 2, 0, true)
+    List verifyJob = driver.scheduled.find { List job -> job[1] == 'verifyAnnouncementVolumeRestore' }
+
+    then: 'immediate restore dispatched and verification timer scheduled for 2s'
+    volumes == [2G]
+    verifyJob != null
+    verifyJob[0] == 2
+    verifyJob[2].overwrite == true
+
+    when: 'verification timer runs while speaker level is still stalled at announcementVolume=0'
+    driver.verifyAnnouncementVolumeRestore(verifyJob[2].data)
+
+    then: 'restore is resent once to previousVolume=2'
+    volumes == [2G, 2G]
+
+    when: 'the verification timer runs again after already consuming the marker'
+    driver.verifyAnnouncementVolumeRestore(verifyJob[2].data)
+
+    then: 'no duplicate resend occurs'
+    volumes == [2G, 2G]
+
+    when: 'Sonos already settled at previousVolume before the verification timer fires'
+    volumes.clear()
+    driver.scheduled.clear()
+    driver.device.currentValues.groupVolume = 10
+    driver.restoreTemporaryAnnouncementVolume('verify-settled', 10, 14, true)
+    List settledJob = driver.scheduled.find { List job -> job[1] == 'verifyAnnouncementVolumeRestore' }
+    driver.verifyAnnouncementVolumeRestore(settledJob[2].data)
+
+    then: 'only the initial restore runs'
+    volumes == [10G]
+
+    when: 'a user sets volume back to announcementVolume before verification fires'
+    volumes.clear()
+    driver.scheduled.clear()
+    driver.device.currentValues.groupVolume = 14
+    driver.restoreTemporaryAnnouncementVolume('verify-user', 10, 14, true)
+    List userJob = driver.scheduled.find { List job -> job[1] == 'verifyAnnouncementVolumeRestore' }
+    driver.playerSetGroupVolume(14)
+    driver.verifyAnnouncementVolumeRestore(userJob[2].data)
+
+    then: 'verification marker is cleared so the user command is not reverted'
+    volumes == [10G, 14G]
+  }
+
+  def "overlapping deferred announcements preserve earlier cancelled group announcement FAILED notification"() {
+    when: 'a group announcement defers and is superseded by another deferred announcement'
+    driver.playerPlayGroupAnnouncementStream('http://example.test/first.mp3', 4G, 'first-deferred')
+    driver.componentPlayStreamWithRestoreLocal('http://example.test/second.mp3', 2, 4G)
+    List<List> retries = driver.scheduled.findAll { List job -> job[1] == 'retryAnnouncementStart' }
+    retries.each { List job -> driver.retryAnnouncementStart(job[2].data) }
+
+    then: 'both timers survive and the cancelled group announcement emits FAILED'
+    retries.size() == 2
+    driver.runtimeState.cancelledGroupAnnouncements.isEmpty()
+    playerStateMessages().any { Map event ->
+      event.kind == 'groupAnnouncementProgress' && event.correlationId == 'first-deferred' && event.phase == 'FAILED'
+    }
+  }
+
+  def "stop arriving while SetAVTransportURI is in flight fails the group announcement and restores volume"() {
+    given:
+    List<BigDecimal> volumes = []
+    driver.metaClass.componentSetGroupLevelLocal = { BigDecimal level -> volumes.add(level) }
+    driver.device.currentValues.groupVolume = 10
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '2', transportState: 'STOPPED'
+    ]
+
+    when: 'stop arrives after SetAVTransportURI dispatches but before its SOAP callback completes'
+    driver.playerPlayGroupAnnouncementStream('http://example.test/speech.mp3', 25G, 'inflight-stop')
+    Map loadCall = driver.asyncCalls.find { it.cb == 'setAVTransportURIAndPlayCallback' }
+    driver.enqueueTransportCommand('stop')
+    driver.setAVTransportURIAndPlayCallback(new AsyncResponse(status: 200), loadCall.data)
+
+    then:
+    volumes == [35G, 10G]
+    driver.runtimeState.groupAnnouncementStream == null
+    driver.runtimeState.announcementPlaybackSnapshot == null
+    driver.runtimeState.transportCommandQueue*.command == ['stop']
+    playerStateMessages().any { Map event ->
+      event.kind == 'groupAnnouncementProgress' && event.correlationId == 'inflight-stop' && event.phase == 'FAILED'
+    }
+  }
+
+  def "back-to-back group and direct announcements keep original snapshot even after position freshness expires"() {
+    given:
+    Long staleAt = System.currentTimeMillis() - 10000L
+    driver.device.currentValues.groupVolume = 20
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'http://example.test/tts-1.mp3', transportState: 'PLAYING'
+    ]
+    driver.runtimeState.announcementPlaybackSnapshot = [
+      correlationId: 'first-group', currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '2',
+      positionMillis: 41000L, positionObservedAt: staleAt, previousGroupVolume: 10,
+      announcementVolume: 20, transportState: 'PLAYING'
+    ]
+    driver.runtimeState.groupAnnouncementStream = [
+      correlationId: 'first-group', uri: 'http://example.test/tts-1.mp3',
+      phase: 'ACTIVE', activeObserved: true, previousGroupVolume: 10, announcementVolume: 20
+    ]
+
+    when: 'a second group announcement replaces an active group announcement with a stale positionObservedAt'
+    driver.playerPlayGroupAnnouncementStream('http://example.test/tts-2.mp3', 30G, 'second-group')
+
+    then: 'it starts immediately and keeps both the captured position and original volume'
+    driver.scheduled.every { List job -> job[1] != 'retryAnnouncementStart' }
+    driver.runtimeState.announcementPlaybackSnapshot.correlationId == 'second-group'
+    driver.runtimeState.announcementPlaybackSnapshot.positionMillis == 41000L
+    driver.runtimeState.announcementPlaybackSnapshot.previousGroupVolume == 10
+    driver.runtimeState.groupAnnouncementStream.previousGroupVolume == 10
+
+    when: 'a second direct TTS replaces an active direct TTS with a stale positionObservedAt'
+    driver.scheduled.clear()
+    driver.runtimeState.remove('groupAnnouncementStream')
+    driver.runtimeState.directStreamTtsRestore = [
+      correlationId: 'first-direct', streamUri: 'http://example.test/tts-1.mp3',
+      duration: 2, previousGroupVolume: 10, announcementVolume: 20
+    ]
+    driver.runtimeState.announcementPlaybackSnapshot = [
+      correlationId: 'first-direct', currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '2',
+      positionMillis: 41000L, positionObservedAt: staleAt, previousGroupVolume: 10,
+      announcementVolume: 20, transportState: 'PLAYING'
+    ]
+    driver.componentPlayStreamWithRestoreLocal('http://example.test/tts-2.mp3', 2, 30G)
+
+    then:
+    driver.scheduled.every { List job -> job[1] != 'retryAnnouncementStart' }
+    driver.runtimeState.announcementPlaybackSnapshot.positionMillis == 41000L
+    driver.runtimeState.directStreamTtsRestore.previousGroupVolume == 10
+    driver.runtimeState.directStreamTtsRestore.streamUri == 'http://example.test/tts-2.mp3'
+  }
+
+  def "becoming a follower fails deferred group announcement and drops in-flight favorite and playlist loads"() {
+    given:
+    seedUpnpFavorite('22')
+    seedContainerFavorite('28')
+    seedUpnpPlaylist('99')
+
+    when: 'a deferred group announcement is in flight when the player becomes a follower'
+    driver.playerPlayGroupAnnouncementStream('http://example.test/speech.mp3', 4G, 'follower-cancel')
+    Map retry = driver.scheduled.last()[2].data
+    driver.handleAvtNotification(avtBody('<TransportState val="PLAYING"/><AVTransportURI val="x-rincon:RINCON_COORD"/>'))
+    driver.retryAnnouncementStart(retry)
+
+    then:
+    driver.runtimeState.pendingAnnouncementRequest == null
+    playerStateMessages().any { Map event ->
+      event.kind == 'groupAnnouncementProgress' && event.correlationId == 'follower-cancel' && event.phase == 'FAILED'
+    }
+
+    when: 'a direct favorite load callback arrives after the player became a group follower'
+    driver.loadFavoriteFull('22', 'repeat all', 'replace', 'off', 'true', 'on')
+    Map favCall = driver.asyncCalls.last()
+    driver.asyncCalls.clear()
+    driver.device.currentValues.isGrouped = 'on'
+    driver.device.currentValues.groupCoordinatorId = 'RINCON_OTHER'
+    driver.device.currentValues.isGroupCoordinator = 'off'
+    driver.favoriteLoadSoapCallback(new AsyncResponse(status: 200, data: ''), favCall.data)
+
+    then: 'neither play modes nor Play are dispatched'
+    driver.asyncCalls.isEmpty()
+    driver.runtimeState.transportCommandQueue == null
+
+    when: 'a container queue load or playlist load completes after becoming a follower'
+    driver.device.currentValues.isGrouped = 'off'
+    driver.device.currentValues.groupCoordinatorId = 'RINCON_TEST'
+    driver.device.currentValues.isGroupCoordinator = 'on'
+    driver.loadFavorite('28')
+    Map containerCall = driver.asyncCalls.last()
+    driver.loadPlaylistFull('99', 'repeat all', 'replace', 'off', 'true', 'on')
+    Map playlistCall = driveQueueLoad()
+    driver.asyncCalls.clear()
+    driver.device.currentValues.isGrouped = 'on'
+    driver.device.currentValues.groupCoordinatorId = 'RINCON_OTHER'
+    driver.device.currentValues.isGroupCoordinator = 'off'
+    driver.mediaQueueLoadSoapCallback(new AsyncResponse(status: 200, data: ''), containerCall.data)
+    driver.playlistLoadSoapCallback(new AsyncResponse(status: 200, data: ''), playlistCall.data)
+
+    then:
+    driver.asyncCalls.isEmpty()
+    driver.runtimeState.favoriteLoadRequestId == null
+    driver.runtimeState.playlistLoadRequestId == null
+  }
+
+  def "user stop or pause during active direct or group announcement skips playback restore while restoring volume once"() {
+    given:
+    List<BigDecimal> volumes = []
+    driver.metaClass.componentSetGroupLevelLocal = { BigDecimal level -> volumes.add(level) }
+    driver.device.currentValues.groupVolume = 10
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '2', transportState: 'STOPPED'
+    ]
+
+    when: 'a direct announcement loads cleanly, is interrupted by user stop, and its timer later fires'
+    driver.componentPlayStreamWithRestoreLocal('http://example.test/tts.mp3', 2, 25G)
+    Map directLoad = driver.asyncCalls.find { it.cb == 'setAVTransportURIAndPlayCallback' }
+    driver.setAVTransportURIAndPlayCallback(new AsyncResponse(status: 200), directLoad.data)
+    Map restoreJob = driver.scheduled.find { List job -> job[1] == 'restoreDirectStreamTts' }[2].data
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', trackUri: 'http://example.test/tts.mp3', transportState: 'STOPPED'
+    ]
+    driver.enqueueTransportCommand('stop')
+    driver.asyncCalls.clear()
+    driver.restoreDirectStreamTts(restoreJob)
+
+    then: 'temporary volume restores once to 10 while music playback is left stopped'
+    volumes == [25G, 10G]
+    driver.asyncCalls.isEmpty()
+    driver.runtimeState.directStreamTtsRestore == null
+    driver.runtimeState.announcementPlaybackSnapshot == null
+
+    when: 'a group announcement loads cleanly, user pauses, and completion restore runs'
+    volumes.clear()
+    driver.runtimeState.remove('announcementVolumeRestoreSent')
+    driver.device.currentValues.groupVolume = 10
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '2', transportState: 'STOPPED'
+    ]
+    driver.playerPlayGroupAnnouncementStream('http://example.test/tts.mp3', 25G, 'pause-group')
+    Map groupLoad = driver.asyncCalls.find { it.cb == 'setAVTransportURIAndPlayCallback' }
+    driver.setAVTransportURIAndPlayCallback(new AsyncResponse(status: 200), groupLoad.data)
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', trackUri: 'http://example.test/tts.mp3', transportState: 'PAUSED_PLAYBACK'
+    ]
+    driver.enqueueTransportCommand('pause')
+    driver.asyncCalls.clear()
+    driver.restoreGroupAnnouncementPlayback('pause-group')
+
+    then: 'temporary volume restores once without sending SetAVTransportURI for pre-announcement music'
+    volumes == [35G, 10G]
+    driver.asyncCalls.isEmpty()
+    driver.runtimeState.groupAnnouncementStream == null
+    playerStateMessages().any { Map event ->
+      event.kind == 'groupAnnouncementProgress' && event.correlationId == 'pause-group' &&
+          event.phase == 'PLAYBACK_RESTORED' && event.restored == false && event.skipped == 'external-playback'
+    }
+  }
+
+  def "mid-restore external takeover aborts later stages while Track 1 queue settle still restores target track"() {
+    given:
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', trackUri: 'http://example.test/tts.mp3', transportState: 'PLAYING'
+    ]
+    driver.runtimeState.announcementPlaybackSnapshot = [
+      correlationId: 'settle-guid', currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '3',
+      positionMillis: 45000L, announcementUri: 'http://example.test/tts.mp3', transportState: 'PLAYING'
+    ]
+    driver.runtimeState.groupAnnouncementStream = [
+      correlationId: 'settle-guid', uri: 'http://example.test/tts.mp3', phase: 'ACTIVE', activeObserved: true
+    ]
+
+    when: 'the queue URI resets temporarily to Track 1 before Seek(TRACK_NR=3) dispatches'
+    driver.restoreGroupAnnouncementPlayback('settle-guid')
+    Map uriReq = driver.asyncCalls.last()
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '1', trackUri: 'x-sonos-http:song-1.mp4', transportState: 'STOPPED'
+    ]
+    driver.announcementPlaybackUriRestored(new AsyncResponse(status: 200), uriReq.data)
+
+    then: 'Track 1 settling on the restored queue is not mistaken for takeover, so Seek(TRACK_NR=3) proceeds'
+    Map trackSeek = driver.asyncCalls.last()
+    trackSeek.cb == 'announcementPlaybackSeekRestored'
+    trackSeek.params.body.contains('<Target>3</Target>')
+
+    when: 'an external source replaces the transport URI before REL_TIME Seek dispatches'
+    driver.asyncCalls.clear()
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-sonos-vli:RINCON_TEST:spotify', trackUri: 'x-sonos-spotify:ext', transportState: 'PLAYING'
+    ]
+    driver.announcementPlaybackSeekRestored(new AsyncResponse(status: 200), trackSeek.data)
+
+    then: 'remaining restore stages abort without touching the external source'
+    driver.asyncCalls.isEmpty()
+    driver.runtimeState.announcementPlaybackRestore == null
+    playerStateMessages().any { Map event ->
+      event.kind == 'groupAnnouncementProgress' && event.correlationId == 'settle-guid' &&
+          event.phase == 'PLAYBACK_RESTORED' && event.restored == false && event.skipped == 'external-playback'
+    }
+  }
+
+  def "replacing playback with autoPlay false favorite supersedes a deferred group announcement"() {
+    given:
+    seedUpnpFavorite('22')
+
+    when:
+    driver.playerPlayGroupAnnouncementStream('http://example.test/speech.mp3', 4G, 'fav-cancel')
+    Map retry = driver.scheduled.last()[2].data
+    driver.loadFavoriteFull('22', 'preserve', 'replace', 'off', 'false', 'off')
+    driver.retryAnnouncementStart(retry)
+
+    then:
+    driver.runtimeState.pendingAnnouncementRequest == null
+    playerStateMessages().any { Map event ->
+      event.kind == 'groupAnnouncementProgress' && event.correlationId == 'fav-cancel' && event.phase == 'FAILED'
+    }
+  }
+
+  def "stopped snapshot with explicit empty currentUri starts immediately while missing URI still defers"() {
+    expect:
+    !driver.announcementSnapshotUsable([transportState: 'STOPPED'])
+    driver.announcementSnapshotUsable([transportState: 'STOPPED', currentUri: ''])
+
+    when:
+    driver.handleAvtNotification(avtBody('<TransportState val="STOPPED"/><AVTransportURI val=""/>'))
+    driver.playerPlayGroupAnnouncementStream('http://example.test/speech.mp3', 20G, 'stopped-empty')
+
+    then:
+    driver.scheduled.every { List job -> job[1] != 'retryAnnouncementStart' }
+    driver.asyncCalls.any { it.cb == 'setAVTransportURIAndPlayCallback' }
+    driver.runtimeState.groupAnnouncementStream.correlationId == 'stopped-empty'
+  }
+
+  def "stale Attempt 1 position capture cannot satisfy Attempt 2 before Attempt 2 completes"() {
+    given:
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', track: '2', transportState: 'PLAYING'
+    ]
+
+    when: 'Attempt 1 is lost and Attempt 2 starts'
+    driver.componentPlayStreamWithRestoreLocal('http://example.test/speech.mp3', 2, 4G)
+    Map attempt1 = driver.asyncCalls.find { it.cb == 'announcementPositionCaptureCallback' }.data
+    driver.retryAnnouncementStart(driver.scheduled.last()[2].data)
+    Map attempt2 = driver.asyncCalls.findAll { it.cb == 'announcementPositionCaptureCallback' }.last().data
+    driver.asyncCalls.clear()
+    driver.announcementPositionCaptureCallback(new AsyncResponse(status: 200, data:
+        '<Envelope><Body><GetPositionInfoResponse><Track>2</Track><RelTime>00:00:05</RelTime></GetPositionInfoResponse></Body></Envelope>'), attempt1)
+
+    then: 'late Attempt 1 is ignored and does not trigger an early start'
+    driver.asyncCalls.isEmpty()
+    driver.runtimeState.pendingAnnouncementRequest.positionAttempts == 2
+    driver.runtimeState.announcementPlaybackSnapshot == null
+
+    when: 'Attempt 2 completes'
+    driver.announcementPositionCaptureCallback(new AsyncResponse(status: 200, data:
+        '<Envelope><Body><GetPositionInfoResponse><Track>2</Track><RelTime>00:00:09</RelTime></GetPositionInfoResponse></Body></Envelope>'), attempt2)
+
+    then:
+    driver.runtimeState.announcementPlaybackSnapshot.positionMillis == 9000L
+    driver.asyncCalls.any { it.cb == 'setAVTransportURIAndPlayCallback' }
   }
 
   def "playback status websocket events publish internal freshness state even when repeated"() {
@@ -3729,6 +4677,21 @@ class SonosAdvPlayerSpec extends Specification {
     (entry.queue as List<Map>).isEmpty()
   }
 
+  def "an intervening subscribe preserves the final unsubscribe even with the same captured SID"() {
+    given:
+    driver.setSid('avTransport', 'uuid:held')
+    Map entry = driver.getUpnpRequestQueue()
+    driver.metaClass.dispatchNextUpnpRequest = { Map target -> }
+
+    when:
+    ['unsubscribe', 'unsubscribe', 'subscribe', 'unsubscribe'].each { String operation ->
+      driver.enqueueUpnpRequest(operation, null, null, 'avTransport', '/avt', null, '/event')
+    }
+
+    then:
+    entry.queue*.operation == ['unsubscribe', 'subscribe', 'unsubscribe']
+  }
+
   def "a pending orphan unsubscribe does not coalesce a current SID unsubscribe"() {
     given:
     driver.setSid('avTransport', 'uuid:current-avt')
@@ -4673,7 +5636,7 @@ class SonosAdvPlayerSpec extends Specification {
     snapshot.currentUriMetaData == ''
     snapshot.trackUri == 'x-sonos-http:song%3a1.mp4?sid=204&flags=8232'
     snapshot.trackMetaData == meta
-    snapshot.positionMillis == 42000L
+    snapshot.positionMillis == null
     snapshot.observedAt != null
 
     when: 'the player becomes a follower'
@@ -4683,7 +5646,47 @@ class SonosAdvPlayerSpec extends Specification {
     driver.getLastTransportPlaybackSnapshot() == null
   }
 
-  def "AVT sent-value invalidation removes only names refused by the parent"() {
+  def "delayed AVT cannot undo playback or disable polling but can contribute disjoint fields"() {
+    given:
+    driver.settings.enableTrackPositionUpdates = true
+    driver.handleAvtNotification(avtBody('<TransportState val="PLAYING"/><CurrentTrackURI val="new"/>'), [sequence: 102L])
+    String job = driver.runtimeState.trackPositionPollToken
+
+    when:
+    driver.handleAvtNotification(avtBody('<TransportState val="PAUSED_PLAYBACK"/><CurrentTrackURI val="old"/><CurrentPlayMode val="NORMAL"/>'), [sequence: 101L])
+
+    then:
+    driver.getLastTransportPlaybackSnapshot().transportState == 'PLAYING'
+    driver.getLastTransportPlaybackSnapshot().trackUri == 'new'
+    driver.getLastTransportPlaybackSnapshot().playMode == 'NORMAL'
+    job != null && driver.runtimeState.trackPositionPollToken == job
+  }
+
+  def "out-of-order partial AVT match key emits newly matched favorite above prior sequence"() {
+    given:
+    seedUpnpFavorite('22')
+    String embedded = '<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" ' +
+      'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" ' +
+      'xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"><item id="10032028song%3a22">' +
+      '<dc:title>Favorite 22</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class>' +
+      '</item></DIDL-Lite>'
+    driver.handleAvtNotification(avtBody('<CurrentTrackURI val="x-sonos-http:song%3aother.mp4"/>'), [sequence: 11L])
+    parentPlayerUpdates.clear()
+
+    when: 'an earlier out-of-order AVT notification supplies the missing EnqueuedTransportURIMetaData key'
+    driver.handleAvtNotification(avtBody('<EnqueuedTransportURIMetaData val="' +
+      StringEscapeUtils.escapeXml10(embedded) + '"/>'), [sequence: 10L])
+
+    then: 'the newly matched favorite is emitted above sequence 11 so neither driver nor parent drops it'
+    parentPlayerUpdates.any { Map item ->
+      item.kind == 'avtEvents' && item.events.any { Map event ->
+        event.name == 'currentFavorite' && event.value == 'Favorite #22 Favorite 22'
+      }
+    }
+    driver.runtimeState[driver.AVT_SENT_RUNTIME_KEY].currentFavorite.sequence > 11L
+  }
+
+  def "refusal preserves the watermark and republishes only the refused name once"() {
     given:
     driver.runtimeState[driver.AVT_SENT_RUNTIME_KEY] = [
       currentShuffleMode: [value: 'on', sequence: 9L],
@@ -4694,9 +5697,9 @@ class SonosAdvPlayerSpec extends Specification {
     driver.clearAvtSentValues(['currentShuffleMode'])
 
     then:
-    driver.runtimeState[driver.AVT_SENT_RUNTIME_KEY] == [
-      status: [value: 'playing', sequence: 10L]
-    ]
+    driver.claimChangedAvtEvents([[name: 'currentShuffleMode', value: 'off']], 8L).isEmpty()
+    driver.claimChangedAvtEvents([[name: 'currentShuffleMode', value: 'on'], [name: 'status', value: 'playing']], 11L)*.name == ['currentShuffleMode']
+    driver.claimChangedAvtEvents([[name: 'currentShuffleMode', value: 'on']], 12L).isEmpty()
   }
 
   def "concurrent partial transport snapshots preserve both deltas"() {
@@ -5541,10 +6544,12 @@ class SonosAdvPlayerSpec extends Specification {
 
     then:
     request.params.headers.SOAPAction == 'urn:schemas-upnp-org:service:ZoneGroupTopology:1#GetZoneGroupState'
+    request.data.requestedAt instanceof Number
     Map relay = parentPlayerUpdates.find { Map item -> item.kind == 'zgtPayload' }.payload
     relay.followersByCoordinator['RINCON_TEST'] == ['RINCON_B']
     relay.groupNamesById['GROUP-TEST'] == 'Test'
     relay.requested == true
+    relay.requestedAt == request.data.requestedAt
     driver.zgtMemberHostByPlayerId['RINCON_B'] == '192.168.1.51:1400'
   }
 
@@ -6193,6 +7198,83 @@ class SonosAdvPlayerSpec extends Specification {
       driver.asyncCalls.findIndexOf { it.params.headers.SOAPAction.endsWith('#SetAVTransportURI') }
   }
 
+  def "concurrent partial playback mode setters preserve each requested field"() {
+    given:
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.device.currentValues.currentRepeatAllMode = 'off'
+    driver.device.currentValues.currentRepeatOneMode = 'off'
+    driver.device.currentValues.currentShuffleMode = 'off'
+    driver.asyncCalls.clear()
+    CountDownLatch start = new CountDownLatch(1)
+    Thread shuffle = Thread.start { start.await(); driver.setShuffle('on') }
+    Thread repeat = Thread.start { start.await(); driver.setRepeatMode('repeat all') }
+
+    when:
+    start.countDown()
+    shuffle.join(2000L)
+    repeat.join(2000L)
+
+    then:
+    !shuffle.alive && !repeat.alive
+    driver.asyncCalls.count { it.cb == 'modeWriteCallback' } == 1
+
+    when:
+    driver.modeWriteCallback(new AsyncResponse(status: 200), driver.asyncCalls.last().data)
+
+    then:
+    List<Map> playModeCalls = driver.asyncCalls.findAll {
+      it.params.headers.SOAPAction.endsWith('#SetPlayMode')
+    }
+    playModeCalls.size() == 2
+    playModeCalls[0].params.body =~ /<NewPlayMode>(SHUFFLE_NOREPEAT|REPEAT_ALL)<\/NewPlayMode>/
+    playModeCalls[1].params.body.contains('<NewPlayMode>SHUFFLE</NewPlayMode>')
+  }
+
+  def "external mode observations supersede optimistic state; crossfade never writes shuffle or repeat"() {
+    given:
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.setShuffle('on')
+    Map first = driver.asyncCalls.last().data
+    driver.handleAvtNotification(avtBody('<CurrentPlayMode val="NORMAL"/>'))
+    driver.modeWriteCallback(new AsyncResponse(status: 200), first)
+    driver.asyncCalls.clear()
+
+    when:
+    driver.setCrossfade('off')
+    driver.repeatAll()
+
+    then:
+    driver.asyncCalls.size() == 2
+    driver.asyncCalls.first().params.headers.SOAPAction.endsWith('#SetCrossfadeMode')
+    driver.asyncCalls.last().params.body.contains('<NewPlayMode>REPEAT_ALL</NewPlayMode>')
+  }
+
+  def "mode timeout dispatches pending fields once and old completion cannot release the replacement"() {
+    given:
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.setShuffle('on')
+    Map first = driver.asyncCalls.last().data
+    driver.repeatAll()
+    driver.expireModeWrite(first)
+    Map second = driver.asyncCalls.last().data
+
+    when:
+    driver.shuffleOff()
+    driver.modeWriteCallback(new AsyncResponse(status: 200), first)
+    driver.expireModeWrite(first)
+
+    then:
+    first.token != second.token
+    driver.asyncCalls.size() == 2
+
+    when:
+    driver.modeWriteCallback(new AsyncResponse(status: 200), second)
+
+    then:
+    driver.asyncCalls.size() == 3
+    driver.asyncCalls.last().params.body.contains('<NewPlayMode>REPEAT_ALL</NewPlayMode>')
+  }
+
   def "stop is queued even when the reported playback state is stopped"() {
     given:
     driver.device.dataValues.deviceIp = '192.168.1.50'
@@ -6296,27 +7378,41 @@ class SonosAdvPlayerSpec extends Specification {
     driver.runtimeState.activeTransportCommand.command == 'skipToNextTrack'
   }
 
-  def "an unconfirmed skip is not resent unless the speaker definitely rejected it"() {
+  def "an unconfirmed skip is not resent after an ambiguous HTTP error but retries a definite rejection"() {
     given:
     driver.device.dataValues.deviceIp = '192.168.1.50'
     driver.enqueueTransportCommand('skipToNextTrack')
     driver.drainTransportCommandQueue()
     String id = driver.runtimeState.activeTransportCommand.id
     Integer sent = driver.asyncCalls.size()
+    Map callbackData = [
+      transportCommandId: id,
+      action: 'Next',
+      command: 'skipToNextTrack',
+      endpointHost: '192.168.1.50'
+    ]
 
     when:
-    driver.retryUnconfirmedTransportCommand([commandId: id])
+    driver.transportCommandSoapCallback(
+      new hubitat.scheduling.AsyncResponse(status: 500, errorMessage: 'simulated timeout after execution'),
+      callbackData
+    )
 
     then:
     driver.asyncCalls.size() == sent
     driver.runtimeState.activeTransportCommand.id == id
+    driver.runtimeState.activeTransportCommand.rejected == false
 
     when:
-    driver.runtimeState.activeTransportCommand.rejected = true
-    driver.retryUnconfirmedTransportCommand([commandId: id])
+    driver.transportCommandSoapCallback(
+      new hubitat.scheduling.AsyncResponse(status: 400, errorMessage: 'definite SOAP request rejection'),
+      callbackData
+    )
 
     then:
     driver.asyncCalls.size() == sent + 1
+    driver.runtimeState.activeTransportCommand.id == id
+    driver.runtimeState.activeTransportCommand.attempts == 2
   }
 
   def "stop sends a playback stop request when playback is active"() {
@@ -6991,6 +8087,127 @@ class SonosAdvPlayerSpec extends Specification {
 
     then:
     !parentPlayerUpdates.any { Map item -> item.kind == 'rcEvents' }
+  }
+
+  def "exhausted UPnP retries recover automatically on websocket open and health check"() {
+    given:
+    driver.runtimeState.websocketStatus = 'open'
+    driver.setWsSubscriptionValue('audioClip', 'Subscribed')
+    driver.setSid('avTransport', 'uuid:sub-initial')
+    driver.subscriptionExpiryEpochs.put('SONOS-TEST-DNI-avTransport', Instant.now().getEpochSecond() + 3600L)
+
+    when: 'a scheduled renewal gets 412 and queues a retry'
+    driver.resubscribeToAVTransport()
+    rawConnections[0].options.inputReader.call('HTTP/1.1 412 Client Error\r\n\r\n')
+
+    then: 'an active retry is pending so websocketHealthCheck does not duplicate work'
+    driver.getSid('avTransport') == null
+    driver.getUpnpRetryPending().get('avTransport') == true
+
+    when:
+    Integer beforeHealthCheck = rawRequests.size()
+    driver.websocketHealthCheck()
+
+    then:
+    rawRequests.size() == beforeHealthCheck
+
+    when: 'the remaining two retry attempts fail with 500 and exhaust UPnP_REQUEST_MAX_ATTEMPTS'
+    Map retryTwo = driver.scheduled.find { List row -> row[1] == 'retryUpnpAvTransport' }[2].data as Map
+    driver.retryUpnpAvTransport(retryTwo)
+    rawConnections[1].options.inputReader.call('HTTP/1.1 500 Failure\r\n\r\n')
+    Map retryThree = driver.scheduled.findAll { List row -> row[1] == 'retryUpnpAvTransport' }.last()[2].data as Map
+    driver.retryUpnpAvTransport(retryThree)
+    rawConnections[2].options.inputReader.call('HTTP/1.1 500 Failure\r\n\r\n')
+
+    then: 'avTransport is flagged for recovery and no retry job remains'
+    driver.getUpnpRecoveryNeeded().get('avTransport') == true
+    driver.getUpnpRetryPending().get('avTransport') == null
+    driver.logs.any { String line -> line.contains('retry limit reached') }
+
+    when: 'the primary websocket reconnects'
+    driver.runtimeState.websocketStatus = 'closed'
+    driver.scheduled.clear()
+    driver.webSocketStatus('status: open')
+
+    then: 'repairMissingUpnpSubscriptions is scheduled promptly'
+    driver.scheduled.any { List row -> row[0] == 2 && row[1] == 'repairMissingUpnpSubscriptions' }
+
+    when: 'the recovery callback executes against the healthy speaker'
+    Integer beforeRepair = rawRequests.size()
+    driver.repairMissingUpnpSubscriptions()
+
+    then:
+    rawRequests.size() == beforeRepair + 1
+    rawRequests[beforeRepair].startsWith('SUBSCRIBE /MediaRenderer/AVTransport/Event HTTP/1.1')
+    rawRequests[beforeRepair].contains('CALLBACK:')
+
+    when:
+    rawConnections[beforeRepair].options.inputReader.call('HTTP/1.1 200 OK\r\nSID: uuid:sub-recovered\r\nTIMEOUT: Second-3600\r\n\r\n')
+
+    then: 'the subscription, lease validity, and renewal timer are restored'
+    driver.getSid('avTransport') == 'uuid:sub-recovered'
+    driver.subValid('avTransport')
+    driver.getUpnpRecoveryNeeded().get('avTransport') == null
+    driver.scheduled.any { List row -> row[1] == 'resubscribeToAVTransport' }
+
+    when: 'a second renewal failure holds a stale SID past retry exhaustion and websocketHealthCheck runs'
+    driver.scheduled.clear()
+    driver.resubscribeToAVTransport()
+    rawConnections[beforeRepair + 1].options.inputReader.call('HTTP/1.1 500 Failure\r\n\r\n')
+    Map secondRetryTwo = driver.scheduled.find { List row -> row[1] == 'retryUpnpAvTransport' }[2].data as Map
+    driver.retryUpnpAvTransport(secondRetryTwo)
+    rawConnections[beforeRepair + 2].options.inputReader.call('HTTP/1.1 500 Failure\r\n\r\n')
+    Map secondRetryThree = driver.scheduled.findAll { List row -> row[1] == 'retryUpnpAvTransport' }.last()[2].data as Map
+    driver.retryUpnpAvTransport(secondRetryThree)
+    rawConnections[beforeRepair + 3].options.inputReader.call('HTTP/1.1 500 Failure\r\n\r\n')
+    Integer beforeHcRepair = rawRequests.size()
+    driver.websocketHealthCheck()
+
+    then: 'websocketHealthCheck triggers fresh SUBSCRIBE recovery too'
+    !driver.subValid('avTransport')
+    rawRequests.size() == beforeHcRepair + 1
+    rawRequests[beforeHcRepair].startsWith('SUBSCRIBE /MediaRenderer/AVTransport/Event HTTP/1.1')
+  }
+
+  def "permanent UPnP client error is not re-attempted while ZGT exhaustion notifies parent"() {
+    given:
+    driver.device.dataValues.capabilities = 'HT_PLAYBACK'
+    driver.runtimeState.websocketStatus = 'open'
+    driver.setWsSubscriptionValue('audioClip', 'Subscribed')
+    driver.runtimeState[driver.CATALOG_REFRESH_OWNER_RUNTIME_KEY] = true
+    driver.metaClass.syncDiagnosticState = { -> }
+    driver.metaClass.getParent = { -> new Expando(playerAppRequest: { Map payload ->
+      parentPlayerRequests << new LinkedHashMap(payload)
+      true
+    }) }
+
+    when: 'htControl fails permanently with HTTP 405'
+    driver.subscribeToHtControlEvents()
+    rawConnections[0].options.inputReader.call('HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\n\r\n')
+    Integer afterHtFailure = rawRequests.size()
+    driver.websocketHealthCheck()
+
+    then:
+    driver.getUpnpUnsupportedServices().get('htControl') == true
+    driver.getUpnpRecoveryNeeded().get('htControl') == null
+    rawRequests.size() == afterHtFailure
+
+    when: 'the ZGT subscription exhausts all watchdog attempts'
+    driver.subscribeToZgtEvents()
+    String guid1 = driver.upnpRequestQueues.get('SONOS-TEST-DNI').active.guid as String
+    driver.upnpSubscriptionWatchdog([guid: guid1])
+    Map retry2 = driver.scheduled.find { List row -> row[1] == 'retryUpnpZgt' }[2].data as Map
+    driver.retryUpnpZgt(retry2)
+    String guid2 = driver.upnpRequestQueues.get('SONOS-TEST-DNI').active.guid as String
+    driver.upnpSubscriptionWatchdog([guid: guid2])
+    Map retry3 = driver.scheduled.findAll { List row -> row[1] == 'retryUpnpZgt' }.last()[2].data as Map
+    driver.retryUpnpZgt(retry3)
+    String guid3 = driver.upnpRequestQueues.get('SONOS-TEST-DNI').active.guid as String
+    driver.upnpSubscriptionWatchdog([guid: guid3])
+
+    then:
+    driver.getUpnpRecoveryNeeded().get('zgt') == true
+    parentPlayerRequests*.action.contains('reportZgtSubscriptionLost')
   }
 
 }

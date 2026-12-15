@@ -1025,6 +1025,8 @@ metadata {
 ].asImmutable()
 @Field static final String WS_CONNECT_PENDING_STATE_KEY = 'websocketConnectPending'
 @Field static final Integer WS_PING_INTERVAL_SECONDS = 15
+@Field static final Long ANNOUNCEMENT_POSITION_FRESH_MILLIS = 2000L
+@Field static final Integer ANNOUNCEMENT_POSITION_MAX_ATTEMPTS = 2
 @Field static final Integer WS_CONNECT_TIMEOUT_SECONDS = 20
 @Field static final Integer WS_HEALTH_CHECK_SECONDS = 300
 @Field static final String WS_DISCONNECTED_SINCE_KEY = 'wsDisconnectedSince'
@@ -1033,11 +1035,9 @@ metadata {
 @Field static final String TRANSPORT_ACTIVE_KEY = 'activeTransportCommand'
 @Field static final String TRANSPORT_DRAIN_SCHEDULED_KEY = 'transportCommandDrainScheduled'
 @Field static final String TRANSPORT_STATUS_SNAPSHOT_KEY = 'transportStatusSnapshot'
-@Field static final String TRACK_POSITION_SNAPSHOT_KEY = 'trackPositionSnapshot'
-@Field static final Long TRACK_POSITION_SEEK_TOLERANCE_MILLIS = 2500L
 @Field static final Integer TRACK_POSITION_POLL_INTERVAL_SECONDS = 5
 @Field static final String TRACK_POSITION_POLL_TOKEN_KEY = 'trackPositionPollToken'
-@Field static final String TRACK_POSITION_POLL_IN_FLIGHT_KEY = 'trackPositionPollInFlight'
+@Field static final Integer POSITION_WATCHDOG_SECONDS = 15
 @Field static final String ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY = 'announcementPlaybackSnapshot'
 @Field static final Integer TRANSPORT_WATCHDOG_SECONDS = 4
 @Field static final Integer TRANSPORT_MAX_ATTEMPTS = 3
@@ -1076,6 +1076,9 @@ metadata {
 @Field static final Long STARTUP_PHASE_ABANDON_MS = 120000L
 @Field static final String PROFILE_INIT_TOKEN_RUNTIME_KEY = 'profileInitToken'
 @Field static final String PENDING_SUBSCRIBE_TOKENS_RUNTIME_KEY = 'pendingSubscribeTokens'
+@Field static final String UPNP_RECOVERY_NEEDED_RUNTIME_KEY = 'upnpRecoveryNeeded'
+@Field static final String UPNP_RETRY_PENDING_RUNTIME_KEY = 'upnpRetryPending'
+@Field static final String UPNP_UNSUPPORTED_RUNTIME_KEY = 'upnpUnsupportedServices'
 @Field static final Long ORPHAN_UNSUBSCRIBE_SUPPRESS_MILLIS = 600000L
 @Field static final String WS_EXPECTED_CLOSE_UNTIL_KEY = 'websocketExpectedCloseUntil'
 @Field static final Long WS_EXPECTED_CLOSE_WINDOW_MILLIS = 5000L
@@ -1430,6 +1433,7 @@ void uninstalled() {
   unschedule('watchTransportCommand')
   unschedule('retryUnconfirmedTransportCommand')
   unschedule('transportCommandDeadline')
+  unschedule('verifyAnnouncementVolumeRestore')
   unsubscribeHeldSidsOnUninstall()
   clearStaticDriverStateForCurrentDevice()
   shutdownWebSocket()
@@ -1711,6 +1715,19 @@ void preparePlayerInitialization(Boolean preserveZgtOwned) {
 }
 
 void preparePlayerInitializationTimed(Boolean preserveZgtOwned) {
+  synchronized(runtimeState) {
+    cancelPositionPoll()
+    runtimeState.remove('lastTransportPlaybackSnapshot')
+    runtimeState.remove(TRANSPORT_STATUS_SNAPSHOT_KEY)
+    runtimeState.remove('avtMatchKeys')
+    runtimeState.remove('latestMatchSeq')
+    runtimeState.remove('avtFieldMarks')
+    runtimeState.remove('modeWrites')
+    runtimeState.remove('observedModes')
+    runtimeState.remove('pendingAnnouncement')
+    runtimeState.remove('pendingAnnouncementRequest')
+    runtimeState.avtFloor = stampParentPayload([:]).sequence
+  }
   runtimeState.remove(INITIALIZED_RUNTIME_KEY)
   // Each step is timed so execution timers show which one costs the seconds this takes at boot.
   if(isWebsocketConnected() || runtimeState[WS_CONNECT_PENDING_STATE_KEY] == true) {
@@ -2042,6 +2059,7 @@ void clearPlayerSubscriptionsForInitialization(Boolean preserveZgtOwned = false)
     !preserveZgtOwned || !ZGT_OWNED_SID_KEYS.contains(key)
   }
   List<String> held = keysToClear.findAll { String key -> subValid(key) || getSid(key) != null }
+  unschedule('repairMissingUpnpSubscriptions')
   invalidateUpnpRequestsForDevice()
   // Release every subscription this player holds. Each request captures its SID now, so the local deletes
   // below cannot starve it.
@@ -2199,7 +2217,8 @@ void clearPendingCommandsForInitialization() {
    'playbackState', 'playbackStateObservedAt', 'htControlTosLinkConnected', 'htControlObservedAt',
     TRANSPORT_QUEUE_KEY, TRANSPORT_ACTIVE_KEY, TRANSPORT_DRAIN_SCHEDULED_KEY,
    'groupAnnouncementStream', 'announcementPlaybackRestore', 'directStreamTtsRestore',
-   ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY, 'streamTransportIntentGuid'].each { String key ->
+   ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY, 'streamTransportIntentGuid',
+   'announcementVolumeRestoreSent', 'announcementVolumeRestoreVerify'].each { String key ->
     if(!legacyCleanupDone) {
       state.remove(key)
       atomicState.remove(key)
@@ -2220,6 +2239,7 @@ void clearPendingCommandsForInitialization() {
   unschedule('watchTransportCommand')
   unschedule('retryUnconfirmedTransportCommand')
   unschedule('transportCommandDeadline')
+  unschedule('verifyAnnouncementVolumeRestore')
   // clearPlayerSubscriptionsForInitialization(), which preparation runs next, invalidates the UPnP queue.
   logDebug("Cleared pending player commands for initialization (${dni})")
 }
@@ -2284,12 +2304,8 @@ void reconcileChildDevicesTimed() {
 }
 
 void synchronizeTrackPositionPreference() {
+  synchronized(runtimeState) { cancelPositionPoll() }
   if(!getEnableTrackPositionUpdates()) {
-    unschedule('queryTrackPosition')
-    synchronized(getRuntimeState()) {
-      runtimeState.remove(TRACK_POSITION_POLL_TOKEN_KEY)
-      runtimeState.remove(TRACK_POSITION_POLL_IN_FLIGHT_KEY)
-    }
     device.sendEvent(name: 'trackPosition', value: 0L)
     device.sendEvent(name: 'trackPositionUpdated', value: 0L)
   } else {
@@ -2303,118 +2319,94 @@ void synchronizeTrackPositionPreference() {
   }
 }
 
-/** Start or continue low-frequency position polling only while the opt-in preference is enabled and playback runs. */
+// One job per player: either the next sample or a lease timeout for the current request.
+// Called with the runtime monitor held.
+private void cancelPositionPoll() {
+  if(runtimeState.remove(TRACK_POSITION_POLL_TOKEN_KEY) != null) { unschedule('queryTrackPosition') }
+}
+
 void scheduleTrackPositionQuery() {
-  if(!getEnableTrackPositionUpdates()) {
-    unschedule('queryTrackPosition')
-    return
-  }
-  Map snapshot = runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] instanceof Map
-      ? (Map)runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] : null
-  if(snapshot?.playbackState?.toString() == 'PLAYBACK_STATE_PLAYING') {
-    runIn(TRACK_POSITION_POLL_INTERVAL_SECONDS, 'queryTrackPosition', [overwrite: true])
-  } else {
-    unschedule('queryTrackPosition')
-    synchronized(getRuntimeState()) {
-      runtimeState.remove(TRACK_POSITION_POLL_TOKEN_KEY)
-      runtimeState.remove(TRACK_POSITION_POLL_IN_FLIGHT_KEY)
+  synchronized(runtimeState) {
+    if(!getEnableTrackPositionUpdates() ||
+        runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY]?.playbackState != 'PLAYBACK_STATE_PLAYING') {
+      cancelPositionPoll()
+    } else if(!runtimeState.containsKey(TRACK_POSITION_POLL_TOKEN_KEY)) {
+      armPositionPoll(TRACK_POSITION_POLL_INTERVAL_SECONDS)
     }
   }
 }
 
-/** Query the supported AVTransport position action on demand; the callback re-arms this while playing. */
-void queryTrackPosition() {
-  if(!getEnableTrackPositionUpdates()) {
-    unschedule('queryTrackPosition')
-    return
+private String armPositionPoll(Integer seconds) {
+  String token = UUID.randomUUID().toString()
+  runIn(seconds, 'queryTrackPosition', [overwrite: true, data: [token: token]])
+  runtimeState[TRACK_POSITION_POLL_TOKEN_KEY] = token
+  return token
+}
+
+@CompileStatic
+private static List<String> positionIdentity(Map transport) {
+  return [transport?.currentUri?.toString(), transport?.trackUri?.toString(), transport?.track?.toString()]
+}
+
+void queryTrackPosition(Map data = [:]) {
+  Map request
+  synchronized(runtimeState) {
+    if(data.token != runtimeState[TRACK_POSITION_POLL_TOKEN_KEY]) { return }
+    runtimeState.remove(TRACK_POSITION_POLL_TOKEN_KEY)
+    if(!getEnableTrackPositionUpdates() ||
+        runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY]?.playbackState != 'PLAYBACK_STATE_PLAYING') { return }
+    Map transport = runtimeState.lastTransportPlaybackSnapshot as Map
+    if(!transport?.trackUri && !transport?.currentUri) { scheduleTrackPositionQuery(); return }
+    request = [requestToken: armPositionPoll(POSITION_WATCHDOG_SECONDS), identity: positionIdentity(transport),
+        sequence: stampParentPayload([:]).sequence]
   }
-  Map snapshot = runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] instanceof Map
-      ? new LinkedHashMap((Map)runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY]) : null
-  if(snapshot?.playbackState?.toString() != 'PLAYBACK_STATE_PLAYING') { return }
-  String host = getLocalUpnpHostForGroupOperation()
-  if(!host) {
-    logDebug('Cannot query track position because the local UPnP host is unavailable')
-    scheduleTrackPositionQuery()
-    return
+  try {
+    String host = getLocalUpnpHostForGroupOperation()
+    if(!host) { finishPositionPoll(request); return }
+    postAsyncHttp('trackPositionSoapCallback', getSoapActionParams(host, AVTransport, 'GetPositionInfo'), request)
+  } catch(Exception e) {
+    finishPositionPoll(request)
+    logWarn("Could not dispatch position poll: ${e.message}")
   }
-  String requestToken = UUID.randomUUID().toString()
-  synchronized(getRuntimeState()) {
-    if(runtimeState[TRACK_POSITION_POLL_IN_FLIGHT_KEY] == true) { return }
-    runtimeState[TRACK_POSITION_POLL_TOKEN_KEY] = requestToken
-    runtimeState[TRACK_POSITION_POLL_IN_FLIGHT_KEY] = true
+}
+
+private void finishPositionPoll(Map request) {
+  synchronized(runtimeState) {
+    if(request?.requestToken && request.requestToken == runtimeState[TRACK_POSITION_POLL_TOKEN_KEY]) {
+      runtimeState.remove(TRACK_POSITION_POLL_TOKEN_KEY)
+      scheduleTrackPositionQuery()
+    }
   }
-  Map params = getSoapActionParams(host, AVTransport, 'GetPositionInfo')
-  postAsyncHttp('trackPositionSoapCallback', params, [
-      requestToken: requestToken,
-      trackUri: snapshot.trackUri?.toString(),
-      itemId: snapshot.itemId?.toString()
-  ])
 }
 
 void trackPositionSoapCallback(AsyncResponse response, Map data = null) {
-  String requestToken = data?.requestToken?.toString()
-  synchronized(getRuntimeState()) {
-    if(!requestToken || runtimeState[TRACK_POSITION_POLL_TOKEN_KEY]?.toString() != requestToken) { return }
-    runtimeState.remove(TRACK_POSITION_POLL_IN_FLIGHT_KEY)
-  }
-  if(!getEnableTrackPositionUpdates()) { return }
-  Map snapshot = runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] instanceof Map
-      ? new LinkedHashMap((Map)runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY]) : null
-  if(snapshot?.playbackState?.toString() != 'PLAYBACK_STATE_PLAYING') { return }
-  String requestedTrackUri = data?.trackUri?.toString()
-  String currentTrackUri = runtimeState.lastTransportPlaybackSnapshot instanceof Map
-      ? ((Map)runtimeState.lastTransportPlaybackSnapshot).trackUri?.toString() : null
-  String normalizedRequestedTrackUri = normalizeAvtUri(requestedTrackUri) ?: requestedTrackUri
-  String normalizedCurrentTrackUri = normalizeAvtUri(currentTrackUri) ?: currentTrackUri
-  if(normalizedRequestedTrackUri && normalizedCurrentTrackUri &&
-      normalizedRequestedTrackUri != normalizedCurrentTrackUri) {
-    logDebug('Dropping stale track-position response after a track URI change')
-    scheduleTrackPositionQuery()
-    return
-  }
-  GPathResult reply = transportSoapReply(response, 'GetPositionInfo')
-  if(reply == null) {
-    logDebug("UPnP GetPositionInfo failed (HTTP ${response?.status}): ${response?.getErrorMessage()}")
-    scheduleTrackPositionQuery()
-    return
-  }
-  Long positionMillis = parseSonosTimeMillis(findDirectXmlChild(reply, 'RelTime')?.text()?.trim())
-  String trackNumber = findDirectXmlChild(reply, 'Track')?.text()?.trim()
-  String trackUri = findDirectXmlChild(reply, 'TrackURI')?.text()?.trim()
-  if(positionMillis == null) {
-    logDebug('UPnP GetPositionInfo returned no valid RelTime position')
-    scheduleTrackPositionQuery()
-    return
-  }
-  String normalizedResponseTrackUri = normalizeAvtUri(trackUri) ?: trackUri
-  if(normalizedRequestedTrackUri && normalizedResponseTrackUri &&
-      normalizedRequestedTrackUri != normalizedResponseTrackUri) {
-    logDebug('Dropping stale track-position response for a different TrackURI')
-    scheduleTrackPositionQuery()
-    return
-  }
-  Long observedAt = now()
-  String positionItemId = snapshot.itemId?.toString() ?: (trackUri ?: (trackNumber ?: data?.itemId?.toString()))
-  observeTransportPlaybackStatus([
-      playbackState: snapshot.playbackState?.toString(),
-      itemId: positionItemId,
-      positionMillis: positionMillis
-  ])
-  setTrackPosition(positionMillis.intdiv(1000L), observedAt)
-  synchronized(getRuntimeState()) {
-    Map latest = runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] instanceof Map
-        ? new LinkedHashMap((Map)runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY]) : [:]
-    latest.positionMillis = positionMillis
-    latest.observedAt = observedAt
-    runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] = latest
-    if(runtimeState.lastTransportPlaybackSnapshot instanceof Map) {
-      Map transport = new LinkedHashMap((Map)runtimeState.lastTransportPlaybackSnapshot)
-      transport.positionMillis = positionMillis
-      transport.observedAt = observedAt
-      runtimeState.lastTransportPlaybackSnapshot = transport
+  if(!data?.requestToken || data.requestToken != runtimeState[TRACK_POSITION_POLL_TOKEN_KEY]) { return }
+  try {
+    GPathResult reply = transportSoapReply(response, 'GetPositionInfo')
+    if(reply == null) { return }
+    Long millis = parseSonosTimeMillis(findDirectXmlChild(reply, 'RelTime')?.text()?.trim())
+    String number = findDirectXmlChild(reply, 'Track')?.text()?.trim()
+    String uri = normalizeAvtUri(findDirectXmlChild(reply, 'TrackURI')?.text()?.trim())
+    if(millis == null) { return }
+    synchronized(runtimeState) {
+      Map transport = runtimeState.lastTransportPlaybackSnapshot as Map
+      if(data.requestToken != runtimeState[TRACK_POSITION_POLL_TOKEN_KEY] || !getEnableTrackPositionUpdates() ||
+          runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY]?.playbackState != 'PLAYBACK_STATE_PLAYING' ||
+          positionIdentity(transport) != data.identity ||
+          (transport.trackUri && uri && transport.trackUri != uri) ||
+          (transport.track && number && transport.track.toString() != number)) { return }
+      Map active = runtimeState[TRANSPORT_ACTIVE_KEY] instanceof Map
+          ? (Map)runtimeState[TRANSPORT_ACTIVE_KEY] : null
+      if(active != null && data.sequence != null && active.avtBoundary != null &&
+          (data.sequence as Long) <= (active.avtBoundary as Long)) { return }
+      observeTransportPlaybackStatus([itemId: uri ?: transport.trackUri ?: number, positionMillis: millis,
+          sequence: data.sequence])
+      runtimeState.lastTransportPlaybackSnapshot = transport + [positionMillis: millis, positionObservedAt: now()]
+      setTrackPosition(millis.intdiv(1000L), now())
     }
+  } finally {
+    finishPositionPoll(data)
   }
-  scheduleTrackPositionQuery()
 }
 
 @CompileStatic
@@ -2536,6 +2528,7 @@ void websocketHealthCheck() {
       logWarn('WebSocket is open but the audioClip subscription is not confirmed; subscribing again.')
       subscribeToAudioClip()
     }
+    repairMissingUpnpSubscriptions()
   } finally {
     if(runtimeState[WS_SHUTDOWN_KEY] != true) { scheduleWebsocketHealthCheck() }
     // Re-arm the state loop if its job was lost (a code save does not stop schedules, but a missed run would).
@@ -2914,11 +2907,12 @@ Object timedParentCall(String method, Closure call) {
 }
 
 /** Stamp a parent-bound payload with this driver load's epoch and the next per-DNI sequence. */
-Map stampParentPayload(Map payload) {
+Map stampParentPayload(Map payload, Long minSequence = 0L) {
   String dni = device?.getDeviceNetworkId()
   Long next
   synchronized(PARENT_SEQUENCE_BY_DNI) {
-    next = (PARENT_SEQUENCE_BY_DNI.get(dni) ?: 0L) + 1L
+    Long candidate = (PARENT_SEQUENCE_BY_DNI.get(dni) ?: 0L) + 1L
+    next = Math.max(candidate, minSequence)
     PARENT_SEQUENCE_BY_DNI.put(dni, next)
   }
   payload.put('epoch', DRIVER_EPOCH)
@@ -3167,8 +3161,13 @@ void executeAnnouncementPlan(Map plan) {
   }
   Map volumeRestore = plan.volumeRestore as Map
   if(volumeRestore != null) {
-    restoreTemporaryAnnouncementVolume(volumeRestore.correlationId?.toString(),
-        volumeRestore.previousVolume as Integer, volumeRestore.announcementVolume as Integer)
+    if(volumeRestore.forceRestore == true) {
+      restoreTemporaryAnnouncementVolume(volumeRestore.correlationId?.toString(),
+          volumeRestore.previousVolume as Integer, volumeRestore.announcementVolume as Integer, true)
+    } else {
+      restoreTemporaryAnnouncementVolume(volumeRestore.correlationId?.toString(),
+          volumeRestore.previousVolume as Integer, volumeRestore.announcementVolume as Integer)
+    }
   }
   Map soap = plan.soap as Map
   if(soap != null) {
@@ -3200,8 +3199,175 @@ void executeAnnouncementPlan(Map plan) {
   }
 }
 
-/** Start an announcement as a coordinator-owned stream when no source is active. */
-void playerPlayGroupAnnouncementStream(String uri, BigDecimal volume, String correlationId) {
+/**
+ * Announcement interruption readiness. A usable snapshot describes the transport:
+ * a URI plus a real state. Position is validated separately: a seekable source
+ * needs a captured position so restoration resumes where the interruption
+ * began, and that capture must not depend on the opt-in position-polling
+ * preference (CR-13).
+ */
+private Boolean announcementSnapshotUsable(Map snapshot) {
+  return snapshot?.transportState == 'NO_MEDIA_PRESENT' ||
+      (snapshot?.transportState == 'STOPPED' && snapshot.containsKey('currentUri')) ||
+      (snapshot?.currentUri && snapshot.transportState in ['PLAYING', 'PAUSED_PLAYBACK'])
+}
+
+@CompileStatic
+private static Boolean isSeekableAnnouncementSource(String uri) {
+  if(uri == null) { return true }
+  return !(uri.startsWith('x-rincon-mp3radio:') || uri.startsWith('x-sonosapi-stream:') ||
+      uri.startsWith('x-sonosapi-radio:'))
+}
+
+/**
+ * A playing or paused seekable source needs a position that was read just now. A cached position is only as
+ * fresh as its last poll (or an earlier pause), so it is trusted for a moment only. Stopped and empty
+ * transports have no position to resume.
+ */
+private Boolean needsPositionCapture(Map snapshot) {
+  if(!(snapshot?.transportState in ['PLAYING', 'PAUSED_PLAYBACK'])) { return false }
+  if(!isSeekableAnnouncementSource(snapshot?.currentUri?.toString())) { return false }
+  Long observedAt = toLongValue(snapshot?.positionObservedAt)
+  Boolean fresh = toLongValue(snapshot?.positionMillis) != null && observedAt != null &&
+      now() - observedAt <= ANNOUNCEMENT_POSITION_FRESH_MILLIS
+  return !fresh
+}
+
+/**
+ * Reserve the stream-transport intent and the pending token for a deferred
+ * announcement start. Recording the intent here means a newer user transport
+ * command between the request and the deferred dispatch invalidates this
+ * announcement instead of being overwritten by it (CR-14). Under the runtime
+ * monitor; only the first deferral may reserve.
+ */
+private String reserveDeferredAnnouncement(Map request, Boolean scheduleRetry = true) {
+  String intentGuid = recordStreamTransportIntent('deferredAnnouncementStream', false)
+  String token = UUID.randomUUID().toString()
+  runtimeState.pendingAnnouncement = token
+  runtimeState.pendingAnnouncementRequest = request + [token: token, intentGuid: intentGuid,
+      positionReady: false, positionAttempts: 0]
+  if(scheduleRetry) {
+    runIn(3, 'retryAnnouncementStart', [overwrite: false, data: [token: token]])
+  }
+  return token
+}
+
+/** One bounded GetPositionInfo capture for a deferred announcement; false when nothing was sent. */
+private Boolean dispatchAnnouncementPositionCapture(String token, Map snapshot, Integer attempt = null) {
+  String host = getLocalUpnpHostForGroupOperation()
+  if(!host) {
+    logDebug("Skipping announcement position capture for ${token}; local UPnP host is unavailable")
+    return false
+  }
+  try {
+    postAsyncHttp('announcementPositionCaptureCallback', getSoapActionParams(host, AVTransport, 'GetPositionInfo'),
+        [token: token, attempt: attempt, identity: positionIdentity(snapshot)])
+    return true
+  } catch(Exception e) {
+    logWarn("Could not dispatch announcement position capture: ${e.message}")
+    return false
+  }
+}
+
+/**
+ * Under the runtime monitor: count a capture attempt, send one bounded GetPositionInfo and arm the 3-second
+ * fallback that retries or gives up. A dispatch that could not be sent still consumes the attempt.
+ */
+private void armAnnouncementPositionCapture(String token, Map snapshot) {
+  Map stored = runtimeState.pendingAnnouncementRequest instanceof Map
+      ? new LinkedHashMap((Map)runtimeState.pendingAnnouncementRequest) : [:]
+  Integer attempt = ((stored.positionAttempts ?: 0) as Integer) + 1
+  stored.positionAttempts = attempt
+  runtimeState.pendingAnnouncementRequest = stored
+  runtimeState.pendingAnnouncement = token
+  dispatchAnnouncementPositionCapture(token, snapshot, attempt)
+  runIn(3, 'retryAnnouncementStart', [overwrite: false, data: [token: token]])
+}
+
+/**
+ * Merge a freshly read position into the transport snapshot and continue the deferred start immediately. The
+ * reply must describe the track the snapshot describes; otherwise it is discarded and the bounded retry decides.
+ * A reply without a usable RelTime (NOT_IMPLEMENTED) marks a source that cannot be positioned: the stale
+ * position is dropped and the interruption may proceed without one.
+ */
+void announcementPositionCaptureCallback(AsyncResponse response, Map data) {
+  GPathResult reply = transportSoapReply(response, 'GetPositionInfo')
+  if(reply == null) { return }
+  String relTime = findDirectXmlChild(reply, 'RelTime')?.text()?.trim()
+  Boolean positionable = relTime && relTime != 'NOT_IMPLEMENTED'
+  Long millis = positionable ? parseSonosTimeMillis(relTime) : null
+  if(positionable && millis == null) { return }
+  String number = findDirectXmlChild(reply, 'Track')?.text()?.trim()
+  String uri = normalizeAvtUri(findDirectXmlChild(reply, 'TrackURI')?.text()?.trim())
+  synchronized(runtimeState) {
+    String token = data?.token?.toString()
+    if(!token || runtimeState.pendingAnnouncement != token) { return }
+    Integer attempt = data?.attempt instanceof Number ? ((Number)data.attempt).intValue() : null
+    Integer currentAttempt = runtimeState.pendingAnnouncementRequest?.positionAttempts instanceof Number
+        ? ((Number)runtimeState.pendingAnnouncementRequest.positionAttempts).intValue() : null
+    if(attempt != null && currentAttempt != null && attempt != currentAttempt) {
+      logDebug("Ignoring stale announcement position capture attempt ${attempt} for ${token} (expected ${currentAttempt})")
+      return
+    }
+    Map transport = runtimeState.lastTransportPlaybackSnapshot instanceof Map
+        ? new LinkedHashMap((Map)runtimeState.lastTransportPlaybackSnapshot) : null
+    if(transport == null || positionIdentity(transport) != data.identity) { return }
+    if((transport.trackUri && uri && transport.trackUri != uri) ||
+        (transport.track && number && transport.track.toString() != number)) {
+      logDebug("Discarding announcement position for ${token}; it describes track ${number} (${uri}), not the captured transport")
+      return
+    }
+    if(millis != null) {
+      transport.positionMillis = millis
+      transport.positionObservedAt = now()
+    } else {
+      transport.remove('positionMillis')
+      transport.remove('positionObservedAt')
+    }
+    runtimeState.lastTransportPlaybackSnapshot = transport
+    Map stored = runtimeState.pendingAnnouncementRequest instanceof Map
+        ? new LinkedHashMap((Map)runtimeState.pendingAnnouncementRequest) : [:]
+    stored.positionReady = true
+    runtimeState.pendingAnnouncementRequest = stored
+    logDebug("Captured announcement restore position for ${token}: ${millis != null ? millis + 'ms' : 'none (source cannot be positioned)'}")
+  }
+  retryAnnouncementStart(data)
+}
+
+void retryAnnouncementStart(Map data) {
+  if(!data.token) { return }
+  Map request = null
+  String cancelledId = null
+  synchronized(runtimeState) {
+    if(runtimeState.pendingAnnouncement != data.token) {
+      Map ids = runtimeState.cancelledGroupAnnouncements instanceof Map
+          ? new LinkedHashMap((Map)runtimeState.cancelledGroupAnnouncements) : null
+      cancelledId = ids?.remove(data.token.toString())
+      if(ids != null) { runtimeState.cancelledGroupAnnouncements = ids }
+    }
+  }
+  if(cancelledId) {
+    logWarn("Skipping announcement ${cancelledId}: superseded-by-newer-transport-intent")
+    publishGroupAnnouncementProgress(cancelledId, 'FAILED')
+    return
+  }
+  synchronized(runtimeState) {
+    if(runtimeState.pendingAnnouncement != data.token) { return }
+    request = runtimeState.pendingAnnouncementRequest instanceof Map
+        ? new LinkedHashMap((Map)runtimeState.pendingAnnouncementRequest) : null
+  }
+  if(request == null) { request = data }
+  request.token = data.token
+  if(request.group == true) {
+    playerPlayGroupAnnouncementStream(request.uri as String, request.volume as BigDecimal, request.id as String,
+        data.token as String, request)
+  } else {
+    componentPlayStreamWithRestoreLocal(request.uri as String, request.duration as Integer, request.volume as BigDecimal,
+        data.token as String, request)
+  }
+}
+
+void playerPlayGroupAnnouncementStream(String uri, BigDecimal volume, String correlationId, String retry = null, Map pending = null) {
   if(!uri || !correlationId) {
     logWarn('Cannot start group announcement stream without a URI and correlation ID')
     return
@@ -3210,36 +3376,91 @@ void playerPlayGroupAnnouncementStream(String uri, BigDecimal volume, String cor
   Integer previousGroupVolume = getGroupVolumeState()
   if(previousGroupVolume == null) { previousGroupVolume = getPlayerVolume() }
   Map captured = null
+  Boolean deferred = false
+  Long startSeq = null
+  String abortReason = null
   synchronized(announcementLock()) {
     Map existingSnapshot = runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] instanceof Map
         ? (Map)runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] : null
     Map previousAnnouncement = runtimeState.groupAnnouncementStream instanceof Map
         ? (Map)runtimeState.groupAnnouncementStream : null
-    Map savedPlayback = existingSnapshot != null && previousAnnouncement != null
+    Boolean reusedExistingSnapshot = existingSnapshot != null && previousAnnouncement != null
+    Map savedPlayback = reusedExistingSnapshot
         ? new LinkedHashMap(existingSnapshot)
         : getLastTransportPlaybackSnapshot()
-    if(savedPlayback != null) {
-      savedPlayback.correlationId = correlationId
-      savedPlayback.captureAt = now()
-      savedPlayback.announcementUri = uri
-      savedPlayback.previousGroupVolume = previousGroupVolume
-      savedPlayback.announcementVolume = targetVolume
-      runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] = savedPlayback
-      captured = new LinkedHashMap(savedPlayback)
+    synchronized(runtimeState) {
+      if(retry && !runtimeState.remove('pendingAnnouncement', retry)) { return }
+      Boolean positionReady = pending?.positionReady == true
+      if(retry && pending?.intentGuid?.toString() &&
+          runtimeState.streamTransportIntentGuid?.toString() != pending.intentGuid.toString()) {
+        runtimeState.remove('pendingAnnouncementRequest')
+        abortReason = 'superseded-by-newer-transport-intent'
+      } else if(retry && savedPlayback == null) {
+        runtimeState.remove('pendingAnnouncementRequest')
+        abortReason = 'no-usable-transport-snapshot'
+      } else if(savedPlayback == null) {
+        reserveDeferredAnnouncement([group: true, uri: uri, volume: volume, id: correlationId])
+        deferred = true
+      } else if(!announcementSnapshotUsable(savedPlayback)) {
+        if(retry) {
+          runtimeState.remove('pendingAnnouncementRequest')
+          abortReason = 'no-usable-transport-snapshot'
+        } else {
+          reserveDeferredAnnouncement([group: true, uri: uri, volume: volume, id: correlationId])
+          deferred = true
+        }
+      } else if(!reusedExistingSnapshot && needsPositionCapture(savedPlayback) && !positionReady) {
+        Integer attempts = (pending?.positionAttempts ?: 0) as Integer
+        if(retry && attempts >= ANNOUNCEMENT_POSITION_MAX_ATTEMPTS) {
+          // Interrupting without a position would restart the track on restore; leave playback alone instead.
+          runtimeState.remove('pendingAnnouncementRequest')
+          abortReason = 'position-capture-failed'
+        } else {
+          String token = retry ?: reserveDeferredAnnouncement([group: true, uri: uri, volume: volume, id: correlationId], false)
+          armAnnouncementPositionCapture(token, savedPlayback)
+          deferred = true
+        }
+      }
+      if(!deferred && abortReason == null) {
+        if(reusedExistingSnapshot && existingSnapshot.previousGroupVolume != null) {
+          previousGroupVolume = existingSnapshot.previousGroupVolume as Integer
+        }
+        savedPlayback.correlationId = correlationId
+        savedPlayback.captureAt = now()
+        savedPlayback.announcementUri = uri
+        savedPlayback.previousGroupVolume = previousGroupVolume
+        savedPlayback.announcementVolume = targetVolume
+        savedPlayback.playModeSequence = currentPlayModeSequence()
+        startSeq = currentTransportIntentSeq()
+        Long startExternalSeq = currentExternalTransportIntentSeq()
+        savedPlayback.startExternalIntentSeq = startExternalSeq
+        runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] = savedPlayback
+        captured = new LinkedHashMap(savedPlayback)
+        runtimeState.remove('announcementPlaybackRestore')
+        runtimeState.remove('pendingAnnouncementRequest')
+        runtimeState.remove('announcementVolumeRestoreVerify')
+        runtimeState.groupAnnouncementStream = [correlationId: correlationId, uri: uri,
+            phase: 'LOADING', activeObserved: false, previousGroupVolume: previousGroupVolume,
+            announcementVolume: targetVolume, startExternalIntentSeq: startExternalSeq]
+      }
     }
-    runtimeState.remove('announcementPlaybackRestore')
-    runtimeState.groupAnnouncementStream = [correlationId: correlationId, uri: uri,
-        phase: 'LOADING', activeObserved: false, previousGroupVolume: previousGroupVolume,
-        announcementVolume: targetVolume]
   }
-  if(captured != null) {
-    logDebug("Captured pre-announcement transport for ${correlationId}: uri=${captured.currentUri}, metadataLength=${captured.currentUriMetaData?.toString()?.length() ?: 0}, trackUri=${captured.trackUri}, track=${captured.track}, positionMillis=${captured.positionMillis}, playMode=${captured.playMode}, transportState=${captured.transportState}, observedAt=${captured.observedAt}")
-  } else {
-    logWarn("No AVTransport snapshot is available to restore after announcement ${correlationId}")
+  if(abortReason != null) {
+    logWarn("Skipping announcement ${correlationId}: ${abortReason}")
+    publishGroupAnnouncementProgress(correlationId, 'FAILED')
+    return
   }
+  if(deferred) { return }
+  logDebug("Captured pre-announcement transport for ${correlationId}: track=${captured.track}, positionMillis=${captured.positionMillis}, transportState=${captured.transportState}")
   logDebug("Starting group announcement stream ${correlationId} on coordinator ${getId()} at volume=${targetVolume}")
+  if(currentTransportIntentSeq() != startSeq) {
+    abortSupersededAnnouncementStart(correlationId, true, false, previousGroupVolume, targetVolume)
+    return
+  }
   componentSetGroupLevelLocal(new BigDecimal(targetVolume))
-  setAVTransportURIAndPlay(uri, null, [groupAnnouncementCorrelationId: correlationId])
+  if(!setAVTransportURIAndPlay(uri, null, [groupAnnouncementCorrelationId: correlationId], startSeq)) {
+    abortSupersededAnnouncementStart(correlationId, true, true, previousGroupVolume, targetVolume)
+  }
 }
 
 /** Restore the coordinator's captured transport after its group announcement. */
@@ -3247,6 +3468,48 @@ void restoreGroupAnnouncementPlayback(String correlationId) {
   Map plan = newAnnouncementPlan()
   synchronized(announcementLock()) { planGroupAnnouncementPlaybackRestore(plan, correlationId) }
   executeAnnouncementPlan(plan)
+}
+
+/**
+ * True when a different source has displaced the announcement on this player.
+ * Sonos has no explicit "external playback" flag, so infer takeover from the
+ * current track identity (the AVT snapshot): the moment the track identity
+ * leaves the announcement stream, someone else owns the transport — even while
+ * the new source is still loading (STOPPED/TRANSITIONING). The transport URI
+ * itself stays the queue during announcements, so the track URI is the
+ * discriminating identity. The pre-announcement source being restored is never
+ * a takeover. An empty identity (transport cleared) is not a takeover; the
+ * attribute-based check is a weaker fallback for actively playing sources only.
+ */
+Boolean isExternalPlaybackActive(String ownedUri, Object original = null) {
+  // The pre-announcement source is identified by both its transport URI and its track URI: a queued source
+  // plays a track whose URI never equals the queue's transport URI.
+  Set<String> originals = new LinkedHashSet<String>()
+  if(original instanceof Map) {
+    [((Map)original).currentUri, ((Map)original).trackUri].each { Object value ->
+      if(value) { originals << value.toString() }
+    }
+  } else if(original) {
+    originals << original.toString()
+  }
+  Map snapshot = getLastTransportPlaybackSnapshot()
+  String trackUri = snapshot?.trackUri?.toString()
+  String currentUri = snapshot?.currentUri?.toString()
+  String identity = trackUri ?: currentUri
+  if(identity) {
+    // A follower's x-rincon: transport carries no playable content of its own.
+    if(identity.startsWith('x-rincon:RINCON_')) { return false }
+    if(ownedUri && identity == ownedUri) { return false }
+    if(originals.contains(identity)) { return false }
+    return true
+  }
+  // The transport was observed and carries no identity (cleared); the published audioSource attribute lags
+  // the transport, so it is consulted only when no transport has been observed at all.
+  if(snapshot != null && (snapshot.containsKey('trackUri') || snapshot.containsKey('currentUri'))) { return false }
+  String playing = runtimeState.playbackState?.toString()
+  if(!(playing in ['PLAYBACK_STATE_PLAYING', 'PLAYBACK_STATE_BUFFERING'])) { return false }
+  String audioSource = device.currentValue('audioSource')?.toString()
+  return audioSource != null && audioSource != 'Not Available' && ownedUri != null && audioSource != ownedUri
 }
 
 void planGroupAnnouncementPlaybackRestore(Map plan, String correlationId) {
@@ -3265,10 +3528,24 @@ void planGroupAnnouncementPlaybackRestore(Map plan, String correlationId) {
   if(runtimeState.announcementPlaybackRestore?.correlationId == correlationId) { return }
   String uri = matchingSnapshot ? snapshot.currentUri?.toString() : null
   String announcementUri = matchingSnapshot ? snapshot.announcementUri?.toString() : announcement?.uri?.toString()
-  String currentSource = device.currentValue('audioSource')?.toString()
-  if(currentSource && announcementUri && currentSource != announcementUri &&
-      runtimeState.playbackState in ['PLAYBACK_STATE_PLAYING', 'PLAYBACK_STATE_BUFFERING']) {
-    planAnnouncementLog(plan, 'info', "Skipping playback and volume restore for ${correlationId}; another source is active".toString())
+  Boolean externalPlayback = isExternalPlaybackActive(announcementUri, matchingSnapshot ? snapshot : null)
+  Boolean externalIntent = !externalPlayback && isAnnouncementSupersededByExternalIntent(
+      matchingSnapshot ? snapshot : (matchingAnnouncement ? announcement : null))
+  if(externalPlayback || externalIntent) {
+    Integer previousGroupVolume = matchingAnnouncement
+        ? (announcement.previousGroupVolume as Integer)
+        : (matchingSnapshot ? snapshot.previousGroupVolume as Integer : null)
+    Integer announcementVolume = matchingAnnouncement
+        ? (announcement.announcementVolume as Integer)
+        : (matchingSnapshot ? snapshot.announcementVolume as Integer : null)
+    if(externalIntent) {
+      planAnnouncementLog(plan, 'info', "Skipping playback restore for ${correlationId}; a newer transport command took over".toString())
+      plan.volumeRestore = [correlationId: correlationId, previousVolume: previousGroupVolume,
+          announcementVolume: announcementVolume,
+          forceRestore: shouldAllowLaggedVolumeRestore(previousGroupVolume, announcementVolume)]
+    } else {
+      planAnnouncementLog(plan, 'info', "Skipping playback and volume restore for ${correlationId}; another source is active".toString())
+    }
     runtimeState.remove(ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY)
     runtimeState.remove('groupAnnouncementStream')
     ((List)plan.progress) << [correlationId: correlationId, phase: 'PLAYBACK_RESTORED',
@@ -3290,21 +3567,83 @@ void planGroupAnnouncementPlaybackRestore(Map plan, String correlationId) {
     ((List)plan.progress) << [correlationId: correlationId, phase: 'PLAYBACK_RESTORED', details: [restored: false]]
     return
   }
-  runtimeState.announcementPlaybackRestore = [correlationId: correlationId, snapshot: snapshot, attempt: 1]
+  runtimeState.announcementPlaybackRestore = [correlationId: correlationId, snapshot: snapshot, attempt: 1,
+      intentSeq: currentTransportIntentSeq()]
   planAnnouncementLog(plan, 'info', "Restoring pre-announcement transport for ${correlationId}: ${uri}".toString())
   planSetAnnouncementRestoreUri(plan, uri, snapshot.currentUriMetaData?.toString(), correlationId)
 }
 
-/** Restore the prior group level only if the announcement's volume is still active. */
-void restoreTemporaryAnnouncementVolume(String correlationId, Integer previousVolume, Integer announcementVolume) {
+/** Restore the prior group level only if the announcement's volume is still active, unless forced after an immediate abort. */
+void restoreTemporaryAnnouncementVolume(String correlationId, Integer previousVolume, Integer announcementVolume,
+    Boolean forceRestore = false) {
   if(!correlationId || previousVolume == null || announcementVolume == null || previousVolume == announcementVolume) { return }
-  Integer currentVolume = getGroupVolumeState()
-  if(currentVolume == null) { currentVolume = getPlayerVolume() }
-  if(currentVolume != announcementVolume) {
-    logDebug("Skipping volume restore for ${correlationId}; volume changed to ${currentVolume} during the announcement")
-    return
+  if(!forceRestore) {
+    Integer currentVolume = getGroupVolumeState()
+    if(currentVolume == null) { currentVolume = getPlayerVolume() }
+    if(currentVolume != announcementVolume) {
+      logDebug("Skipping volume restore for ${correlationId}; volume changed to ${currentVolume} during the announcement")
+      return
+    }
+  }
+  Boolean verifyRestore = false
+  // Volume attributes lag the write, so the guard above cannot stop a second path from restoring again.
+  synchronized(runtimeState) {
+    if(runtimeState.announcementVolumeRestoreSent?.toString() == correlationId) {
+      logDebug("Group volume restore for ${correlationId} was already sent")
+      return
+    }
+    runtimeState.announcementVolumeRestoreSent = correlationId
+    if(forceRestore) {
+      runtimeState.announcementVolumeRestoreVerify = correlationId
+      verifyRestore = true
+    } else {
+      runtimeState.remove('announcementVolumeRestoreVerify')
+    }
   }
   logDebug("Restoring group volume after announcement ${correlationId} to ${previousVolume}")
+  componentSetGroupLevelLocal(new BigDecimal(previousVolume))
+  if(verifyRestore) {
+    runIn(2, 'verifyAnnouncementVolumeRestore', [overwrite: true,
+        data: [correlationId: correlationId, previousVolume: previousVolume, announcementVolume: announcementVolume]])
+  }
+}
+
+/** Clear pending post-abort volume verification when a user volume command or newer announcement takes over. */
+@CompileStatic
+void invalidateAnnouncementVolumeRestoreVerification() {
+  ConcurrentHashMap<String, Object> stateMap = getRuntimeState()
+  synchronized(stateMap) {
+    stateMap.remove('announcementVolumeRestoreVerify')
+  }
+}
+
+/** Retry forced announcement volume restore once after 2s if Sonos rejected the back-to-back SetGroupVolume write (UPnPError 801). */
+void verifyAnnouncementVolumeRestore(Map data = null) {
+  String correlationId = data?.correlationId?.toString()
+  Integer previousVolume = data?.previousVolume instanceof Number
+      ? ((Number)data.previousVolume).intValue() : null
+  Integer announcementVolume = data?.announcementVolume instanceof Number
+      ? ((Number)data.announcementVolume).intValue() : null
+  if(!correlationId || previousVolume == null || announcementVolume == null ||
+      previousVolume == announcementVolume) { return }
+  Boolean shouldCheck = false
+  synchronized(announcementLock()) {
+    synchronized(runtimeState) {
+      if(runtimeState.announcementVolumeRestoreVerify?.toString() == correlationId &&
+          runtimeState.groupAnnouncementStream == null &&
+          runtimeState.directStreamTtsRestore == null &&
+          runtimeState.directStreamTtsVolumeRestore == null &&
+          runtimeState.directStreamTrackVolumeRestore == null) {
+        runtimeState.remove('announcementVolumeRestoreVerify')
+        shouldCheck = true
+      }
+    }
+  }
+  if(!shouldCheck) { return }
+  Integer currentVolume = getGroupVolumeState()
+  if(currentVolume == null) { currentVolume = getPlayerVolume() }
+  if(currentVolume != announcementVolume) { return }
+  logWarn("Retrying lagged group volume restore for ${correlationId}; level remained at ${currentVolume} instead of ${previousVolume}")
   componentSetGroupLevelLocal(new BigDecimal(previousVolume))
 }
 
@@ -3327,9 +3666,7 @@ void retryAnnouncementPlaybackUri(Map data = null) {
       return
     }
     Map snapshot = active.snapshot as Map
-    String source = device.currentValue('audioSource')?.toString()
-    if(source && snapshot.announcementUri && source != snapshot.announcementUri &&
-        runtimeState.playbackState in ['PLAYBACK_STATE_PLAYING', 'PLAYBACK_STATE_BUFFERING']) {
+    if(isExternalPlaybackActive(snapshot.announcementUri?.toString(), snapshot)) {
       planCompleteAnnouncementRestore(plan, correlationId, false, 'external-playback')
     } else {
       planSetAnnouncementRestoreUri(plan, snapshot.currentUri?.toString(),
@@ -3342,6 +3679,12 @@ void retryAnnouncementPlaybackUri(Map data = null) {
 void planAnnouncementRestoreDispatch(Map plan, String correlationId, String stage, String callback, Map params) {
   Map active = getCurrentAnnouncementRestore(correlationId)
   if(active == null) { return }
+  Map snapshot = active.snapshot instanceof Map ? (Map)active.snapshot : null
+  if(announcementRestoreSuperseded(active) || isExternalTakeoverDuringRestore(active, snapshot)) {
+    planAnnouncementLog(plan, 'info', "Stopping playback restore ${correlationId} before ${stage}; external playback or a newer transport command took over".toString())
+    planCompleteAnnouncementRestore(plan, correlationId, false, 'external-playback')
+    return
+  }
   active.stage = stage
   params.timeout = 5
   plan.soap = [callback: callback, params: params,
@@ -3384,6 +3727,7 @@ void announcementPlaybackUriRestored(AsyncResponse response, Map data = null) {
       }
     } else {
       active.remove('status')
+      active.uriRestored = true
       planAdvanceAnnouncementRestore(plan, correlationId, active.snapshot as Map)
     }
   }
@@ -3453,32 +3797,34 @@ void announcementPlaybackSeekRestored(AsyncResponse response, Map data = null) {
 void planAnnouncementRestorePlayMode(Map plan, String correlationId) {
   Map active = getCurrentAnnouncementRestore(correlationId)
   Map snapshot = active?.snapshot instanceof Map ? (Map)active.snapshot : [:]
+  if(announcementRestoreSuperseded(active) || isExternalTakeoverDuringRestore(active, snapshot)) {
+    planAnnouncementLog(plan, 'info', "Stopping playback restore ${correlationId} before play mode; external playback or a newer transport command took over".toString())
+    planCompleteAnnouncementRestore(plan, correlationId, false, 'external-playback')
+    return
+  }
   String playMode = snapshot.playMode?.toString()
   if(!playMode) { planFinishAnnouncementRestore(plan, correlationId, true, null); return }
-  String ip = getLocalUpnpHostForGroupOperation()
-  if(!ip) { planFinishAnnouncementRestore(plan, correlationId, false, 'coordinator-unavailable'); return }
-  Map params = getSoapActionParams(ip, AVTransport, 'SetPlayMode', [NewPlayMode: playMode])
-  planAnnouncementRestoreDispatch(plan, correlationId, 'play-mode', 'announcementPlaybackPlayModeRestored', params)
+  Map<String, Boolean> fields = playModeFieldsForRestore(playMode)
+  if(fields.isEmpty()) { planFinishAnnouncementRestore(plan, correlationId, true, null); return }
+  // The restore writes through the serialized mode lane with the sequence
+  // captured at announcement time, so a newer explicit mode command is never
+  // overwritten by a stale restore (CR-15). Crossfade is not part of the
+  // Sonos play-mode state and stays untouched.
+  Long requestedAt = snapshot.playModeSequence instanceof Number
+      ? ((Number)snapshot.playModeSequence).longValue() : null
+  playerSetPlayModes(fields, requestedAt)
+  planFinishAnnouncementRestore(plan, correlationId, true, 'play-mode-queued')
 }
 
-void announcementPlaybackPlayModeRestored(AsyncResponse response, Map data = null) {
-  Map plan = newAnnouncementPlan()
-  synchronized(announcementLock()) {
-    String correlationId = data?.correlationId?.toString()
-    Map active = getCurrentAnnouncementRestore(correlationId, 'play-mode')
-    if(active == null || active.attempt != data?.attempt) {
-      // A dropped callback never reports PLAYBACK_RESTORED, and the parent group queue has no watchdog for it.
-      logDebug("Ignoring announcement restore callback correlation=${correlationId}, stage=${data?.stage}, callbackAttempt=${data?.attempt}, activeAttempt=${active?.attempt}, restoreActive=${active != null}")
-      return
-    }
-    Boolean success = response?.status == 200 && response.hasError() == false
-    if(!success) {
-      active.stepFailure = active.stepFailure ?: [stage: 'play-mode', status: response?.status, reason: "play-mode-restore-failed-${response?.status}".toString()]
-      planAnnouncementLog(plan, 'warn', "Could not restore play mode for announcement ${correlationId}: status=${response?.status}".toString())
-    }
-    planFinishAnnouncementRestore(plan, correlationId, true, null)
-  }
-  executeAnnouncementPlan(plan)
+@CompileStatic
+private static Map<String, Boolean> playModeFieldsForRestore(String playMode) {
+  Map<String, List<String>> modes = [
+    NORMAL: ['off', 'off', 'off'], REPEAT_ALL: ['off', 'on', 'off'], REPEAT_ONE: ['on', 'off', 'off'],
+    SHUFFLE_NOREPEAT: ['off', 'off', 'on'], SHUFFLE: ['off', 'on', 'on'], SHUFFLE_REPEAT_ONE: ['on', 'off', 'on']
+  ]
+  List<String> values = playMode ? modes[playMode] : null
+  if(values == null) { return [:] }
+  return [repeatOne: values[0] == 'on', repeat: values[1] == 'on', shuffle: values[2] == 'on']
 }
 
 String formatSonosTime(Long positionMillis) {
@@ -3519,6 +3865,13 @@ void announcementPlaybackTransportRestored(AsyncResponse response, Map data = nu
       return
     }
     Boolean success = response?.status == 200 && response.hasError() == false
+    // A reloaded source is STOPPED at its restored position, and Sonos rejects Pause from STOPPED (HTTP 500).
+    // The paused outcome is already in place, so only a rejection of Play is a failed restore.
+    Map restoredSnapshot = active.snapshot instanceof Map ? (Map)active.snapshot : [:]
+    if(!success && response?.status == 500 && restoredSnapshot.transportState?.toString() == 'PAUSED_PLAYBACK') {
+      logDebug("Pause was rejected for ${correlationId}; the restored transport is already not playing")
+      success = true
+    }
     if(!success) { active.status = response?.status }
     planCompleteAnnouncementRestore(plan, correlationId, success,
         success ? null : "transport-resume-failed-${response?.status}".toString())
@@ -5123,13 +5476,14 @@ Map<String, Map> avtSentValues() {
 List<Map> claimChangedAvtEvents(List<Map> outgoing, Long sequence) {
   List<Map> changed = []
   synchronized(runtimeState) {
+    if(sequence <= ((runtimeState.avtFloor ?: -1L) as Long)) { return changed }
     Map<String, Map> sent = avtSentValues()
     outgoing.each { Map event ->
       String name = event?.name?.toString()
       if(!name || !event.containsKey('value')) { return }
       Map last = sent[name]
       if(last != null && (last.sequence as Long) > sequence) { return }
-      if(last != null && last.value == event.value) {
+      if(last != null && last.value == event.value && last.republish != true) {
         // Even an unchanged value is a newer observation. Advance its sequence
         // so an older, delayed notification cannot publish a conflicting value.
         if((last.sequence as Long) < sequence) { sent[name] = [value: event.value, sequence: sequence] }
@@ -5142,28 +5496,35 @@ List<Map> claimChangedAvtEvents(List<Map> outgoing, Long sequence) {
   return changed
 }
 
-/** Forget only AVT values whose parent-side child publication was refused. */
+/** Retry on a natural observation without losing the ordering watermark. */
 void clearAvtSentValues(List<String> names) {
   if(names == null || names.isEmpty()) { return }
   synchronized(runtimeState) {
     Object existing = runtimeState[AVT_SENT_RUNTIME_KEY]
     if(existing instanceof Map) {
       Map<String, Map> sent = (Map<String, Map>)existing
-      names.each { String name -> sent.remove(name) }
+      names.each { String name ->
+        if(sent[name] != null) { sent[name].republish = true }
+      }
     }
   }
 }
 
 void sendAvtToParent(List<Map> events, Map matchKeys, Boolean rematch = false, Map observedStamp = null) {
   if(parent == null) { return }
+  Map stamp = observedStamp ?: stampParentPayload([:])
+  Long seq = (stamp.sequence as Long) ?: 0L
   List<Map> outgoing = events != null ? new ArrayList<Map>(events) : []
   Map newKeys = matchKeys != null ? new LinkedHashMap(matchKeys) : [:]
   Map<String, String> allMatchKeys = null
+  Long requiredMatchSeq = 0L
+  Boolean staleMatchOrder = false
   if(!newKeys.isEmpty()) {
     Map<String, String> merged = [:]
     Long readAt = 0L
     Long wroteAt = 0L
     synchronized(runtimeState) {
+      newKeys = orderedAvtFields('match', newKeys, seq)
       merged = runtimeState.avtMatchKeys instanceof Map
           ? new LinkedHashMap<String, String>((Map<String, String>)runtimeState.avtMatchKeys) : [:]
       readAt = now()
@@ -5171,6 +5532,12 @@ void sendAvtToParent(List<Map> events, Map matchKeys, Boolean rematch = false, M
       runtimeState.avtMatchKeys = merged
       wroteAt = now()
       allMatchKeys = new LinkedHashMap<String, String>(merged)
+      if(!newKeys.isEmpty()) {
+        Long priorMatchSeq = (runtimeState.latestMatchSeq ?: -1L) as Long
+        staleMatchOrder = priorMatchSeq > seq
+        if(staleMatchOrder) { requiredMatchSeq = priorMatchSeq + 1L }
+        runtimeState.latestMatchSeq = Math.max(priorMatchSeq, seq)
+      }
     }
     logDiagnostic("avtMatchKeys merged under runtime lock added=${newKeys.keySet()}, stored=${merged.keySet()}, readAt=${readAt}, wroteAt=${wroteAt}")
   } else if(rematch) {
@@ -5180,20 +5547,35 @@ void sendAvtToParent(List<Map> events, Map matchKeys, Boolean rematch = false, M
       }
     }
   }
+  List<Map> deferredMatchEvents = null
   if((!newKeys.isEmpty() || rematch) && allMatchKeys != null) {
     // A rematch follows a finished catalog browse, so it never starts another one.
     if(!rematch) { ensureFavoritesAndPlaylistsLoaded() }
-    outgoing.addAll(buildFavoriteMatchEvents(allMatchKeys))
+    List<Map> matchEvents = buildFavoriteMatchEvents(allMatchKeys)
+    if(staleMatchOrder) {
+      deferredMatchEvents = matchEvents
+    } else {
+      outgoing.addAll(matchEvents)
+    }
   }
-  if(outgoing.isEmpty()) { return }
-  Map stamp = observedStamp ?: stampParentPayload([:])
-  // Sonos repeats unchanged state in every NOTIFY; resending it only makes the app publish events that change nothing.
-  outgoing = claimChangedAvtEvents(outgoing, (stamp.sequence as Long) ?: 0L)
-  if(outgoing.isEmpty()) {
-    logDebug('AVT notification changed nothing; nothing sent to the parent')
-    return
+  if(!outgoing.isEmpty()) {
+    // Sonos repeats unchanged state in every NOTIFY; resending it only makes the app publish events that change nothing.
+    outgoing = claimChangedAvtEvents(outgoing, seq)
+    if(!outgoing.isEmpty()) {
+      postAvtToParent(outgoing, stamp)
+    } else {
+      logDebug('AVT notification changed nothing; nothing sent to the parent')
+    }
   }
-  postAvtToParent(outgoing, stamp)
+  if(deferredMatchEvents != null && !deferredMatchEvents.isEmpty()) {
+    // Disjoint match keys merged across an older out-of-order notification describe the combined state now,
+    // so stamp the resulting match events after the newest prior match to pass driver and parent sequence gates.
+    Map matchStamp = stampParentPayload([:], requiredMatchSeq)
+    List<Map> changedMatches = claimChangedAvtEvents(deferredMatchEvents, (matchStamp.sequence as Long) ?: 0L)
+    if(!changedMatches.isEmpty()) {
+      postAvtToParent(changedMatches, matchStamp)
+    }
+  }
 }
 
 void postAvtToParent(List<Map> outgoing, Map stamp) {
@@ -5201,7 +5583,7 @@ void postAvtToParent(List<Map> outgoing, Map stamp) {
     timedParentCall('putAvtEvents') { parent.putAvtEvents(device.getDeviceNetworkId(), outgoing, stamp.epoch, stamp.sequence) }
   } catch(Exception e) {
     // The parent may not have the claimed values, so the next notification sends the full set.
-    synchronized(runtimeState) { runtimeState.remove(AVT_SENT_RUNTIME_KEY) }
+    clearAvtSentValues(outgoing.collect { Map event -> event.name.toString() })
     logWarn("Could not send AVT events to parent: ${e.message}")
   }
 }
@@ -5559,6 +5941,20 @@ Map<String, Object> buildTransportSnapshotDelta(Map<String, String> attrs, Map<S
 }
 
 /** Merge a coordinator's AVT delta into the transient transport snapshot and return the merged copy. */
+// Per-DNI runtime monitor held by callers. LastChange is a delta: an older
+// report may still be the newest observation of a different field.
+private Map orderedAvtFields(String kind, Map delta, Long sequence) {
+  if(sequence <= ((runtimeState.avtFloor ?: -1L) as Long)) { return [:] }
+  Map marks = runtimeState.avtFieldMarks as Map
+  if(marks == null) { marks = [:]; runtimeState.avtFieldMarks = marks }
+  return delta.findAll { Object key, Object value ->
+    String field = "${kind}:${key}".toString()
+    if(marks[field] != null && (marks[field] as Long) >= sequence) { return false }
+    marks[field] = sequence
+    return true
+  }
+}
+
 Map<String, Object> recordTransportPlaybackSnapshot(Map<String, Object> delta) {
   Map<String, Object> merged = [:]
   Long readAt = 0L
@@ -5568,7 +5964,23 @@ Map<String, Object> recordTransportPlaybackSnapshot(Map<String, Object> delta) {
         ? new LinkedHashMap<String, Object>((Map<String, Object>)runtimeState.lastTransportPlaybackSnapshot) : [:]
     if(!delta.isEmpty()) {
       readAt = now()
+      List<String> previous = positionIdentity(merged)
+      // A new transport URI without its own track URI must not keep the old source's track identity.
+      if(delta.containsKey('currentUri') && !delta.containsKey('trackUri') &&
+          delta.currentUri?.toString() != merged.currentUri?.toString()) {
+        merged.remove('trackUri')
+      }
       merged.putAll(delta)
+      if(previous != positionIdentity(merged)) {
+        merged.remove('positionMillis')
+        merged.remove('positionObservedAt')
+        Map status = new LinkedHashMap((Map)(runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] ?: [:]))
+        status.remove('positionMillis')
+        status.remove('itemId')
+        runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] = status
+        cancelPositionPoll()
+        if(getEnableTrackPositionUpdates()) { setTrackPosition(0L, 0L) }
+      }
       merged.observedAt = now()
       runtimeState.lastTransportPlaybackSnapshot = merged
       wroteAt = now()
@@ -5580,13 +5992,12 @@ Map<String, Object> recordTransportPlaybackSnapshot(Map<String, Object> delta) {
   return new LinkedHashMap<String, Object>(merged)
 }
 
-/** The coordinator's last recorded transport (null if none), with the freshest playback position overlaid. */
+/** Position belongs to this exact transport, never to an independent status sample. */
 Map<String, Object> getLastTransportPlaybackSnapshot() {
-  if(!(runtimeState.lastTransportPlaybackSnapshot instanceof Map)) { return null }
-  Map<String, Object> snapshot = new LinkedHashMap<String, Object>((Map<String, Object>)runtimeState.lastTransportPlaybackSnapshot)
-  Map position = runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] instanceof Map ? (Map)runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] : null
-  if(position?.positionMillis != null) { snapshot.positionMillis = position.positionMillis }
-  return snapshot
+  synchronized(runtimeState) {
+    return runtimeState.lastTransportPlaybackSnapshot instanceof Map ?
+        new LinkedHashMap<String, Object>((Map<String, Object>)runtimeState.lastTransportPlaybackSnapshot) : null
+  }
 }
 
 /** Parse the GRC fields present in this event; absent values remain absent so partial updates are safe. */
@@ -5659,30 +6070,57 @@ void handleAvtNotification(String xmlBody, Map observedStamp = null) {
   Map stamp = observedStamp ?: stampParentPayload([:])
   Map<String, Object> avt = parseAvt(xmlBody)
   if(avt == null) { return }
+  Long seq = stamp.sequence as Long
+  synchronized(runtimeState) {
+    if(seq <= ((runtimeState.avtFloor ?: -1L) as Long)) { return }
+    Long latest = (runtimeState.latestAvt ?: -1L) as Long
+    if(avt.kind == 'follower' && seq < latest) { return }
+    runtimeState.latestAvt = Math.max(latest, seq)
+    if(avt.kind == 'follower') {
+      runtimeState.avtFloor = seq
+      runtimeState.remove('avtMatchKeys')
+      runtimeState.remove('latestMatchSeq')
+      runtimeState.remove('avtFieldMarks')
+      runtimeState.remove('lastTransportPlaybackSnapshot')
+      runtimeState.remove(AVT_SENT_RUNTIME_KEY)
+      runtimeState.remove(TRANSPORT_STATUS_SNAPSHOT_KEY)
+      runtimeState.remove('observedModes')
+      runtimeState.remove('modeWrites')
+      runtimeState.remove('favoriteLoadRequestId')
+      runtimeState.remove('playlistLoadRequestId')
+      stashCancelledGroupAnnouncement(runtimeState.pendingAnnouncementRequest instanceof Map
+          ? (Map)runtimeState.pendingAnnouncementRequest : null)
+      cancelPositionPoll()
+    } else {
+      Map delta = orderedAvtFields('transport', (Map)avt.transport, seq)
+      if(!delta.isEmpty()) {
+        Map snapshot = recordTransportPlaybackSnapshot(delta)
+        if(delta.keySet().any { Object key -> key in ['currentUri', 'trackUri', 'currentUriClass'] }) {
+          observeUpnpPlaybackSource(snapshot)
+        }
+        if(delta.playMode) { observePlayMode(delta.playMode.toString()) }
+        String stateValue = delta.transportState?.toString()
+        String playbackState = stateValue == 'PLAYING' ? 'PLAYBACK_STATE_PLAYING' :
+            (stateValue == 'PAUSED_PLAYBACK' ? 'PLAYBACK_STATE_PAUSED' :
+            (stateValue in ['STOPPED', 'NO_MEDIA_PRESENT'] ? 'PLAYBACK_STATE_IDLE' :
+            (stateValue == 'TRANSITIONING' ? 'PLAYBACK_STATE_BUFFERING' : null)))
+        if(playbackState) { observeTransportPlaybackStatus([playbackState: playbackState, sequence: seq]) }
+        if(playbackState || delta.keySet().any { Object key -> key in ['currentUri', 'trackUri', 'track'] }) {
+          scheduleTrackPositionQuery()
+        }
+      }
+    }
+  }
   Map<String, String> alarmRunning = avt.alarmRunning instanceof Map ? (Map<String, String>)avt.alarmRunning : [:]
   if(!alarmRunning.isEmpty()) {
     // The app maps this to the matching alarm switch.
     sendUpnpEventsToParent([service: 'AlarmRunning', sourceDni: device.getDeviceNetworkId()?.toString(),
-        values: new LinkedHashMap<String, String>(alarmRunning)])
+        values: new LinkedHashMap<String, String>(alarmRunning)], stamp)
   }
   if(avt.kind == 'follower') {
     // A follower's own transport describes its stream from the coordinator, not playable content.
-    runtimeState.remove('avtMatchKeys')
-    runtimeState.remove('lastTransportPlaybackSnapshot')
-    synchronized(runtimeState) { runtimeState.remove(AVT_SENT_RUNTIME_KEY) }
     requestCoordinatorEventsFromParent(avt.coordinatorRincon.toString())
     return
-  }
-  Map<String, Object> transportSnapshot = recordTransportPlaybackSnapshot((Map<String, Object>)avt.transport)
-  observeUpnpPlaybackSource(transportSnapshot)
-  String transportState = transportSnapshot.transportState?.toString()
-  String playbackState = transportState == 'PLAYING' ? 'PLAYBACK_STATE_PLAYING' :
-      (transportState == 'PAUSED_PLAYBACK' ? 'PLAYBACK_STATE_PAUSED' :
-      (transportState == 'STOPPED' || transportState == 'NO_MEDIA_PRESENT' ? 'PLAYBACK_STATE_IDLE' :
-      (transportState == 'TRANSITIONING' ? 'PLAYBACK_STATE_BUFFERING' : null)))
-  if(playbackState) {
-    observeTransportPlaybackStatus([playbackState: playbackState])
-    scheduleTrackPositionQuery()
   }
   sendAvtToParent((List<Map>)avt.events, (Map)avt.matchKeys, false, stamp)
 }
@@ -6154,20 +6592,22 @@ Boolean isPlausibleXmlPayload(String payload) {
   return normalized != '' && normalized.startsWith('<')
 }
 
-Boolean processZoneGroupTopologyMessages(String xmlString, LinkedHashSet oldGroupedRincons) {
+Boolean processZoneGroupTopologyMessages(String xmlString, LinkedHashSet oldGroupedRincons, Long requestedAt = null) {
   if(!isPlausibleXmlPayload(xmlString)) { return false }
   Map<String, Object> payload = zgtParse(xmlString)
   if(payload == null) { return false }
   payload.put('requested', true)
+  if(requestedAt != null) { payload.put('requestedAt', requestedAt) }
   sendZgtToParent(payload)
   return true
 }
 
-Boolean processZoneGroupTopologySnapshot(Map topology, LinkedHashSet<String> oldGroupedRincons) {
+Boolean processZoneGroupTopologySnapshot(Map topology, LinkedHashSet<String> oldGroupedRincons, Long requestedAt = null) {
   if(topology == null || !(topology.groups instanceof List)) { return false }
   Map<String, Object> payload = zgtPayloadFromGroups((List<Map>)topology.groups)
   if(payload == null) { return false }
   payload.put('requested', true)
+  if(requestedAt != null) { payload.put('requestedAt', requestedAt) }
   sendZgtToParent(payload)
   return true
 }
@@ -6390,24 +6830,20 @@ void enqueueUpnpRequest(String operation, String method, String resub, String si
     // Coalesce identical outcomes only. For unsubscribe, service identity is not
     // sufficient: an orphan SID and this player's current SID are distinct work.
     List<Map> sameServicePending = (entry.queue as List<Map>).findAll { Map queued -> queued.sidKey == sidKey }
-    List<Map> existingSameService = new ArrayList<Map>(sameServicePending)
-    if(active != null && active.sidKey == sidKey) { existingSameService.add(active) }
-    Boolean duplicate = false
-    if(operation == 'unsubscribe') {
-      duplicate = existingSameService.any { Map queued ->
-        queued.operation == operation && queued.sidKey == sidKey && queued.capturedSid == request.capturedSid
-      }
-    } else {
-      Map lastSameService = sameServicePending ? sameServicePending.last() : null
-      duplicate = lastSameService != null
-        ? lastSameService.operation == operation
-        : (active != null && active.operation == operation && active.sidKey == sidKey)
+    Map last = sameServicePending ? sameServicePending.last() : (active?.sidKey == sidKey ? active : null)
+    Boolean duplicate = last?.operation == operation &&
+        (operation != 'unsubscribe' || (last.capturedSid == request.capturedSid && last.orphan == request.orphan))
+    if(!duplicate) {
+      (entry.queue as List<Map>).add(request)
+      added = true
+      if(operation == 'subscribe' || operation == 'renew') { clearUpnpRecoveryNeeded(sidKey) }
     }
-    if(!duplicate) { (entry.queue as List<Map>).add(request); added = true }
     pendingDepth = (entry.queue as List<Map>).size()
     activeGuid = entry.active?.guid as String
     queueGeneration = entry.generation as Long
     if(operation == 'unsubscribe' && orphanSid == null) {
+      clearUpnpRecoveryNeeded(sidKey)
+      setUpnpRetryPending(sidKey, false)
       if(resub) { removeResub(resub) }
       removeResub(subscribeMethod)
       switch(sidKey) {
@@ -6650,7 +7086,9 @@ void completeUpnpCurrent(Map entry, Map request, Map response, String error) {
   Boolean completed = false
   Boolean startupSuccess = false
   Boolean retryScheduled = false
+  Boolean reportZgtLoss = false
   String staleOwnerSid = null
+  String sidKey = request.sidKey as String
   synchronized(entry.lock) {
     if(entry.active?.guid != request.guid || request.phase == 'complete' || request.phase == 'expired') { return }
     request.phase = 'complete'
@@ -6662,26 +7100,33 @@ void completeUpnpCurrent(Map entry, Map request, Map response, String error) {
     String sidValue = headers['sid']
     if(request.operation == 'unsubscribe') {
       Boolean sidRemoved = false
-      if((status == 200 || status == 412) && getSid(request.sidKey as String) == request.sid) {
-        deleteSid(request.sidKey as String)
+      if((status == 200 || status == 412) && getSid(sidKey) == request.sid) {
+        deleteSid(sidKey)
         sidRemoved = true
       }
-      logTrace("UPnP unsubscribe outcome guid=${request.guid} sidKey=${request.sidKey} status=${status ?: 'none'} sidRemoved=${sidRemoved}")
+      clearUpnpRecoveryNeeded(sidKey)
+      setUpnpRetryPending(sidKey, false)
+      logTrace("UPnP unsubscribe outcome guid=${request.guid} sidKey=${sidKey} status=${status ?: 'none'} sidRemoved=${sidRemoved}")
     } else if(status == 200 && (sidValue || request.operation == 'renew') &&
-        ZGT_OWNED_SID_KEYS.contains(request.sidKey as String) && !isCatalogRefreshOwner()) {
+        ZGT_OWNED_SID_KEYS.contains(sidKey) && !isCatalogRefreshOwner()) {
       // Ownership was lost while this request was in flight: do not install the lease or schedule renewals.
       // A granted SID is released once the queue lock is dropped.
       staleOwnerSid = sidValue
-      logDebug("Discarding UPnP ${request.operation} response guid=${request.guid} sidKey=${request.sidKey}; this player is no longer the elected subscriber")
+      clearUpnpRecoveryNeeded(sidKey)
+      setUpnpRetryPending(sidKey, false)
+      logDebug("Discarding UPnP ${request.operation} response guid=${request.guid} sidKey=${sidKey}; this player is no longer the elected subscriber")
     } else if(status == 200 && (sidValue || request.operation == 'renew')) {
-      if(getSid(request.sidKey as String) == request.expectedCurrentSid) {
+      clearUpnpRecoveryNeeded(sidKey)
+      setUpnpRetryPending(sidKey, false)
+      clearUpnpUnsupportedService(sidKey)
+      if(getSid(sidKey) == request.expectedCurrentSid) {
         Long timeout = parseGrantedTimeout(headers['timeout'])
-        if(sidValue) { updateSid(request.sidKey as String, [SID: sidValue], timeout) }
-        else { updateSid(request.sidKey as String, [SID: request.sid], timeout) }
-        clearPendingSubscribeToken(request.sidKey as String)
-        mirrorSubscriptionToDeviceData(request.sidKey as String)
-        logTrace("UPnP SID accepted guid=${request.guid} sidKey=${request.sidKey} sidPresent=${sidValue != null} grantedTimeoutSeconds=${timeout} resubscribe=${request.resub ?: 'none'}")
-        if(request.sidKey == 'zgt') {
+        if(sidValue) { updateSid(sidKey, [SID: sidValue], timeout) }
+        else { updateSid(sidKey, [SID: request.sid], timeout) }
+        clearPendingSubscribeToken(sidKey)
+        mirrorSubscriptionToDeviceData(sidKey)
+        logTrace("UPnP SID accepted guid=${request.guid} sidKey=${sidKey} sidPresent=${sidValue != null} grantedTimeoutSeconds=${timeout} resubscribe=${request.resub ?: 'none'}")
+        if(sidKey == 'zgt') {
           logDebug("ZGT subscription ${request.operation} accepted with SID, device data zgtSub updated")
         }
         removeResub(request.subscribeMethod as String)
@@ -6690,34 +7135,49 @@ void completeUpnpCurrent(Map entry, Map request, Map response, String error) {
         clearSubscriptionRetryAttempts(request.resub as String)
         startupSuccess = request.operation == 'subscribe'
       } else {
-        logDebug("Ignoring UPnP SID update guid=${request.guid} sidKey=${request.sidKey}; current SID ownership changed before response")
+        logDebug("Ignoring UPnP SID update guid=${request.guid} sidKey=${sidKey}; current SID ownership changed before response")
       }
     } else if(status == 412 && request.operation != 'unsubscribe') {
-      if(request.expectedCurrentSid && getSid(request.sidKey as String) == request.expectedCurrentSid) {
-        deleteSid(request.sidKey as String)
+      if(request.expectedCurrentSid && getSid(sidKey) == request.expectedCurrentSid) {
+        deleteSid(sidKey)
         // The 412 invalidated this SID at Sonos and the local owner was just
         // cleared. The retry is a fresh SUBSCRIBE whose expected owner is now
         // null; retaining the rejected SID here would cause its replacement
         // response to be mistaken for a stale ownership change.
         request.expectedCurrentSid = null
       }
-      logDebug("UPnP renewal rejected with 412 guid=${request.guid} sidKey=${request.sidKey} hadSid=${request.sid != null}; scheduling fresh subscribe after ${UPNP_RETRY_BASE_DELAY_SECONDS}s")
+      logDebug("UPnP renewal rejected with 412 guid=${request.guid} sidKey=${sidKey} hadSid=${request.sid != null}; scheduling fresh subscribe after ${UPNP_RETRY_BASE_DELAY_SECONDS}s")
       retryScheduled = scheduleUpnpRetry(request, UPNP_RETRY_BASE_DELAY_SECONDS)
+      setUpnpRetryPending(sidKey, retryScheduled)
+      if(!retryScheduled) {
+        markUpnpServiceNeedsRecovery(sidKey)
+        if(sidKey == 'zgt' && isCatalogRefreshOwner()) { reportZgtLoss = true }
+      }
     } else if(status != null && status >= 400 && status < 500 && !(status in [408, 425, 429])) {
-      logWarn("UPnP ${request.operation} rejected for ${request.sidKey} with HTTP ${status}; not retrying this permanent client error (allow=${headers['allow'] ?: 'unspecified'})")
+      markUpnpServiceUnsupported(sidKey)
+      setUpnpRetryPending(sidKey, false)
+      clearUpnpRecoveryNeeded(sidKey)
+      if(sidKey == 'zgt' && isCatalogRefreshOwner()) { reportZgtLoss = true }
+      logWarn("UPnP ${request.operation} rejected for ${sidKey} with HTTP ${status}; not retrying this permanent client error (allow=${headers['allow'] ?: 'unspecified'})")
     } else {
       logDebug("UPnP response requires retry guid=${request.guid} operation=${request.operation} status=${status ?: 'none'} error=${error ?: 'none'}")
       retryScheduled = scheduleUpnpRetry(request)
-      if(request.sidKey == 'zgt' && request.attempts >= UPNP_REQUEST_MAX_ATTEMPTS) {
-        logWarn("ZGT subscription ${request.operation} exhausted retries (status=${status ?: 'none'}, error=${error ?: 'none'})")
+      setUpnpRetryPending(sidKey, retryScheduled)
+      if(!retryScheduled) {
+        markUpnpServiceNeedsRecovery(sidKey)
+        if(sidKey == 'zgt') {
+          logWarn("ZGT subscription ${request.operation} exhausted retries (status=${status ?: 'none'}, error=${error ?: 'none'})")
+          if(isCatalogRefreshOwner()) { reportZgtLoss = true }
+        }
       }
     }
     socket = detachOwnedUpnpSocketLocked(entry, request)
   }
   if(completed) {
     closeDetachedUpnpSocket(socket, request)
-    if(staleOwnerSid) { unsubscribeOrphanedSid(request.sidKey as String, staleOwnerSid) }
+    if(staleOwnerSid) { unsubscribeOrphanedSid(sidKey, staleOwnerSid) }
     completeStartupSubscription(request, startupSuccess, !retryScheduled)
+    if(reportZgtLoss) { sendParentAppRequest('reportZgtSubscriptionLost') }
     if(response?.status != 200) { reportSubscriptionEndpointFailure(request, "HTTP ${response?.status} ${error ?: ''}") }
     Boolean released = false
     synchronized(entry.lock) {
@@ -6776,7 +7236,6 @@ Boolean scheduleUpnpRetry(Map request, Integer delayOverride = null) {
   retryRequest.remove('deadlineAt')
   scheduleUpnpRetryCallback(request, retryRequest, delayOverride)
   return true
-  return true
 }
 void scheduleUpnpRetryCallback(Map request, Map retryRequest, Integer delayOverride = null) {
   Integer exponent = Math.max(0, Math.min(4, ((request.attempts as Integer) - 1)))
@@ -6817,6 +7276,7 @@ void retryUpnpRequest(Map data) {
       logDebug("Ignoring stale UPnP retry after lifecycle change guid=${retry.guid}")
       return
     }
+    setUpnpRetryPending(retry.sidKey as String, false)
     if(ZGT_OWNED_SID_KEYS.contains(retry.sidKey as String) && retry.operation != 'unsubscribe' && !isCatalogRefreshOwner()) {
       logDebug("Ignoring UPnP ${retry.operation} retry for ${retry.sidKey}; this player is not the elected subscriber")
       return
@@ -6849,6 +7309,7 @@ void upnpSubscriptionWatchdog(Map data) {
   Map request = null
   Object socket = null
   Boolean retryScheduled = false
+  Boolean reportZgtLoss = false
   synchronized(entry.lock) {
     request = entry.active as Map
     if(request == null || request.guid != guid || request.phase == 'complete' || request.phase == 'expired') {
@@ -6859,9 +7320,18 @@ void upnpSubscriptionWatchdog(Map data) {
     logDebug("UPnP watchdog expired guid=${guid} operation=${request.operation} sidKey=${request.sidKey} attempt=${request.attempts} generation=${request.lifecycleGeneration}")
     socket = detachOwnedUpnpSocketLocked(entry, request)
     if((request.attempts as Integer) < UPNP_REQUEST_MAX_ATTEMPTS) { retryScheduled = scheduleUpnpRetry(request) }
+    if(request.operation != 'unsubscribe') {
+      String sidKey = request.sidKey as String
+      setUpnpRetryPending(sidKey, retryScheduled)
+      if(!retryScheduled) {
+        markUpnpServiceNeedsRecovery(sidKey)
+        if(sidKey == 'zgt' && isCatalogRefreshOwner()) { reportZgtLoss = true }
+      }
+    }
   }
   closeDetachedUpnpSocket(socket, request)
   if(!retryScheduled) { completeStartupSubscription(request, false, true) }
+  if(reportZgtLoss) { sendParentAppRequest('reportZgtSubscriptionLost') }
   reportSubscriptionEndpointFailure(request, 'timeout')
   synchronized(entry.lock) {
     if(entry.active?.guid == guid && request.phase == 'expired') { entry.active = null }
@@ -6925,6 +7395,9 @@ void invalidateUpnpRequestsForDevice() {
     unschedule('retryUpnpHtControl')
     unschedule('retryContentDirectorySubscription')
     unschedule('retryUpnpAlarmClock')
+    unschedule('repairMissingUpnpSubscriptions')
+    getUpnpRetryPending().clear()
+    getUpnpRecoveryNeeded().clear()
     active = entry.active as Map
     if(active != null) {
       active.phase = 'expired'
@@ -6958,6 +7431,8 @@ void retireUpnpRequestsForDevice() {
     unschedule('retryUpnpHtControl')
     unschedule('retryContentDirectorySubscription')
     unschedule('retryUpnpAlarmClock')
+    unschedule('repairMissingUpnpSubscriptions')
+    getUpnpRetryPending().clear()
     active = entry.active as Map
     if(active != null) { active.phase = 'expired'; socket = detachOwnedUpnpSocketLocked(entry, active) }
     (entry.queue as List<Map>).clear()
@@ -6966,6 +7441,108 @@ void retireUpnpRequestsForDevice() {
   synchronized(entry.lock) {
     if(active != null && entry.active?.guid == active.guid) { entry.active = null }
   }
+}
+
+ConcurrentHashMap<String, Boolean> getUpnpStateFlagMap(String runtimeKey) {
+  return (ConcurrentHashMap<String, Boolean>)runtimeState.computeIfAbsent(runtimeKey) {
+    String key -> new ConcurrentHashMap<String, Boolean>()
+  }
+}
+
+ConcurrentHashMap<String, Boolean> getUpnpRecoveryNeeded() {
+  return getUpnpStateFlagMap(UPNP_RECOVERY_NEEDED_RUNTIME_KEY)
+}
+
+ConcurrentHashMap<String, Boolean> getUpnpRetryPending() {
+  return getUpnpStateFlagMap(UPNP_RETRY_PENDING_RUNTIME_KEY)
+}
+
+ConcurrentHashMap<String, Boolean> getUpnpUnsupportedServices() {
+  return getUpnpStateFlagMap(UPNP_UNSUPPORTED_RUNTIME_KEY)
+}
+
+void markUpnpServiceNeedsRecovery(String sidKey) {
+  if(!sidKey) { return }
+  getUpnpRecoveryNeeded().put(sidKey, Boolean.TRUE)
+  // Clear expiry so any held SID fails subValid() and recovery issues a fresh SUBSCRIBE.
+  clearSubscriptionExpiry(sidKey)
+}
+
+void clearUpnpRecoveryNeeded(String sidKey) {
+  if(sidKey) { getUpnpRecoveryNeeded().remove(sidKey) }
+}
+
+void setUpnpRetryPending(String sidKey, Boolean pending) {
+  if(!sidKey) { return }
+  if(pending == true) { getUpnpRetryPending().put(sidKey, Boolean.TRUE) }
+  else { getUpnpRetryPending().remove(sidKey) }
+}
+
+void markUpnpServiceUnsupported(String sidKey) {
+  if(sidKey) { getUpnpUnsupportedServices().put(sidKey, Boolean.TRUE) }
+}
+
+void clearUpnpUnsupportedService(String sidKey) {
+  if(sidKey) { getUpnpUnsupportedServices().remove(sidKey) }
+}
+
+List<String> expectedUpnpSidKeys() {
+  List<String> expected = ['avTransport', 'renderingControl', 'groupRenderingControl']
+  if(hasHTPlaybackCapability()) { expected.add('htControl') }
+  if(isCatalogRefreshOwner()) {
+    expected.addAll(['zgt', 'alarmClock', CONTENT_DIRECTORY_SUBSCRIPTION_KEY])
+  }
+  return expected
+}
+
+Boolean hasUpnpWorkForSidKey(String sidKey) {
+  Map entry = getUpnpRequestQueue()
+  if(entry == null || !sidKey) { return false }
+  synchronized(entry.lock) {
+    if((entry.active as Map)?.sidKey == sidKey) { return true }
+    return (entry.queue as List<Map>).any { Map queued -> queued.sidKey == sidKey }
+  }
+}
+
+List<String> recoverableUpnpSidKeys() {
+  ConcurrentHashMap<String, Boolean> recovery = getUpnpRecoveryNeeded()
+  ConcurrentHashMap<String, Boolean> retryPending = getUpnpRetryPending()
+  ConcurrentHashMap<String, Boolean> unsupported = getUpnpUnsupportedServices()
+  List<String> needed = []
+  expectedUpnpSidKeys().each { String sidKey ->
+    if(unsupported.get(sidKey) == Boolean.TRUE) { return }
+    if(retryPending.get(sidKey) == Boolean.TRUE) { return }
+    if(hasUpnpWorkForSidKey(sidKey)) { return }
+    if(recovery.get(sidKey) == Boolean.TRUE || (hasSid(sidKey) && !subValid(sidKey))) {
+      needed.add(sidKey)
+    }
+  }
+  return needed
+}
+
+void subscribeToUpnpSidKey(String sidKey) {
+  switch(sidKey) {
+    case 'avTransport': subscribeToAVTransport(); break
+    case 'renderingControl': subscribeToMrRcEvents(); break
+    case 'groupRenderingControl': subscribeToMrGrcEvents(); break
+    case 'htControl': subscribeToHtControlEvents(); break
+    case 'zgt': subscribeToZgtEvents(); break
+    case 'alarmClock': subscribeToAlarmClockEvents(); break
+    case CONTENT_DIRECTORY_SUBSCRIPTION_KEY: subscribeToContentDirectory(); break
+    default: break
+  }
+}
+
+/** Recover UPnP subscriptions whose retry schedule exhausted or whose held lease expired without an active retry. */
+void repairMissingUpnpSubscriptions() {
+  if(runtimeState[WS_SHUTDOWN_KEY] == true || !playerSetUpThisLoad() ||
+      !isWebsocketConnected() || runtimeState[ZGT_OFFLINE_REPORTED_RUNTIME_KEY] == true) {
+    return
+  }
+  List<String> toRepair = recoverableUpnpSidKeys()
+  if(toRepair.isEmpty()) { return }
+  logInfo("Recovering ${toRepair.size()} UPnP subscription(s): ${toRepair.join(', ')}")
+  toRepair.each { String sidKey -> subscribeToUpnpSidKey(sidKey) }
 }
 
 // Retained legacy schedule/callback names. Old HubAction responses carry no GUID
@@ -7793,44 +8370,6 @@ void setCurrentTrackDuration(String currentTrackDuration){
 }
 String getCurrentTrackDuration() { return this.device.currentValue('currentTrackDuration') }
 
-/** Publish whole elapsed seconds and the Unix-millisecond sample time for meaningful playback changes. */
-void setTrackPositionFromPlaybackStatus(Map eventData, String playbackState, Long observedAt) {
-  if(!(eventData instanceof Map)) { return }
-  Map previous = runtimeState[TRACK_POSITION_SNAPSHOT_KEY] instanceof Map
-      ? (Map)runtimeState[TRACK_POSITION_SNAPSHOT_KEY] : null
-  Long positionMillis = toLongValue(eventData.positionMillis)
-  String itemId = eventData.itemId?.toString()
-  Map snapshot = [playbackState: playbackState, itemId: itemId,
-      positionMillis: positionMillis, observedAt: observedAt]
-  runtimeState[TRACK_POSITION_SNAPSHOT_KEY] = snapshot
-
-  Boolean trackChanged = previous != null && itemId != null && itemId != previous.itemId?.toString()
-  Boolean stateChanged = previous == null || playbackState != previous.playbackState?.toString()
-  Boolean positionDiscontinuity = false
-  Long previousPositionMillis = toLongValue(previous?.positionMillis)
-  Long previousObservedAt = toLongValue(previous?.observedAt)
-  if(previous != null && positionMillis != null && previousPositionMillis != null &&
-      itemId != null && itemId == previous.itemId?.toString() && !stateChanged) {
-    if(playbackState == 'PLAYBACK_STATE_PLAYING' && previousObservedAt != null) {
-      Long elapsedMillis = Math.max(0L, observedAt - previousObservedAt)
-      Long expectedPositionMillis = previousPositionMillis + elapsedMillis
-      positionDiscontinuity = Math.abs(positionMillis - expectedPositionMillis) > TRACK_POSITION_SEEK_TOLERANCE_MILLIS
-    } else if(playbackState == 'PLAYBACK_STATE_PAUSED') {
-      positionDiscontinuity = Math.abs(positionMillis - previousPositionMillis) > TRACK_POSITION_SEEK_TOLERANCE_MILLIS
-    }
-  }
-
-  Boolean terminalState = playbackState in ['PLAYBACK_STATE_IDLE', 'PLAYBACK_STATE_STOPPED']
-  Boolean shouldPublish = stateChanged || trackChanged || positionDiscontinuity
-  if(!shouldPublish) { return }
-  if(positionMillis == null && !terminalState) {
-    logDebug("Ignoring track position update without positionMillis for state=${playbackState}")
-    return
-  }
-  Long positionSeconds = positionMillis != null ? positionMillis.intdiv(1000L) : 0L
-  setTrackPosition(positionSeconds, observedAt)
-}
-
 void setTrackPosition(Long positionSeconds, Long updatedAt) {
   if(positionSeconds == null || updatedAt == null) { return }
   if(getEnableTrackPositionUpdates()) {
@@ -8297,6 +8836,12 @@ void webSocketStatus(String message) {
     runtimeState.remove(WS_RETRY_SCHEDULED_KEY)
     runtimeState.wsRetryCount = 0 // Reset retry counter on successful connection
     setWebSocketStatus('open')
+    if(playerSetUpThisLoad()) {
+      if(runtimeState.remove(ZGT_OFFLINE_REPORTED_RUNTIME_KEY) != null) { reevaluateZgtElection() }
+      if(!recoverableUpnpSidKeys().isEmpty()) {
+        runIn(2, 'repairMissingUpnpSubscriptions', [overwrite: true])
+      }
+    }
   }
   else if(text == 'status: closing') {
     if(isExpectedWebSocketClose()) {
@@ -8441,7 +8986,7 @@ Boolean isExpectedWebSocketClose() {
 void shutdownWebSocket() {
   synchronized(getRuntimeState()) { runtimeState[WS_SHUTDOWN_KEY] = true }
   ['websocketHealthCheck', 'retryWebSocketConnection', 'websocketConnectWatchdog',
-   'renewWebsocketConnection'].each { String job -> unschedule(job) }
+   'renewWebsocketConnection', 'repairMissingUpnpSubscriptions'].each { String job -> unschedule(job) }
   try { wsClose() }
   catch(Exception e) { logDebug("Could not close WebSocket during shutdown: ${e.message}") }
 }
@@ -8553,7 +9098,8 @@ void getPlaybackStatus() {
   Map active = runtimeState[TRANSPORT_ACTIVE_KEY] instanceof Map
       ? (Map)runtimeState[TRANSPORT_ACTIVE_KEY] : null
   postAsyncHttp('transportStatusSoapCallback', params,
-      [endpointHost: getDeviceIp(), transportCommandId: active?.statusQueryPending == true ? active.id : null])
+      [endpointHost: getDeviceIp(), transportCommandId: active?.statusQueryPending == true ? active.id : null,
+       sequence: stampParentPayload([:]).sequence])
 }
 
 void transportStatusSoapCallback(AsyncResponse response, Map data = null) {
@@ -8568,6 +9114,8 @@ void transportStatusSoapCallback(AsyncResponse response, Map data = null) {
     Map active = runtimeState[TRANSPORT_ACTIVE_KEY] instanceof Map
         ? (Map)runtimeState[TRANSPORT_ACTIVE_KEY] : null
     if(commandId && (active == null || active.id?.toString() != commandId)) { return }
+    if(data?.sequence != null && (data.sequence <= (runtimeState.avtFloor ?: -1L) ||
+        data.sequence <= (runtimeState.avtFieldMarks?.get('transport:transportState') ?: -1L))) { return }
     if(response?.status != 200 || response.hasError()) {
       logWarn("UPnP playback-status query failed (HTTP ${response?.status}): ${response?.getErrorMessage()}")
       if(active != null && (!commandId || active.id?.toString() == commandId)) {
@@ -8582,9 +9130,12 @@ void transportStatusSoapCallback(AsyncResponse response, Map data = null) {
       String playbackState = transportState == 'PLAYING' ? 'PLAYBACK_STATE_PLAYING' :
           (transportState == 'PAUSED_PLAYBACK' ? 'PLAYBACK_STATE_PAUSED' :
           (transportState == 'STOPPED' ? 'PLAYBACK_STATE_IDLE' : 'PLAYBACK_STATE_BUFFERING'))
-      runtimeState.playbackState = transportState
+      runtimeState.playbackState = playbackState
       runtimeState.playbackStateObservedAt = now()
-      observeTransportPlaybackStatus([playbackState: playbackState])
+      if(data?.sequence != null) {
+        recordTransportPlaybackSnapshot(orderedAvtFields('transport', [transportState: transportState], data.sequence as Long))
+      }
+      observeTransportPlaybackStatus([playbackState: playbackState, sequence: data?.sequence])
       scheduleTrackPositionQuery()
     } catch(Exception e) {
       logWarn("Could not parse UPnP playback-status response: ${e.message}")
@@ -8606,10 +9157,10 @@ void transportStatusSoapCallback(AsyncResponse response, Map data = null) {
 // =============================================================================
 // Websocket Commands
 // =============================================================================
-void enqueueTransportCommand(String command) {
+void enqueueTransportCommand(String command, Boolean announcementAutoPlay = false) {
   synchronized(getRuntimeState()) {
     if(!(command in ['play', 'pause', 'stop', 'skipToNextTrack', 'skipToPreviousTrack'])) { return }
-    String intentGuid = recordStreamTransportIntent(command)
+    String intentGuid = recordStreamTransportIntent(command, !announcementAutoPlay)
     List<Map> queued = runtimeState[TRANSPORT_QUEUE_KEY] instanceof List
         ? new ArrayList<Map>((List<Map>)runtimeState[TRANSPORT_QUEUE_KEY])
         : new ArrayList<Map>()
@@ -8709,6 +9260,7 @@ void sendTransportCommandAttempt(Map active) {
     active.statusQueryPending = false
     active.rejected = false
     active.sentAt = now()
+    active.avtBoundary = stampParentPayload([:]).sequence
     logDebug("Sending UPnP transport command ${commandName} as ${action}, attempt ${active.attempts} (${active.id})")
     try {
       postSonosSoapAsync('transportCommandSoapCallback', params,
@@ -8739,9 +9291,14 @@ void transportCommandSoapCallback(AsyncResponse response, Map data = null) {
       transportCommandSoapAcknowledged(commandId, "UPnP ${data?.action}")
       return
     }
+    Integer responseStatus = response?.status as Integer
+    Boolean definiteRejection = responseStatus != null && responseStatus >= 400 &&
+        responseStatus < 500 && !(responseStatus in [408, 425, 429])
     active.lastFailureReason = successStatus ? "UPnP ${data?.action} returned an invalid SOAP reply" :
-        "UPnP ${data?.action} failed (HTTP ${response?.status}): ${response?.getErrorMessage()}"
-    active.rejected = !successStatus
+        "UPnP ${data?.action} failed (HTTP ${responseStatus}): ${response?.getErrorMessage()}"
+    // A skip may have taken effect even when its response failed. Only retry when a
+    // permanent client-error status proves the speaker rejected the request.
+    active.rejected = definiteRejection
     logWarn("Transport command ${data?.command} (${commandId}) failed: ${active.lastFailureReason}")
     retryUnconfirmedTransportCommand([commandId: commandId])
   }
@@ -8808,17 +9365,26 @@ void retryUnconfirmedTransportCommand(Map data = [:]) {
 void observeTransportPlaybackStatus(Map eventData) {
   synchronized(getRuntimeState()) {
     if(!(eventData instanceof Map)) { return }
+    Map active = runtimeState[TRANSPORT_ACTIVE_KEY] instanceof Map
+        ? (Map)runtimeState[TRANSPORT_ACTIVE_KEY] : null
+    if(active != null && eventData.sequence != null && active.avtBoundary != null &&
+        (eventData.sequence as Long) <= (active.avtBoundary as Long) && !eventData.containsKey('playbackState')) {
+      return
+    }
     Map snapshot = runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] instanceof Map
         ? new LinkedHashMap((Map)runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY]) : [:]
-    if(eventData.containsKey('playbackState')) { snapshot.playbackState = eventData.playbackState?.toString() }
+    if(eventData.containsKey('playbackState')) {
+      snapshot.playbackState = eventData.playbackState?.toString()
+      runtimeState.playbackState = eventData.playbackState?.toString()
+    }
     if(eventData.containsKey('itemId')) { snapshot.itemId = eventData.itemId?.toString() }
     if(eventData.containsKey('positionMillis')) { snapshot.positionMillis = eventData.positionMillis }
     snapshot.observedAt = now()
     runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] = snapshot
-    Map active = runtimeState[TRANSPORT_ACTIVE_KEY] instanceof Map
-        ? (Map)runtimeState[TRANSPORT_ACTIVE_KEY] : null
     if(active == null) { return }
     String command = active.command as String
+    if(eventData.sequence != null && active.avtBoundary != null && (eventData.sequence as Long) <= (active.avtBoundary as Long)) { return }
+    if(!eventData.containsKey('playbackState') && !(command in ['skipToNextTrack', 'skipToPreviousTrack'])) { return }
     String playbackState = snapshot.playbackState as String
     if(command == 'play' && playbackState == 'PLAYBACK_STATE_BUFFERING') {
       active.statusQueryPending = false
@@ -8951,32 +9517,99 @@ private Map<String, Boolean> resolvePlayModeOrdering(Map<String, Boolean> playMo
   return effective
 }
 
-@CompileStatic
+// Called under the per-player runtime monitor. An authoritative AVT observation
+// supersedes the optimistic SOAP result, including when it beats the callback.
+private void observePlayMode(String mode) {
+  List<Map> events = buildPlayModeEvents(mode)
+  if(!events) { return }
+  runtimeState.observedModes = [repeatOne: events[0].value == 'on',
+      repeat: events[1].value == 'on', shuffle: events[2].value == 'on']
+  Map lane = runtimeState.modeWrites?.combined as Map
+  if(lane != null) {
+    lane.remove('accepted')
+    if(lane.active) { lane.active.observed = true }
+  }
+}
+
+// Crossfade is a separate SOAP action. Each action has at most one request
+// outstanding and one coalesced delta; neither can overwrite the other's job.
 void playerSetPlayModes(Map playModes, Long requestedAt = null) {
   if(!(playModes instanceof Map) || playModes.isEmpty()) { return }
-  playModes = resolvePlayModeOrdering((Map<String, Boolean>)playModes, requestedAt)
-  if(playModes.isEmpty()) {
-    logDebug('Dropping deferred play-mode write; a newer play-mode command superseded it')
-    return
+  synchronized(runtimeState) {
+    Map fields = resolvePlayModeOrdering((Map<String, Boolean>)playModes, requestedAt)
+    if(fields.containsKey('crossfade')) {
+      queueModeWrite('crossfade', [crossfade: fields.remove('crossfade')])
+    }
+    if(fields) { queueModeWrite('combined', fields) }
   }
+}
+
+private void queueModeWrite(String kind, Map fields) {
+  if(runtimeState.modeWrites == null) { runtimeState.modeWrites = [:] }
+  Map lanes = runtimeState.modeWrites as Map
+  if(lanes[kind] == null) { lanes[kind] = [pending: [:]] }
+  Map lane = lanes[kind] as Map
+  lane.pending.putAll(fields)
+  if(!lane.active) { dispatchModeWrite(kind, lane) }
+}
+
+private void dispatchModeWrite(String kind, Map lane) {
   String host = getLocalUpnpHostForGroupOperation()
+  Map fields = lane.pending as Map
+  lane.pending = [:]
   if(!host) { logWarn('Cannot set Sonos play modes: local UPnP host is unavailable'); return }
-  Boolean repeat = playModes.containsKey('repeat') ? playModes.repeat as Boolean : getCurrentRepeatAllMode() == 'on'
-  Boolean repeatOne = playModes.containsKey('repeatOne') ? playModes.repeatOne as Boolean : getCurrentRepeatOneMode() == 'on'
-  Boolean shuffle = playModes.containsKey('shuffle') ? playModes.shuffle as Boolean : getCurrentShuffleMode() == 'on'
-  String newPlayMode = shuffle ? (repeatOne ? 'SHUFFLE_REPEAT_ONE' : (repeat ? 'SHUFFLE' : 'SHUFFLE_NOREPEAT')) :
-      (repeatOne ? 'REPEAT_ONE' : (repeat ? 'REPEAT_ALL' : 'NORMAL'))
-  Map params = getSoapActionParams(host, AVTransport, 'SetPlayMode', [NewPlayMode: newPlayMode])
-  postSonosSoapAsync('localControlCallback', params)
-  if(playModes.containsKey('crossfade')) {
-    Map crossfadeParams = getSoapActionParams(host, AVTransport, 'SetCrossfadeMode',
-        [CrossfadeMode: (playModes.crossfade as Boolean) ? 1 : 0])
-    postSonosSoapAsync('localControlCallback', crossfadeParams)
+  Map target = fields
+  Map params
+  if(kind == 'crossfade') {
+    params = getSoapActionParams(host, AVTransport, 'SetCrossfadeMode', [CrossfadeMode: fields.crossfade ? 1 : 0])
+  } else {
+    Map base = lane.accepted?.target ?: runtimeState.observedModes ?:
+        [repeat: getCurrentRepeatAllMode() == 'on', repeatOne: getCurrentRepeatOneMode() == 'on',
+         shuffle: getCurrentShuffleMode() == 'on']
+    target = base + fields
+    String mode = target.shuffle ? (target.repeatOne ? 'SHUFFLE_REPEAT_ONE' : (target.repeat ? 'SHUFFLE' : 'SHUFFLE_NOREPEAT')) :
+        (target.repeatOne ? 'REPEAT_ONE' : (target.repeat ? 'REPEAT_ALL' : 'NORMAL'))
+    params = getSoapActionParams(host, AVTransport, 'SetPlayMode', [NewPlayMode: mode])
+  }
+  Map data = [kind: kind, token: UUID.randomUUID().toString()]
+  lane.active = [token: data.token, target: target]
+  try {
+    runIn(10, 'expireModeWrite', [overwrite: false, data: data])
+    postSonosSoapAsync('modeWriteCallback', params, data)
+  } catch(Exception e) {
+    lane.remove('active')
+    logWarn("Could not dispatch ${kind} mode: ${e.message}")
+  }
+}
+
+void modeWriteCallback(AsyncResponse response, Map data) {
+  synchronized(runtimeState) {
+    Map lane = runtimeState.modeWrites?.get(data.kind) as Map
+    if(!data.token || lane?.active?.token != data.token) { return }
+    Map active = lane.remove('active') as Map
+    if(data.kind == 'combined' && !active.observed && response?.status == 200 && !response.hasError()) {
+      lane.accepted = active
+    }
+    if(lane.pending) { dispatchModeWrite(data.kind.toString(), lane) }
+  }
+  if(response != null) { localControlCallback(response, data) }
+}
+
+void expireModeWrite(Map data) {
+  synchronized(runtimeState) {
+    Map lane = runtimeState.modeWrites?.get(data.kind) as Map
+    if(!data.token || lane == null) { return }
+    if(lane.accepted?.token == data.token) { lane.remove('accepted') }
+    if(lane.active?.token != data.token) { return }
+    lane.remove('active')
+    logWarn("Timed out waiting for ${data.kind} mode write")
+    if(lane.pending) { dispatchModeWrite(data.kind.toString(), lane) }
   }
 }
 
 @CompileStatic
 void playerSetPlayerVolume(Integer volume) {
+  invalidateAnnouncementVolumeRestoreVerification()
   String host = getLocalUpnpHost()
   if(!host) { logWarn('Cannot set player volume: local UPnP host is unavailable'); return }
   Map params = getSoapActionParams(host, RenderingControl, 'SetVolume', [DesiredVolume: volume])
@@ -8993,6 +9626,7 @@ void playerSetPlayerMute(Boolean muted) {
 
 @CompileStatic
 void playerSetPlayerRelativeVolume(Integer volumeDelta) {
+  invalidateAnnouncementVolumeRestoreVerification()
   String host = getLocalUpnpHost()
   if(!host) { logWarn('Cannot adjust player volume: local UPnP host is unavailable'); return }
   Map params = getSoapActionParams(host, RenderingControl, 'SetRelativeVolume', [Adjustment: volumeDelta])
@@ -9001,6 +9635,7 @@ void playerSetPlayerRelativeVolume(Integer volumeDelta) {
 
 @CompileStatic
 void playerSetGroupVolume(Integer volume) {
+  invalidateAnnouncementVolumeRestoreVerification()
   componentSetGroupLevelLocal(new BigDecimal(volume))
 }
 
@@ -9570,6 +10205,9 @@ void loadFavoriteOverUpnp(Map request) {
         EnqueuedURIMetaData: metadata, DesiredFirstTrackNumberEnqueued: 0,
         EnqueueAsNext: action == 'INSERT_NEXT'])
   }
+  if(action == 'REPLACE' || request.playOnCompletion == true) {
+    recordStreamTransportIntent(action == 'REPLACE' ? 'loadFavorite' : 'loadFavoriteAppend')
+  }
   String requestId = UUID.randomUUID().toString()
   runtimeState.favoriteLoadRequestId = requestId
   logDebug("Loading Sonos favorite ${favoriteId} (${favorite.name ?: 'unnamed'}) through UPnP; action=${action}, queueLoad=${queueLoad}")
@@ -9613,6 +10251,11 @@ void mediaQueueLoadSoapCallback(AsyncResponse response, Map data = null) {
   String kind = data?.kind?.toString()
   String requestKey = kind == 'playlist' ? 'playlistLoadRequestId' : 'favoriteLoadRequestId'
   if(!kind || data?.requestId?.toString() != runtimeState[requestKey]?.toString()) { return }
+  if(isGroupedAndNotCoordinator()) {
+    runtimeState.remove(requestKey)
+    logDebug("Aborting queued ${kind} load step after becoming a group follower")
+    return
+  }
   String stage = data.stage?.toString()
   if(response?.status != 200 || response.hasError()) {
     runtimeState.remove(requestKey)
@@ -9655,6 +10298,10 @@ void failMediaQueueLoad(Map data, String message) {
 void favoriteLoadSoapCallback(AsyncResponse response, Map data = null) {
   if(data?.requestId?.toString() != runtimeState.favoriteLoadRequestId?.toString()) { return }
   runtimeState.remove('favoriteLoadRequestId')
+  if(isGroupedAndNotCoordinator()) {
+    logDebug("Ignoring UPnP favorite load completion for ${data?.favoriteId} after becoming a group follower")
+    return
+  }
   if(response?.status != 200 || response.hasError()) {
     logWarn("UPnP load of favorite ${data?.favoriteId} failed (${describeSoapFailure(response)})")
     return
@@ -9734,6 +10381,9 @@ void loadPlaylistOverUpnp(Map request) {
         EnqueuedURIMetaData: metadata, DesiredFirstTrackNumberEnqueued: 0,
         EnqueueAsNext: action == 'INSERT_NEXT'])
   }
+  if(action == 'REPLACE' || request.playOnCompletion == true) {
+    recordStreamTransportIntent(action == 'REPLACE' ? 'loadPlaylist' : 'loadPlaylistAppend')
+  }
   String requestId = UUID.randomUUID().toString()
   runtimeState.playlistLoadRequestId = requestId
   Map data = [requestId: requestId,
@@ -9750,6 +10400,10 @@ void loadPlaylistOverUpnp(Map request) {
 void playlistLoadSoapCallback(AsyncResponse response, Map data = null) {
   if(data?.requestId?.toString() != runtimeState.playlistLoadRequestId?.toString()) { return }
   runtimeState.remove('playlistLoadRequestId')
+  if(isGroupedAndNotCoordinator()) {
+    logDebug("Ignoring UPnP playlist load completion for ${data?.playlistId} after becoming a group follower")
+    return
+  }
   if(response?.status != 200 || response.hasError()) {
     reportPlaylistLoadError(data?.playlistId?.toString(), 'UPNP_LOAD_FAILED',
         "UPnP load failed (${describeSoapFailure(response)})")
@@ -9810,13 +10464,13 @@ void playerLoadAudioClip(String uri = null, BigDecimal volume = null, Integer du
     chimeBeforeTTS: chimeBeforeTTS == true, origin: 'player-tts'])
 }
 
-@CompileStatic
 void playerGetGroupsFull() {
   String host = getLocalUpnpHostForGroupOperation()
   if(!host) { logWarn('Cannot query Sonos groups: local UPnP host is unavailable'); return }
   Map params = getSoapActionParams(host, ZoneGroupTopology, 'GetZoneGroupState')
+  Long requestedAt = now()
   logDebug('Querying Sonos group topology through ZoneGroupTopology.GetZoneGroupState')
-  postAsyncHttp('zoneGroupTopologySoapCallback', params)
+  postAsyncHttp('zoneGroupTopologySoapCallback', params, [requestedAt: requestedAt])
 }
 
 void zoneGroupTopologySoapCallback(AsyncResponse response, Map data = null) {
@@ -9838,7 +10492,8 @@ void zoneGroupTopologySoapCallback(AsyncResponse response, Map data = null) {
       logWarn('Could not parse groups from UPnP ZoneGroupState response')
       return
     }
-    processZoneGroupTopologyMessages(propertyset, new LinkedHashSet<String>())
+    Long requestedAt = data?.requestedAt instanceof Number ? ((Number)data.requestedAt).longValue() : null
+    processZoneGroupTopologyMessages(propertyset, new LinkedHashSet<String>(), requestedAt)
     List<Map> groups = (List<Map>)topology.groups
     List<Map> ledgerGroups = groups.collect { Map group ->
       List<Map> members = group.members instanceof List ? (List<Map>)group.members : []
@@ -10157,9 +10812,7 @@ void restoreDirectStreamTtsVolume(Map data = null) {
   Map active = runtimeState.directStreamTtsVolumeRestore instanceof Map
       ? (Map)runtimeState.directStreamTtsVolumeRestore : null
   if(!correlationId || active?.correlationId?.toString() != correlationId) { return }
-  String currentSource = device.currentValue('audioSource')?.toString()
-  if(currentSource && currentSource != active.streamUri?.toString() &&
-      runtimeState.playbackState in ['PLAYBACK_STATE_PLAYING', 'PLAYBACK_STATE_BUFFERING']) {
+  if(isExternalPlaybackActive(active.streamUri?.toString())) {
     logDebug("Skipping direct TTS volume restore ${correlationId}; another source is active")
     runtimeState.remove('directStreamTtsVolumeRestore')
     return
@@ -10174,9 +10827,7 @@ void scheduleDirectStreamTrackVolumeRestore(Map data = null) {
   Map active = runtimeState.directStreamTrackVolumeRestore instanceof Map
       ? (Map)runtimeState.directStreamTrackVolumeRestore : null
   if(!correlationId || active?.correlationId?.toString() != correlationId) { return }
-  String currentSource = device.currentValue('audioSource')?.toString()
-  if(currentSource && currentSource != active.streamUri?.toString() &&
-      runtimeState.playbackState in ['PLAYBACK_STATE_PLAYING', 'PLAYBACK_STATE_BUFFERING']) {
+  if(isExternalPlaybackActive(active.streamUri?.toString())) {
     logDebug("Skipping high priority track volume restore ${correlationId}; another source is active")
     runtimeState.remove('directStreamTrackVolumeRestore')
     return
@@ -10206,9 +10857,7 @@ void restoreDirectStreamTrackVolume(Map data = null) {
   Map active = runtimeState.directStreamTrackVolumeRestore instanceof Map
       ? (Map)runtimeState.directStreamTrackVolumeRestore : null
   if(!correlationId || active?.correlationId?.toString() != correlationId) { return }
-  String currentSource = device.currentValue('audioSource')?.toString()
-  if(currentSource && currentSource != active.streamUri?.toString() &&
-      runtimeState.playbackState in ['PLAYBACK_STATE_PLAYING', 'PLAYBACK_STATE_BUFFERING']) {
+  if(isExternalPlaybackActive(active.streamUri?.toString())) {
     logDebug("Skipping high priority track volume restore ${correlationId}; another source is active")
     runtimeState.remove('directStreamTrackVolumeRestore')
     return
@@ -10228,34 +10877,93 @@ void componentPlayTextWithRestoreLocal(String text, BigDecimal volume = null, St
   componentPlayStreamWithRestoreLocal(streamUrl, duration, volume)
 }
 
-void componentPlayStreamWithRestoreLocal(String streamUrl, Integer duration, BigDecimal volume = null) {
+void componentPlayStreamWithRestoreLocal(String streamUrl, Integer duration, BigDecimal volume = null, String retry = null, Map pending = null) {
   if(!streamUrl) { logWarn('TTS did not return a stream URI'); return }
   String correlationId = UUID.randomUUID().toString()
   Integer previousGroupVolume = getGroupVolumeState()
   if(previousGroupVolume == null) { previousGroupVolume = getPlayerVolume() }
   volume = resolveExplicitVolumeSentinel(volume)
   Integer announcementVolume = volume as Integer
-  Boolean hasSnapshot = false
+  Boolean deferred = false
+  Long startSeq = null
+  String abortReason = null
   synchronized(announcementLock()) {
-    Map snapshot = getLastTransportPlaybackSnapshot()
-    runtimeState.remove('announcementPlaybackRestore')
-    if(snapshot != null) {
-      hasSnapshot = true
-      snapshot.correlationId = correlationId
-      snapshot.announcementUri = streamUrl
-      snapshot.previousGroupVolume = previousGroupVolume
-      snapshot.announcementVolume = announcementVolume
-      runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] = snapshot
+    Map existingSnapshot = runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] instanceof Map
+        ? (Map)runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] : null
+    Map previousDirect = runtimeState.directStreamTtsRestore instanceof Map
+        ? (Map)runtimeState.directStreamTtsRestore : null
+    Boolean reusedExistingSnapshot = existingSnapshot != null && previousDirect != null
+    Map snapshot = reusedExistingSnapshot
+        ? new LinkedHashMap(existingSnapshot)
+        : getLastTransportPlaybackSnapshot()
+    synchronized(runtimeState) {
+      if(retry && !runtimeState.remove('pendingAnnouncement', retry)) { return }
+      Boolean positionReady = pending?.positionReady == true
+      if(retry && pending?.intentGuid?.toString() &&
+          runtimeState.streamTransportIntentGuid?.toString() != pending.intentGuid.toString()) {
+        runtimeState.remove('pendingAnnouncementRequest')
+        abortReason = 'superseded-by-newer-transport-intent'
+      } else if(retry && snapshot == null) {
+        runtimeState.remove('pendingAnnouncementRequest')
+        abortReason = 'no-usable-transport-snapshot'
+      } else if(snapshot == null) {
+        reserveDeferredAnnouncement([uri: streamUrl, duration: duration, volume: volume])
+        deferred = true
+      } else if(!announcementSnapshotUsable(snapshot)) {
+        if(retry) {
+          runtimeState.remove('pendingAnnouncementRequest')
+          abortReason = 'no-usable-transport-snapshot'
+        } else {
+          reserveDeferredAnnouncement([uri: streamUrl, duration: duration, volume: volume])
+          deferred = true
+        }
+      } else if(!reusedExistingSnapshot && needsPositionCapture(snapshot) && !positionReady) {
+        Integer attempts = (pending?.positionAttempts ?: 0) as Integer
+        if(retry && attempts >= ANNOUNCEMENT_POSITION_MAX_ATTEMPTS) {
+          runtimeState.remove('pendingAnnouncementRequest')
+          abortReason = 'position-capture-failed'
+        } else {
+          String token = retry ?: reserveDeferredAnnouncement([uri: streamUrl, duration: duration, volume: volume], false)
+          armAnnouncementPositionCapture(token, snapshot)
+          deferred = true
+        }
+      }
+      if(!deferred && abortReason == null) {
+        if(reusedExistingSnapshot && existingSnapshot.previousGroupVolume != null) {
+          previousGroupVolume = existingSnapshot.previousGroupVolume as Integer
+        }
+        runtimeState.remove('announcementPlaybackRestore')
+        runtimeState.remove('pendingAnnouncementRequest')
+        runtimeState.remove('announcementVolumeRestoreVerify')
+        snapshot.correlationId = correlationId
+        snapshot.announcementUri = streamUrl
+        snapshot.previousGroupVolume = previousGroupVolume
+        snapshot.announcementVolume = announcementVolume
+        snapshot.playModeSequence = currentPlayModeSequence()
+        startSeq = currentTransportIntentSeq()
+        Long startExternalSeq = currentExternalTransportIntentSeq()
+        snapshot.startExternalIntentSeq = startExternalSeq
+        runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] = snapshot
+        runtimeState.directStreamTtsRestore = [correlationId: correlationId, streamUri: streamUrl,
+          duration: duration, previousGroupVolume: previousGroupVolume,
+          announcementVolume: announcementVolume, startExternalIntentSeq: startExternalSeq]
+      }
     }
-    runtimeState.directStreamTtsRestore = [correlationId: correlationId, streamUri: streamUrl,
-      duration: duration, previousGroupVolume: previousGroupVolume,
-      announcementVolume: announcementVolume]
   }
-  if(!hasSnapshot) {
-    logWarn("No AVTransport snapshot is available to restore after direct stream TTS ${correlationId}")
+  if(abortReason != null) {
+    logWarn("Skipping direct stream TTS: ${abortReason}")
+    return
+  }
+  if(deferred) { return }
+  if(currentTransportIntentSeq() != startSeq) {
+    abortSupersededAnnouncementStart(correlationId, false, false, previousGroupVolume, announcementVolume)
+    return
   }
   if(volume != null) { componentSetGroupLevelLocal(volume) }
-  setAVTransportURIAndPlay(streamUrl)
+  if(!setAVTransportURIAndPlay(streamUrl, null, [directTtsCorrelationId: correlationId], startSeq)) {
+    abortSupersededAnnouncementStart(correlationId, false, volume != null, previousGroupVolume, announcementVolume)
+    return
+  }
   // Every start schedules its own timer (overwrite: false) carrying its correlation ID. A start that paused
   // after releasing the lock can then neither replace a newer start's timer nor schedule one it no longer
   // owns; a stale timer fails the correlation check in restoreDirectStreamTts.
@@ -10275,32 +10983,50 @@ void restoreDirectStreamTts(Map data = null) {
   Map volumeRestore = null
   Boolean restorePlayback = false
   Boolean tookOver = false
+  Boolean externalIntent = false
   synchronized(announcementLock()) {
     Map active = runtimeState.directStreamTtsRestore instanceof Map
         ? (Map)runtimeState.directStreamTtsRestore : null
     if(!correlationId || active?.correlationId?.toString() != correlationId) { return }
-    String currentSource = device.currentValue('audioSource')?.toString()
-    Boolean otherSourcePlaying = currentSource && currentSource != active.streamUri?.toString() &&
-        runtimeState.playbackState in ['PLAYBACK_STATE_PLAYING', 'PLAYBACK_STATE_BUFFERING']
+    Map snapshot = runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] instanceof Map
+        ? (Map)runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] : null
+    Map original = snapshot?.correlationId?.toString() == correlationId ? snapshot : null
+    Boolean otherSourcePlaying = isExternalPlaybackActive(active.streamUri?.toString(), original)
+    Boolean supersededByIntent = !otherSourcePlaying && isAnnouncementSupersededByExternalIntent(original ?: active)
     runtimeState.remove('directStreamTtsRestore')
     if(otherSourcePlaying) {
       tookOver = true
       if(runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY]?.correlationId == correlationId) {
         runtimeState.remove(ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY)
       }
+    } else if(supersededByIntent) {
+      externalIntent = true
+      if(runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY]?.correlationId == correlationId) {
+        runtimeState.remove(ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY)
+      }
+      Integer prevVol = active.previousGroupVolume as Integer
+      Integer annVol = active.announcementVolume as Integer
+      volumeRestore = [previousVolume: prevVol, announcementVolume: annVol,
+          forceRestore: shouldAllowLaggedVolumeRestore(prevVol, annVol)]
     } else {
       restorePlayback = true
       volumeRestore = [previousVolume: active.previousGroupVolume as Integer,
-          announcementVolume: active.announcementVolume as Integer]
+          announcementVolume: active.announcementVolume as Integer, forceRestore: false]
     }
   }
   if(tookOver) {
     logDebug("Skipping direct TTS playback restore ${correlationId}; another source took over")
     return
   }
+  if(externalIntent) {
+    logDebug("Skipping direct TTS playback restore ${correlationId}; a newer transport command superseded it")
+    restoreTemporaryAnnouncementVolume(correlationId, volumeRestore.previousVolume as Integer,
+        volumeRestore.announcementVolume as Integer, volumeRestore.forceRestore == true)
+    return
+  }
   if(restorePlayback) {
     restoreTemporaryAnnouncementVolume(correlationId, volumeRestore.previousVolume as Integer,
-        volumeRestore.announcementVolume as Integer)
+        volumeRestore.announcementVolume as Integer, volumeRestore.forceRestore == true)
     restoreGroupAnnouncementPlayback(correlationId)
   }
 }
@@ -10315,20 +11041,103 @@ void removeAllTracksFromQueue(String callbackMethod = 'localControlCallback') {
   postSonosSoapAsync(callbackMethod, params)
 }
 
+/** Monotonic count of recorded transport intents; unlike the intent GUID it is never consumed. */
+Long currentTransportIntentSeq() {
+  synchronized(getRuntimeState()) {
+    Object value = runtimeState.streamTransportIntentSeq
+    return value instanceof Number ? ((Number)value).longValue() : 0L
+  }
+}
+
+/** Monotonic count of external/user transport commands (excludes an active announcement's own load/play). */
+Long currentExternalTransportIntentSeq() {
+  synchronized(getRuntimeState()) {
+    Object value = runtimeState.externalStreamTransportIntentSeq
+    return value instanceof Number ? ((Number)value).longValue() : 0L
+  }
+}
+
+private Boolean isAnnouncementSupersededByExternalIntent(Map state) {
+  Long seq = state?.startExternalIntentSeq instanceof Number
+      ? ((Number)state.startExternalIntentSeq).longValue() : null
+  return seq != null && currentExternalTransportIntentSeq() > seq
+}
+
+private Boolean shouldAllowLaggedVolumeRestore(Integer previousVolume, Integer announcementVolume) {
+  if(previousVolume == null || announcementVolume == null || previousVolume == announcementVolume) { return false }
+  Integer currentVolume = getGroupVolumeState()
+  if(currentVolume == null) {
+    Object raw = this.device.currentValue('volume')
+    currentVolume = raw instanceof Number ? ((Number)raw).intValue() : null
+  }
+  return currentVolume == null || currentVolume == previousVolume || currentVolume == announcementVolume
+}
+
+private Boolean isExternalTakeoverDuringRestore(Map active, Map snapshot) {
+  String announcementUri = snapshot?.announcementUri?.toString()
+  if(active?.uriRestored != true) {
+    return isExternalPlaybackActive(announcementUri, snapshot)
+  }
+  Map current = getLastTransportPlaybackSnapshot()
+  String currentUri = current?.currentUri?.toString()
+  if(!currentUri || currentUri.startsWith('x-rincon:RINCON_')) { return false }
+  String originalUri = snapshot?.currentUri?.toString()
+  return currentUri != originalUri && currentUri != announcementUri
+}
+
+private void stashCancelledGroupAnnouncement(Map cancelled) {
+  if(cancelled?.group == true && cancelled.id && cancelled.token) {
+    Map ids = runtimeState.cancelledGroupAnnouncements instanceof Map
+        ? new LinkedHashMap((Map)runtimeState.cancelledGroupAnnouncements) : [:]
+    ids[cancelled.token.toString()] = cancelled.id.toString()
+    runtimeState.cancelledGroupAnnouncements = ids
+  }
+  runtimeState.remove('pendingAnnouncement')
+  runtimeState.remove('pendingAnnouncementRequest')
+}
+
+/** A transport command issued after the restore began owns the transport; the restore must not overwrite it. */
+private Boolean announcementRestoreSuperseded(Map active) {
+  Long seq = active?.intentSeq instanceof Number ? ((Number)active.intentSeq).longValue() : null
+  return seq != null && currentTransportIntentSeq() > seq
+}
+
 // Keep the latest intent separate from HTTP completion order. A GUID identifies
 // one intent; equality, rather than GUID sorting, determines callback ownership.
-String recordStreamTransportIntent(String command) {
+String recordStreamTransportIntent(String command, Boolean countAsExternalIntent = true) {
   synchronized(getRuntimeState()) {
+    // A group announcement cancelled while deferred must still tell the parent; its retry timer reports it.
+    stashCancelledGroupAnnouncement(runtimeState.pendingAnnouncementRequest instanceof Map
+        ? (Map)runtimeState.pendingAnnouncementRequest : null)
     String guid = UUID.randomUUID().toString()
     runtimeState.streamTransportIntentGuid = guid
+    Long nextSeq = currentTransportIntentSeq() + 1L
+    runtimeState.streamTransportIntentSeq = nextSeq
+    if(countAsExternalIntent) {
+      runtimeState.externalStreamTransportIntentSeq = currentExternalTransportIntentSeq() + 1L
+      runtimeState.lastExternalTransportCommand = command
+    }
     logDebug("Stream transport intent command=${command} guid=${guid}")
     return guid
   }
 }
 
-void setAVTransportURIAndPlay(String currentURI, String currentURIMetaData = null, Map callbackData = null) {
+/**
+ * Load a stream and play it. An announcement passes the intent sequence it validated: the check and the new
+ * intent are one critical section, so a command issued after validation is never overwritten. Returns false
+ * (nothing sent) when a newer transport intent exists.
+ */
+Boolean setAVTransportURIAndPlay(String currentURI, String currentURIMetaData = null, Map callbackData = null,
+    Long expectedIntentSeq = null) {
+  String guid
+  synchronized(getRuntimeState()) {
+    if(expectedIntentSeq != null && currentTransportIntentSeq() != expectedIntentSeq) {
+      logDebug("Not loading ${currentURI}; a newer transport command superseded the announcement")
+      return false
+    }
+    guid = recordStreamTransportIntent('setAVTransportURIAndPlay', expectedIntentSeq == null)
+  }
   logDebug("setAVTransportURIAndPlay request player=${getId()}, uri=${currentURI}, announcementCorrelation=${callbackData?.groupAnnouncementCorrelationId ?: 'none'}, replacingGroupAnnouncement=${runtimeState.groupAnnouncementStream?.correlationId ?: 'none'}")
-  String guid = recordStreamTransportIntent('setAVTransportURIAndPlay')
   if(!(callbackData?.groupAnnouncementCorrelationId) && runtimeState.groupAnnouncementStream instanceof Map) {
     Map announcement = (Map)runtimeState.groupAnnouncementStream
     runtimeState.pendingGroupAnnouncementTakeover = [transportGuid: guid,
@@ -10341,7 +11150,7 @@ void setAVTransportURIAndPlay(String currentURI, String currentURIMetaData = nul
     clearPendingGroupAnnouncementTakeover(guid, 'COORDINATOR_HOST_UNAVAILABLE')
     String announcementGuid = callbackData?.groupAnnouncementCorrelationId?.toString()
     if(announcementGuid) { invalidateGroupAnnouncementStream('COORDINATOR_HOST_UNAVAILABLE') }
-    return
+    return true
   }
   Map controlValues = [CurrentURI: currentURI]
   if(currentURIMetaData) {controlValues.CurrentURIMetaData = currentURIMetaData}
@@ -10349,53 +11158,121 @@ void setAVTransportURIAndPlay(String currentURI, String currentURIMetaData = nul
   Map data = [streamTransportIntentGuid: guid, streamUri: currentURI]
   if(callbackData instanceof Map) { data.putAll(callbackData) }
   postSonosSoapAsync('setAVTransportURIAndPlayCallback', params, data)
+  return true
+}
+
+/** Undo an announcement start that a newer transport command pre-empted before anything was loaded. */
+private void abortSupersededAnnouncementStart(String correlationId, Boolean group, Boolean volumeChanged,
+    Integer previousVolume, Integer announcementVolume) {
+  synchronized(announcementLock()) {
+    if(runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY]?.correlationId?.toString() == correlationId) {
+      runtimeState.remove(ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY)
+    }
+    if(group) {
+      if(runtimeState.groupAnnouncementStream?.correlationId?.toString() == correlationId) {
+        runtimeState.remove('groupAnnouncementStream')
+      }
+    } else if(runtimeState.directStreamTtsRestore?.correlationId?.toString() == correlationId) {
+      runtimeState.remove('directStreamTtsRestore')
+    }
+  }
+  logWarn("Skipping announcement ${correlationId}: superseded-by-newer-transport-intent")
+  if(volumeChanged) { restoreTemporaryAnnouncementVolume(correlationId, previousVolume, announcementVolume, true) }
+  if(group) { publishGroupAnnouncementProgress(correlationId, 'FAILED') }
 }
 
 void setAVTransportURIAndPlayCallback(AsyncResponse response, Map data = null) {
   localControlCallback(response, data)
   Map plan = newAnnouncementPlan()
+  Boolean ownedAnnouncementPlay = false
   synchronized(announcementLock()) {
     String guid = data?.streamTransportIntentGuid?.toString()
     String latestGuid
     Boolean current
+    String lastExternalCommand = null
     // Consume the intent even on failure, so duplicate callbacks cannot replay it.
     synchronized(getRuntimeState()) {
       latestGuid = runtimeState.streamTransportIntentGuid?.toString()
       current = guid != null && guid == latestGuid
       if(current) { runtimeState.remove('streamTransportIntentGuid') }
+      lastExternalCommand = runtimeState.lastExternalTransportCommand?.toString()
     }
     logDebug("Stream load callback guid=${guid} latestGuid=${latestGuid} status=${response?.status} current=${current}")
-    if(!current) {
-      logDebug("Ignoring superseded stream load callback guid=${guid}")
-      return
-    }
     String announcementGuid = data?.groupAnnouncementCorrelationId?.toString()
-    Map announcement = runtimeState.groupAnnouncementStream instanceof Map
-        ? (Map)runtimeState.groupAnnouncementStream : null
-    if(announcementGuid && announcement?.correlationId?.toString() != announcementGuid) {
-      logDebug("Ignoring stale group announcement stream callback ${announcementGuid}")
-      return
-    }
-    if(response?.status == 200 && response.hasError() == false) {
-      Map restore = runtimeState.announcementPlaybackRestore as Map
-      if(restore != null && !announcementGuid && data?.streamUri &&
-          data.streamUri != restore.snapshot?.announcementUri &&
-          getCurrentAnnouncementRestore(restore.correlationId?.toString()) != null) {
-        planCompleteAnnouncementRestore(plan, restore.correlationId?.toString(), false, 'external-playback')
+    String directGuid = data?.directTtsCorrelationId?.toString()
+    if(!current) {
+      if(announcementGuid && runtimeState.groupAnnouncementStream?.correlationId?.toString() == announcementGuid) {
+        Map supersededAnnouncement = (Map)runtimeState.groupAnnouncementStream
+        runtimeState.remove('groupAnnouncementStream')
+        if(runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY]?.correlationId?.toString() == announcementGuid) {
+          runtimeState.remove(ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY)
+        }
+        if(lastExternalCommand in ['stop', 'pause', 'play', 'skipToNextTrack', 'skipToPreviousTrack']) {
+          Integer prevVol = supersededAnnouncement.previousGroupVolume as Integer
+          Integer annVol = supersededAnnouncement.announcementVolume as Integer
+          plan.volumeRestore = [correlationId: announcementGuid, previousVolume: prevVol,
+              announcementVolume: annVol, forceRestore: shouldAllowLaggedVolumeRestore(prevVol, annVol)]
+        }
+        ((List)plan.progress) << [correlationId: announcementGuid, phase: 'FAILED', details: null]
+      } else if(directGuid && runtimeState.directStreamTtsRestore?.correlationId?.toString() == directGuid) {
+        Map supersededDirect = (Map)runtimeState.directStreamTtsRestore
+        runtimeState.remove('directStreamTtsRestore')
+        if(runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY]?.correlationId?.toString() == directGuid) {
+          runtimeState.remove(ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY)
+        }
+        if(lastExternalCommand in ['stop', 'pause', 'play', 'skipToNextTrack', 'skipToPreviousTrack']) {
+          Integer prevVol = supersededDirect.previousGroupVolume as Integer
+          Integer annVol = supersededDirect.announcementVolume as Integer
+          plan.volumeRestore = [correlationId: directGuid, previousVolume: prevVol,
+              announcementVolume: annVol, forceRestore: shouldAllowLaggedVolumeRestore(prevVol, annVol)]
+        }
       }
-      planCommitPendingGroupAnnouncementTakeover(plan, guid)
-      if(announcementGuid) { announcement.phase = 'STARTING' }
-      plan.play = true
-    } else if(announcementGuid) {
-      announcement.phase = 'FAILED'
-      ((List)plan.progress) << [correlationId: announcementGuid, phase: 'FAILED', details: null]
-      runtimeState.remove('groupAnnouncementStream')
+      logDebug("Ignoring superseded stream load callback guid=${guid}")
     } else {
-      clearPendingGroupAnnouncementTakeover(guid, "SET_AV_TRANSPORT_URI_REJECTED status=${response?.status}".toString())
+      Map announcement = runtimeState.groupAnnouncementStream instanceof Map
+          ? (Map)runtimeState.groupAnnouncementStream : null
+      if(announcementGuid && announcement?.correlationId?.toString() != announcementGuid) {
+        logDebug("Ignoring stale group announcement stream callback ${announcementGuid}")
+      } else if(response?.status == 200 && response.hasError() == false) {
+        Map restore = runtimeState.announcementPlaybackRestore as Map
+        if(restore != null && !announcementGuid && data?.streamUri &&
+            data.streamUri != restore.snapshot?.announcementUri &&
+            getCurrentAnnouncementRestore(restore.correlationId?.toString()) != null) {
+          planCompleteAnnouncementRestore(plan, restore.correlationId?.toString(), false, 'external-playback')
+        }
+        planCommitPendingGroupAnnouncementTakeover(plan, guid)
+        if(announcementGuid) { announcement.phase = 'STARTING' }
+        ownedAnnouncementPlay = announcementGuid != null ||
+            (directGuid != null && runtimeState.directStreamTtsRestore?.correlationId?.toString() == directGuid)
+        plan.play = true
+      } else if(announcementGuid) {
+        announcement.phase = 'FAILED'
+        ((List)plan.progress) << [correlationId: announcementGuid, phase: 'FAILED', details: null]
+        if(runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY]?.correlationId?.toString() == announcementGuid) {
+          runtimeState.remove(ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY)
+        }
+        runtimeState.remove('groupAnnouncementStream')
+        Integer prevVol = announcement.previousGroupVolume as Integer
+        Integer annVol = announcement.announcementVolume as Integer
+        plan.volumeRestore = [correlationId: announcementGuid, previousVolume: prevVol,
+            announcementVolume: annVol, forceRestore: shouldAllowLaggedVolumeRestore(prevVol, annVol)]
+      } else if(directGuid && runtimeState.directStreamTtsRestore?.correlationId?.toString() == directGuid) {
+        Map failedDirect = (Map)runtimeState.directStreamTtsRestore
+        runtimeState.remove('directStreamTtsRestore')
+        if(runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY]?.correlationId?.toString() == directGuid) {
+          runtimeState.remove(ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY)
+        }
+        Integer prevVol = failedDirect.previousGroupVolume as Integer
+        Integer annVol = failedDirect.announcementVolume as Integer
+        plan.volumeRestore = [correlationId: directGuid, previousVolume: prevVol,
+            announcementVolume: annVol, forceRestore: shouldAllowLaggedVolumeRestore(prevVol, annVol)]
+      } else {
+        clearPendingGroupAnnouncementTakeover(guid, "SET_AV_TRANSPORT_URI_REJECTED status=${response?.status}".toString())
+      }
     }
   }
   executeAnnouncementPlan(plan)
-  if(plan.play == true) { enqueuePlayIfIntentCurrent(data?.streamTransportIntentGuid?.toString()) }
+  if(plan.play == true) { enqueuePlayIfIntentCurrent(data?.streamTransportIntentGuid?.toString(), ownedAnnouncementPlay) }
 }
 
 /**
@@ -10403,13 +11280,13 @@ void setAVTransportURIAndPlayCallback(AsyncResponse response, Map data = null) {
  * one critical section on the runtime lock, so a Stop enqueued in between cannot be removed by this Play.
  * Parent calls (grouped routing) stay outside the lock.
  */
-void enqueuePlayIfIntentCurrent(String loadGuid) {
+void enqueuePlayIfIntentCurrent(String loadGuid, Boolean fromAnnouncement = false) {
   if(!isStreamTransportIntentUnclaimed()) { return }
   // Parent routing is outside the lock; only the local enqueue needs to be atomic with the intent check.
   if(deferCommandToParentDuringGroupOperation('play')) { return }
   if(routeGroupedPlaybackCommandToCoordinator('play')) { return }
   synchronized(getRuntimeState()) {
-    if(runtimeState.streamTransportIntentGuid == null) { enqueueTransportCommand('play') }
+    if(runtimeState.streamTransportIntentGuid == null) { enqueueTransportCommand('play', fromAnnouncement) }
   }
 }
 
@@ -10914,6 +11791,7 @@ void componentMuteGroupLocal(Boolean desiredMute) {
 }
 
 void componentSetGroupRelativeLevelLocal(Integer adjustment) {
+  invalidateAnnouncementVolumeRestoreVerification()
   String ip = getLocalUpnpHostForGroupOperation()
   if(ip == null || ip.isEmpty()) {
     logWarn("Could not determine local endpoint for ${device.displayName}; skipping local group volume adjustment")
