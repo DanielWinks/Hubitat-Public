@@ -745,6 +745,27 @@ Have a good one.'''
     '\n\n'    | 'Have a good one.'
     ' '       | 'Enjoy your Monday!'
     ' '       | 'That wraps up the morning.'
+    ' '       | "That's all for today. Have a good one!"
+    ' '       | 'Have a great Tuesday! Stay warm out there.'
+    ' '       | 'Enjoy your Tuesday, Mr. Smith.'
+    ' '       | 'Have a good one!"'
+  }
+
+  def "expanded abbreviations, ordinals, 3-word shared prefixes, and reordered titles do not trigger extra announcements"() {
+    given:
+    String speech = 'Good morning, it is Tuesday, December fifteenth. ' +
+      'Today is your Doctor Smith appointment, the second grade concert, the Stevenson Book Fair and Winter Party, and the third-grade math night at Stevenson. ' +
+      "That's all for today. Have a good one!"
+    List events = [
+      [summary: 'Dr. Smith Appt', startMillis: 1L, line: 'today: Dr. Smith Appt'],
+      [summary: '2nd Grade Concert', startMillis: 2L, line: 'today: 2nd Grade Concert'],
+      [summary: 'Stevenson Book Fair', startMillis: 3L, line: 'today: Stevenson Book Fair'],
+      [summary: 'Stevenson Winter Party', startMillis: 4L, line: 'today: Stevenson Winter Party'],
+      [summary: 'Stevenson third-grade math night', startMillis: 5L, line: 'today: Stevenson third-grade math night']
+    ]
+
+    expect:
+    app.checkedAnnouncement(speech, [[mentions: events]], '', []) == speech
   }
 
   def "generation budget includes notes fallback and speech retry and preferences preserve pending work"() {
