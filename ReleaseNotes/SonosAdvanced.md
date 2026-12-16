@@ -1,8 +1,7 @@
-- Added artwork to playlist browsing, using the first track's artwork when a playlist has no artwork of its own. Favorite and playlist tiles now display their item number, artwork, and name.
-- Added group identity attributes for the active coordinator, including its device ID, name, and group ID.
-- Fixed group eviction so it preserves pending assemblies that still need to form, while avoiding cancellation of unrelated groups' pending work.
-- Added Sonos Advanced Controller to Hubitat's Integrations menu.
-- Fixed HPM issue, likely resulting from beta version feature of HPM. Removed beta entirely, as it's not presently used.
-- Fixed loading of saved Sonos playlists, which failed with an unsupported-playlist error because they carry no metadata.
-- Improved handling of hub load limits: when Hubitat refuses child device events because of excessive load, the app now logs at most one warning per minute, with a count of refused events, instead of one for every event.
-- Faster group activation: speakers that are following another group are now moved straight into the new group instead of being ungrouped first and waited on.
+- Added an opt-in player preference to enable live track position updates during playback (off by default).
+- Faster, more reliable group activation: speakers already following another group move directly into the new group instead of ungrouping first, and playback or announcement commands sent immediately after activating a group now wait for Sonos to confirm the final group before starting.
+- Improved grouped speaker announcements: direct-stream TTS and high-priority track announcements sent to a grouped follower now route automatically through the group coordinator using the group's volume and TTS boost, preserving the group instead of failing or ungrouping the speaker.
+- Improved announcement reliability and recovery: added automatic recovery if Sonos misses an announcement completion event so future announcements cannot get stuck, improved playback and track-position restoration after announcements (while respecting external playback changes), and fixed group volume staying stuck at announcement volume due to minor volume rounding or short-clip timing.
+- Improved subscription and grouping self-healing: speakers now automatically recover dropped UPnP subscriptions and unresponsive topology owners, and stale topology queries or former group coordinators can no longer overwrite current grouping, track, or play-mode states.
+- Improved playback and play-mode responsiveness: playback commands confirm more quickly, rapid Next/Previous track skips and concurrent shuffle/repeat/crossfade changes are handled more reliably, and Hubitat load-limit event refusals recover cleanly on the next update.
+- Fixed soundbar and AirPlay source tracking: switching from TV or AirPlay back to the Sonos queue or direct streams now properly updates `audioSource` and resets `audioSourceSignalStatus` to `not-ht`, and TV inputs no longer repeatedly retry unsupported Stop commands.
