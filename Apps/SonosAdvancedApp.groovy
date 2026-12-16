@@ -6314,6 +6314,10 @@ void finishAudioClipDispatch(List<Map> posts, List<Long> sentAt, List<String> fa
           notes.add([level: 'warn', message: "Could not send audioClip POST for ${playerId}: ${failures.get(i)}".toString()])
           runInMillis(1, 'completePlayerAudioClipCallback', [overwrite: false,
             data: [playerId: playerId, item: active, phase: 'FAILED']])
+        } else {
+          Integer seconds = announcementWatchdogSeconds((active.duration ?: 0) as Integer)
+          runIn(seconds, 'playerAudioClipWatchdog', [overwrite: false,
+            data: [playerId: playerId, name: data.name, seconds: seconds]])
         }
       }
       if(changed) { saveAppMemoryMap(AUDIO_CLIP_QUEUES_STATE_KEY, queues) }
@@ -6492,6 +6496,23 @@ void releaseHeldAudioClipStop(String playerId, Map active) {
 void completePlayerAudioClipCallback(Map data) {
   if(data?.playerId == null || !(data?.item instanceof Map)) { return }
   completePlayerAudioClip(data.playerId.toString(), (Map)data.item, data.phase?.toString())
+}
+
+/** Release a clip whose POST or terminal status callback never arrived. */
+void playerAudioClipWatchdog(Map data) {
+  String playerId = data?.playerId?.toString()
+  String name = data?.name?.toString()
+  if(!playerId || !name) { return }
+  Map expired
+  synchronized(appLock('work')) {
+    Map queue = (Map)appMemoryMap(AUDIO_CLIP_QUEUES_STATE_KEY)[playerId]
+    Map active = (Map)queue?.active
+    if(active?.name?.toString() != name) { return }
+    // Completion rechecks the name under the lock. Keep it even if this clip is suspended and re-dispatched.
+    expired = new LinkedHashMap(active)
+  }
+  logWarn("audioClip for player ${playerId}, name=${name}, reported no completion within ${data.seconds}s")
+  completePlayerAudioClip(playerId, expired, 'TIMEOUT')
 }
 
 void completePlayerAudioClip(String playerId, Map completed, String phase) {
@@ -7125,9 +7146,15 @@ void finishGroupAnnouncement(String groupDni, String correlationId, String reaso
 void scheduleGroupAnnouncementWatchdog(String groupDni, Map item) {
   String correlationId = item?.correlationId?.toString()
   if(!groupDni || !correlationId) { return }
-  Integer duration = (item.duration ?: 0) as Integer
-  Integer seconds = duration > 0 ? duration + GROUP_ANNOUNCEMENT_WATCHDOG_MARGIN_SECONDS : GROUP_ANNOUNCEMENT_WATCHDOG_UNKNOWN_DURATION_SECONDS
+  Integer seconds = announcementWatchdogSeconds((item.duration ?: 0) as Integer)
   runIn(seconds, 'groupAnnouncementWatchdog', [overwrite: false, data: [groupDni: groupDni, correlationId: correlationId, seconds: seconds]])
+}
+
+@CompileStatic
+Integer announcementWatchdogSeconds(Integer duration) {
+  return duration > 0
+      ? (int)Math.min(Integer.MAX_VALUE, duration.longValue() + GROUP_ANNOUNCEMENT_WATCHDOG_MARGIN_SECONDS)
+      : GROUP_ANNOUNCEMENT_WATCHDOG_UNKNOWN_DURATION_SECONDS
 }
 
 /** Release a group announcement that outlived its deadline without a terminal callback. */

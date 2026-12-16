@@ -3397,6 +3397,68 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.appMemoryMap('audioClipQueuesByPlayer').RINCON_COORD.active == null
   }
 
+  def "missing DONE releases a #priority player clip and stale callbacks leave the next clip active"() {
+    given:
+    makeAnnouncementRosterExact()
+    Map clip = [uri: 'http://example.test/clip.mp3', duration: 4, priority: priority]
+    appScript.enqueuePlayerAudioClip(coordinator, clip)
+    Map firstPost = appScript.asyncCalls.find { it.cb == 'audioClipPostCallback' }
+    appScript.audioClipPostCallback(new AsyncResponse(status: 200, data: '{"id":"first"}'), firstPost.data as Map)
+    appScript.enqueuePlayerAudioClip(coordinator, clip + [priority: 'REGULAR'])
+    List watchdog = appScript.scheduled.find { it[1] == 'playerAudioClipWatchdog' }
+
+    expect:
+    watchdog[0] == 94
+    watchdog[2].overwrite == false
+    appScript.asyncCalls.count { it.cb == 'audioClipPostCallback' } == 1
+
+    when:
+    runScheduledCallbacks(['playerAudioClipWatchdog'])
+    runScheduledCallbacks(['dispatchNextPlayerAudioClipCallback'])
+    Map secondPost = appScript.asyncCalls.findAll { it.cb == 'audioClipPostCallback' }.last()
+    appScript.playerAudioClipWatchdog(watchdog[2].data as Map)
+    appScript.audioClipStatusCallback([dni: coordinator.deviceNetworkId, epoch: 1L, sequence: 1L,
+      status: [name: firstPost.data.name, status: 'DONE']])
+    appScript.audioClipPostCallback(new AsyncResponse(status: 503, data: '{}'), firstPost.data as Map)
+
+    then:
+    appScript.asyncCalls.count { it.cb == 'audioClipPostCallback' } == 2
+    firstPost.data.name != secondPost.data.name
+    appScript.appMemoryMap('audioClipQueuesByPlayer').RINCON_COORD.active.name == secondPost.data.name
+
+    where:
+    priority << ['HIGH', 'REGULAR']
+  }
+
+  def "a high priority group overlay times out on its players while the underlying stream continues"() {
+    given:
+    makeAnnouncementRosterExact()
+    appScript.settings.queueChimeSeparatelyFromTTS = false
+    appScript.appMemory()['groupAnnouncementQueues'] = ['GROUP-DNI': [
+      active: [correlationId: 'stream', mode: 'COORDINATOR_STREAM', coordinatorId: 'RINCON_COORD'],
+      pending: []]]
+
+    when:
+    appScript.enqueueGroupAnnouncement(group, coordinator, [coordinator, follower], 'playHighPriorityTrack',
+      [uri: 'http://example.test/overlay.mp3', duration: 5], 'overlay')
+    runScheduledCallbacks(['dispatchNextPlayerAudioClipsCallback'])
+
+    then:
+    appScript.asyncCalls.count { it.cb == 'audioClipPostCallback' } == 2
+    appScript.scheduled.findAll { it[1] == 'playerAudioClipWatchdog' }*.getAt(0) == [95, 95]
+    !appScript.scheduled.any { it[1] == 'groupAnnouncementWatchdog' }
+
+    when:
+    appScript.enqueuePlayerAudioClip(coordinator, [uri: 'http://example.test/next.mp3', duration: 3])
+    runScheduledCallbacks(['playerAudioClipWatchdog'])
+    runScheduledCallbacks(['dispatchNextPlayerAudioClipCallback'])
+
+    then:
+    appScript.asyncCalls.count { it.cb == 'audioClipPostCallback' } == 3
+    appScript.appMemoryMap('audioClipQueuesByPlayer').RINCON_COORD.active.uri == 'http://example.test/next.mp3'
+    appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'].active.correlationId == 'stream'
+  }
+
   def "failed group player POST counts complete while available players finish by status"() {
     given:
     makeAnnouncementRosterExact()

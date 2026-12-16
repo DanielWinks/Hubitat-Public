@@ -478,3 +478,40 @@ These checks do not close the hardware/UI and deterministic race gaps above.
 The report remains an investigation record; the entire-list completion
 criterion is still unproven.
 
+
+## Per-player audioClip watchdog validation (2026-12-16)
+
+The instrumented app (`206 v253`, instance `126`) sent silent clips to
+Bedroom (device `393`), whose speaker volume was 7. Arc and Kids’ Room
+were excluded. The probe dropped one real WebSocket `DONE` from each
+test clip after Sonos accepted its POST. Each clip had a 3-second declared
+duration and a 90-second watchdog margin.
+
+| Path | C-7 local time (EST) | Result |
+|---|---|---|
+| Direct high-priority player clip | 13:59:05.405–14:00:40.276 | Sonos returned HTTP 200. The probe dropped `DONE` at 13:59:07.355. The watchdog expired at 14:00:38.073 and released the player queue. The queued follow-up received HTTP 200 at 14:00:38.449 and `DONE` at 14:00:40.276. |
+| Unchimed high-priority group overlay | 14:00:40.818–14:02:15.906 | Sonos returned HTTP 200. The probe dropped `DONE` at 14:00:43.156. The player watchdog expired at 14:02:13.671. The queued follow-up received HTTP 200 at 14:02:13.982 and `DONE` at 14:02:15.815. The seeded active group announcement record was still present at 14:02:15.906. |
+
+The overlay test seeded the active coordinator announcement record and
+exercised the real overlay dispatch and WebSocket status handling with
+Bedroom as the sole target. It did not start a live coordinator stream.
+Bedroom still reported stopped, unmuted, and at volume 7 after both tests.
+
+Deployed the watchdog patch alone on top of the C-7 pre-test app source.
+Readback of `206 v255` matched the submitted source exactly and contained
+no test probe. Deployment verification used source readback only.
+
+### Clean v255 playback smoke test
+
+| Path | C-7 local time (EST) | Result |
+|---|---|---|
+| Direct high-priority player clip | 15:53:17.959–15:53:21.576 | Passed on Bedroom (device `393`), which reported volume 7. `playHighPriorityTTS` requested explicit zero clip volume. The app logged one POST at 15:53:17.959, `ACTIVE` at 15:53:19.468, and `DONE` at 15:53:21.576 for the same clip. |
+| Unchimed high-priority group overlay | 15:55:30.450–15:55:56.171 | Passed with Bedroom as coordinator and Cora’s Room as its only follower. The standard announcement started at 15:55:30.450. While it was active, the app dispatched two high-priority TTS clip POSTs at 15:55:34.912. Bedroom reported `ACTIVE` at 15:55:35.296 and `DONE` at 15:55:37.270. Cora’s Room reported `ACTIVE` at 15:55:35.414 and `DONE` at 15:55:37.341. The regular clips were re-posted after the overlay and the group announcement finished with `DONE` at 15:55:56.171. |
+
+The overlay used a temporary Hubitat group device (`416`) for the existing
+Bedroom and Cora’s Room speaker group. Both speakers reported volume 7
+before and after the test, and the clips requested explicit zero volume.
+The temporary group was removed and its absence verified in the group
+table and device inventory. Both speakers remained stopped with their
+original Sonos grouping. Arc and Kids’ Room received no test commands.
+The dropped-`DONE` recovery result is recorded above under app `206 v253`.
