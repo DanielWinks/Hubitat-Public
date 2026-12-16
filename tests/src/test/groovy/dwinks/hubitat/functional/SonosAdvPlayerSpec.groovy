@@ -1972,28 +1972,54 @@ class SonosAdvPlayerSpec extends Specification {
     }
   }
 
-  def "direct stream TTS restore sends the group volume restoration exactly once"() {
+  def "direct stream TTS restores volume when the group reports #reportedVolume"() {
     given:
     List<BigDecimal> volumes = []
     driver.metaClass.componentSetGroupLevelLocal = { BigDecimal level -> volumes.add(level) }
     driver.device.dataValues.deviceIp = '192.168.1.50'
-    driver.device.currentValues.volume = 0
+    driver.device.currentValues.groupVolume = reportedVolume
     driver.runtimeState.lastTransportPlaybackSnapshot = [
       currentUri: 'x-rincon-queue:RINCON_TEST#0', trackUri: 'x-sonos-http:song-a.mp4', transportState: 'PLAYING'
     ]
     driver.runtimeState.announcementPlaybackSnapshot = [
       correlationId: 'once-guid', currentUri: 'x-rincon-queue:RINCON_TEST#0', trackUri: 'x-sonos-http:song-a.mp4',
       announcementUri: 'http://example.test/tts.mp3', transportState: 'PLAYING',
-      previousGroupVolume: 10, announcementVolume: 0
+      previousGroupVolume: 6, announcementVolume: 10
     ]
     driver.runtimeState.directStreamTtsRestore = [correlationId: 'once-guid', streamUri: 'http://example.test/tts.mp3',
-      duration: 2, previousGroupVolume: 10, announcementVolume: 0]
+      duration: 2, previousGroupVolume: 6, announcementVolume: 10]
 
     when:
     driver.restoreDirectStreamTts([correlationId: 'once-guid'])
 
     then:
-    volumes == [10G]
+    volumes == expectedWrites
+    driver.scheduled.any { List job -> job[1] == 'verifyAnnouncementVolumeRestore' } == lagged
+
+    where:
+    reportedVolume | expectedWrites | lagged
+    9              | [6G]           | false
+    10             | [6G]           | false
+    11             | [6G]           | false
+    6              | [6G]           | true
+    13             | []             | false
+  }
+
+  def "normal completion retries once when a delayed rounded announcement level arrives after restore"() {
+    given:
+    List<BigDecimal> volumes = []
+    driver.metaClass.componentSetGroupLevelLocal = { BigDecimal level -> volumes.add(level) }
+    driver.device.currentValues.groupVolume = 6
+
+    when:
+    driver.restoreTemporaryAnnouncementVolume('verify-lagged', 6, 10)
+    List verifyJob = driver.scheduled.find { List job -> job[1] == 'verifyAnnouncementVolumeRestore' }
+    driver.device.currentValues.groupVolume = 9
+    driver.verifyAnnouncementVolumeRestore(verifyJob[2].data)
+    driver.verifyAnnouncementVolumeRestore(verifyJob[2].data)
+
+    then:
+    volumes == [6G, 6G]
   }
 
   def "group stream captures the pre-TTS transport and keeps it across stream replacement"() {
@@ -5743,6 +5769,41 @@ class SonosAdvPlayerSpec extends Specification {
     driver.events.any { Map event -> event.name == 'audioSourceSignalStatus' }
   }
 
+  def "AVT URI #sourceUri replaces #previousSource with #metadata metadata"() {
+    given:
+    String didlStart = '<DIDL-Lite xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/">'
+    String previousDidl = didlStart + '<item><upnp:class>object.item.audioItem.linein.' + previousClass +
+      '</upnp:class></item></DIDL-Lite>'
+    driver.runtimeState.htControlTosLinkConnected = '1'
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="' + previousSource + '"/>' +
+      '<AVTransportURIMetaData val="' + StringEscapeUtils.escapeXml10(previousDidl) + '"/>'))
+    assert driver.events.any { Map event -> event.name == 'audioSource' && event.value == previousSource }
+    assert driver.events.any { Map event -> event.name == 'audioSourceSignalStatus' && event.value == previousStatus }
+    driver.events.clear()
+    String didl = metadata == 'container' ? didlStart + '<container/></DIDL-Lite>' :
+      (metadata == 'stale' ? previousDidl : '')
+    String metadataXml = metadata == 'omitted' ? '' :
+      '<AVTransportURIMetaData val="' + StringEscapeUtils.escapeXml10(didl) + '"/>'
+
+    when:
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="' + sourceUri + '"/>' + metadataXml))
+
+    then:
+    driver.events.any { Map event -> event.name == 'audioSource' && event.value == sourceUri }
+    driver.events.any { Map event -> event.name == 'audioSourceSignalStatus' && event.value == 'not-ht' }
+
+    where:
+    previousSource                       | previousClass | previousStatus | metadata    | sourceUri
+    'x-sonos-htastream:RINCON_TEST:spdif' | 'homeTheater' | 'signal'       | 'empty'     | 'x-rincon-queue:RINCON_TEST#0'
+    'x-sonos-htastream:RINCON_TEST:spdif' | 'homeTheater' | 'signal'       | 'omitted'   | 'x-rincon-queue:RINCON_TEST#0'
+    'x-sonos-vli:RINCON_TEST,airplay:'   | 'airplay'     | 'not-ht'       | 'container' | 'x-rincon-queue:RINCON_TEST#0'
+    'x-sonos-htastream:RINCON_TEST:spdif' | 'homeTheater' | 'signal'       | 'empty'     | 'http://example.test/stream.mp3'
+    'x-sonos-htastream:RINCON_TEST:spdif' | 'homeTheater' | 'signal'       | 'stale'     | 'x-rincon-mp3radio://example.test/live'
+    'x-sonos-htastream:RINCON_TEST:spdif' | 'homeTheater' | 'signal'       | 'omitted'   | 'x-sonos-http:song.mp4'
+    'x-sonos-vli:RINCON_TEST,airplay:'   | 'airplay'     | 'not-ht'       | 'container' | 'https://example.test/stream.mp3'
+    'x-sonos-vli:RINCON_TEST,airplay:'   | 'airplay'     | 'not-ht'       | 'stale'     | 'x-sonos-http:song.mp4'
+  }
+
   def "AVT alarm-running variables are handed to the parent separately from playback events"() {
     given:
     driver.device.deviceNetworkId = 'SONOS-TEST-DNI'
@@ -7428,6 +7489,40 @@ class SonosAdvPlayerSpec extends Specification {
     driver.asyncCalls.last().params.headers.SOAPAction.endsWith('#Stop')
   }
 
+  def "Stop on #source with UPnP fault #faultCode resends #retries times"() {
+    given:
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.recordTransportPlaybackSnapshot([currentUri: source])
+    List<String> endpointFailures = []
+    driver.metaClass.reportEndpointFailure = { String host, String reason -> endpointFailures << reason }
+    driver.stop()
+    driver.drainTransportCommandQueue()
+    Map request = driver.asyncCalls.last()
+    assert request.params.headers.SOAPAction.endsWith('#Stop')
+    Integer sent = driver.asyncCalls.size()
+    String fault = faultCode == null ? 'Internal Server Error' :
+      "<s:Fault><detail><UPnPError><errorCode>${faultCode}</errorCode></UPnPError></detail></s:Fault>"
+
+    when:
+    driver.transportCommandSoapCallback(new AsyncResponse(status: 500, errorMessage: fault), request.data as Map)
+
+    then:
+    driver.asyncCalls.size() == sent + retries
+    endpointFailures.size() == retries
+    (driver.runtimeState.activeTransportCommand != null) == (retries > 0)
+    if(retries == 0) {
+      assert driver.unschedules.containsAll(['watchTransportCommand', 'retryUnconfirmedTransportCommand', 'transportCommandDeadline'])
+      assert driver.runtimeState.transportCommandDrainScheduled == true
+    }
+
+    where:
+    source                               | faultCode | retries
+    'x-sonos-htastream:RINCON_TEST:spdif' | '701'     | 0
+    'x-sonos-htastream:RINCON_TEST:spdif' | '702'     | 1
+    'x-sonos-htastream:RINCON_TEST:spdif' | null      | 1
+    'x-rincon-queue:RINCON_TEST#0'        | '701'     | 1
+  }
+
   def "short media load overloads enable crossfade in the outgoing command"() {
     given:
     driver.device.dataValues.deviceIp = '192.168.1.50'
@@ -7686,6 +7781,39 @@ class SonosAdvPlayerSpec extends Specification {
     then:
     driver.device.events.isEmpty()
   }
+  def "grouped follower routes direct TTS to its coordinator without touching local transport"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'on', isGroupCoordinator: 'off', status: 'stopped'])
+    driver.settings.ttsBoostAmount = 10
+    driver.device.currentValues.volume = 40
+    driver.device.dataValues.putAll([capabilities: capability, normalAnnouncementMode: mode,
+      highPriorityAnnouncementMode: mode])
+    driver.metaClass.textToSpeech = { String text, String voice ->
+      [uri: 'http://example.test/follower.mp3', duration: 2] as LinkedHashMap
+    }
+
+    when:
+    driver.invokeMethod(command, arguments as Object[])
+
+    then:
+    parentPlayerCommands*.command == [routedCommand]
+    parentPlayerCommands[0].args == routedArgs
+    driver.scheduled.isEmpty()
+    driver.asyncCalls.isEmpty()
+    websocketMessages.empty
+
+    where:
+    command                   | capability   | mode                      | arguments            | routedCommand                   | routedArgs
+    'speak'                   | 'AUDIO_CLIP' | 'automatic'               | ['test']              | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, null]
+    'playHighPriorityTrack'   | 'AUDIO_CLIP' | 'alwaysCoordinatorStream' | ['http://example.test/track.mp3', 10] | 'playHighPriorityTrackStream' | ['http://example.test/track.mp3', 10G]
+    'speak'                   | 'AUDIO_CLIP' | 'automatic'               | ['test', 10, 'voice'] | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G]
+    'playText'                | 'AUDIO_CLIP' | 'alwaysCoordinatorStream' | ['test', 10]          | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G]
+    'playHighPriorityTTS'     | 'AUDIO_CLIP' | 'alwaysCoordinatorStream' | ['test', 10, 'voice'] | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G]
+    'playTextAndRestore'      | ''           | 'alwaysNonInterrupting'   | ['test', 10]          | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G]
+    'playTextAndResume'       | ''           | 'alwaysNonInterrupting'   | ['test', 10]          | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G]
+    'devicePlayTextNoRestore' | 'AUDIO_CLIP' | 'automatic'               | ['test', 10G, 'voice']| 'playAnnouncementTextNoRestore' | ['test', 10G, 'voice']
+  }
+
   def "player TTS uses priority-specific chime settings and tracks do not chime"() {
     given:
     captureParentAudioClipRequests()
@@ -7781,13 +7909,14 @@ class SonosAdvPlayerSpec extends Specification {
     driver.shouldUseAnnouncementAudioClip(false)
   }
 
-  def "paused AirPlay current source routes speak through the parent audioClip scheduler"() {
+  def "paused AirPlay follower routes speak through the parent audioClip scheduler"() {
     given:
     captureParentAudioClipRequests()
     driver.metaClass.shouldUseAnnouncementAudioClip = { Boolean highPriority -> true }
     driver.metaClass.textToSpeech = { String text, String voice ->
       [uri: 'http://example.test/airplay.mp3', duration: 2] as LinkedHashMap
     }
+    driver.device.currentValues.putAll([isGrouped: 'on', isGroupCoordinator: 'off'])
     driver.device.currentValues.audioSource = 'airplay:current-stream'
     driver.device.dataValues.capabilities = 'AUDIO_CLIP'
     driver.device.dataValues.normalAnnouncementMode = 'automatic'
@@ -7814,9 +7943,9 @@ class SonosAdvPlayerSpec extends Specification {
     given:
     List<BigDecimal> volumes = []
     driver.metaClass.getParent = { -> null }
-    driver.metaClass.textToSpeech = { String text, String voice -> [:] as LinkedHashMap }
+    driver.metaClass.textToSpeech = { String text, String voice -> [uri: 'http://example.test/tts.mp3', duration: 2] as LinkedHashMap }
     driver.metaClass.componentPlayTextNoRestoreLocal = { String text, BigDecimal level, String voice -> volumes.add(level) }
-    driver.metaClass.componentPlayTextWithRestoreLocal = { String text, BigDecimal level, String voice -> volumes.add(level) }
+    driver.metaClass.componentPlayStreamWithRestoreLocal = { String uri, Integer duration, BigDecimal level -> volumes.add(level) }
     driver.device.currentValues.volume = 5
     driver.settings.ttsBoostAmount = 10
 
@@ -7832,6 +7961,17 @@ class SonosAdvPlayerSpec extends Specification {
     'devicePlayTextNoRestore'| 0               | 15G
     'speak'                  | -1G             | 0G
     'devicePlayTextNoRestore'| -1G             | 0G
+  }
+
+  def "direct stream announcement volume uses the coordinator group level and boost"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'on', isGroupCoordinator: 'on', groupVolume: 10, volume: 40])
+    driver.settings.ttsBoostAmount = 4
+
+    expect:
+    driver.getAnnouncementVolume(null, true) == 14
+    driver.getAnnouncementVolume(5G, true) == 9
+    driver.getAnnouncementVolume(-1G, true) == 0
   }
 
   def "local stream playback applies explicit zero volume"() {

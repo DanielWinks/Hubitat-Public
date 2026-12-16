@@ -1141,6 +1141,10 @@ metadata {
   "x-rincon-queue": "Sonos Q"
 ]
 @Field static final Integer RESUB_INTERVAL = 3600
+@Field static final List<String> MEDIA_SOURCE_URI_PREFIXES = [
+    'x-rincon-queue:', 'http:', 'https:', 'x-rincon-mp3radio:', 'x-sonos-http:',
+    'x-sonosapi-stream:', 'x-sonosapi-radio:', 'x-sonosapi-hls:', 'aac:', 'hls-radio:'
+].asImmutable()
 
 @Field private final String MRAVT_EVENTS =  '/MediaRenderer/AVTransport/Event'
 @Field private final String MRAVT_EVENTS_CALLBACK =  'subscribeResubscribeToMrAvTCallback'
@@ -2771,17 +2775,15 @@ void devicePlayText(String text, BigDecimal volume = null, String voice = null) 
   Boolean airPlaySource = isCurrentAirPlayAudioSource()
   Boolean useAudioClip = hasAudioClipCapability() == true && shouldUseAnnouncementAudioClip(false)
   if(airPlaySource && hasAudioClipCapability() == true) { useAudioClip = true }
-  logDebug("Speak TTS generated; route=${useAudioClip ? 'local-audioClip' : 'local-stream-restore'}, hasUri=${streamUrl != null && streamUrl != ''}, duration=${ttsDuration}")
+  logDebug("Speak TTS generated; route=${useAudioClip ? 'local-audioClip' : 'stream-restore'}, hasUri=${streamUrl != null && streamUrl != ''}, duration=${ttsDuration}")
   if(!streamUrl) {
-    volume = getAnnouncementVolume(volume)
     componentPlayTextWithRestoreLocal(text, volume, voice)
     return
   }
   if(useAudioClip) {
     playerLoadAudioClip(streamUrl, volume, ttsDuration, UUID.randomUUID().toString(), getChimeBeforeStandardPriorityTTS())
   } else {
-    volume = getAnnouncementVolume(volume)
-    componentPlayStreamWithRestoreLocal(streamUrl, ttsDuration, volume)
+    playAnnouncementStream(streamUrl, ttsDuration, volume)
   }
 }
 
@@ -2810,7 +2812,6 @@ void devicePlayTextWithAudioClip(String text, BigDecimal volume = null, String v
     playerLoadAudioClip(tts.uri as String, volume, ttsDuration, UUID.randomUUID().toString(), getChimeBeforeStandardPriorityTTS())
   } else {
     logDebug("${device} does not support audioClip; using the streaming TTS fallback")
-    volume = getAnnouncementVolume(volume)
     componentPlayTextWithRestoreLocal(text, volume, voice)
   }
 }
@@ -3068,8 +3069,7 @@ void playHighPriorityTTS(String text, Object volume = null, String voice = null)
     playerLoadAudioClipHighPriority(tts.uri as String, normalizedVolume, UUID.randomUUID().toString(),
         ttsDuration, getChimeBeforeHighPriorityTTS())
   } else {
-    BigDecimal announcementVolume = getAnnouncementVolume(normalizedVolume) as BigDecimal
-    componentPlayTextWithRestoreLocal(text, announcementVolume, voice)
+    componentPlayTextWithRestoreLocal(text, normalizedVolume, voice)
   }
 }
 
@@ -3079,6 +3079,9 @@ void playHighPriorityTrack(String uri, Object volume = null) {
   if(hasAudioClipCapability() == true && shouldUseAnnouncementAudioClip(true)) {
     playerLoadAudioClipHighPriority(uri, normalizedVolume)
   } else {
+    List args = [uri, normalizedVolume]
+    if(deferCommandToParentDuringGroupOperation('playHighPriorityTrackStream', args) ||
+        routeGroupedPlaybackCommandToCoordinator('playHighPriorityTrackStream', args)) { return }
     componentLoadStreamUrlLocal(uri, normalizedVolume, true)
   }
 }
@@ -3114,8 +3117,8 @@ void cancelAudioClip(String sonosClipId, String correlationId = null) {
 void devicePlayTextNoRestore(String text, BigDecimal volume = null, String voice = null) {
   volume = normalizePublicPlaybackVolume(volume)
   if(deferCommandToParentDuringGroupOperation('speakNoRestore', [text, volume, voice])) { return }
-  volume = getAnnouncementVolume(volume)
-  componentPlayTextNoRestoreLocal(text, volume, voice)
+  if(routeGroupedPlaybackCommandToCoordinator('playAnnouncementTextNoRestore', [text, volume, voice])) { return }
+  componentPlayTextNoRestoreLocal(text, getAnnouncementVolume(volume, true) as BigDecimal, voice)
 }
 
 // -----------------------------------------------------------------------------
@@ -3573,19 +3576,21 @@ void planGroupAnnouncementPlaybackRestore(Map plan, String correlationId) {
   planSetAnnouncementRestoreUri(plan, uri, snapshot.currentUriMetaData?.toString(), correlationId)
 }
 
-/** Restore the prior group level only if the announcement's volume is still active, unless forced after an immediate abort. */
+/** Restore the prior group level if the reading still matches the announcement or has yet to catch up. */
 void restoreTemporaryAnnouncementVolume(String correlationId, Integer previousVolume, Integer announcementVolume,
     Boolean forceRestore = false) {
   if(!correlationId || previousVolume == null || announcementVolume == null || previousVolume == announcementVolume) { return }
+  Boolean verifyRestore = forceRestore
   if(!forceRestore) {
     Integer currentVolume = getGroupVolumeState()
     if(currentVolume == null) { currentVolume = getPlayerVolume() }
-    if(currentVolume != announcementVolume) {
+    // Short streams can finish before the group volume event arrives.
+    verifyRestore = currentVolume == previousVolume
+    if(!verifyRestore && !matchesAnnouncementVolume(currentVolume, announcementVolume)) {
       logDebug("Skipping volume restore for ${correlationId}; volume changed to ${currentVolume} during the announcement")
       return
     }
   }
-  Boolean verifyRestore = false
   // Volume attributes lag the write, so the guard above cannot stop a second path from restoring again.
   synchronized(runtimeState) {
     if(runtimeState.announcementVolumeRestoreSent?.toString() == correlationId) {
@@ -3593,9 +3598,8 @@ void restoreTemporaryAnnouncementVolume(String correlationId, Integer previousVo
       return
     }
     runtimeState.announcementVolumeRestoreSent = correlationId
-    if(forceRestore) {
+    if(verifyRestore) {
       runtimeState.announcementVolumeRestoreVerify = correlationId
-      verifyRestore = true
     } else {
       runtimeState.remove('announcementVolumeRestoreVerify')
     }
@@ -3608,6 +3612,12 @@ void restoreTemporaryAnnouncementVolume(String correlationId, Integer previousVo
   }
 }
 
+/** Sonos can report a group average one point away from the requested announcement level. */
+@CompileStatic
+private static Boolean matchesAnnouncementVolume(Integer currentVolume, Integer announcementVolume) {
+  return currentVolume != null && Math.abs(currentVolume.intValue() - announcementVolume.intValue()) <= 1
+}
+
 /** Clear pending post-abort volume verification when a user volume command or newer announcement takes over. */
 @CompileStatic
 void invalidateAnnouncementVolumeRestoreVerification() {
@@ -3617,7 +3627,7 @@ void invalidateAnnouncementVolumeRestoreVerification() {
   }
 }
 
-/** Retry forced announcement volume restore once after 2s if Sonos rejected the back-to-back SetGroupVolume write (UPnPError 801). */
+/** Retry the restore once if the group still reports the temporary announcement volume. */
 void verifyAnnouncementVolumeRestore(Map data = null) {
   String correlationId = data?.correlationId?.toString()
   Integer previousVolume = data?.previousVolume instanceof Number
@@ -3642,7 +3652,7 @@ void verifyAnnouncementVolumeRestore(Map data = null) {
   if(!shouldCheck) { return }
   Integer currentVolume = getGroupVolumeState()
   if(currentVolume == null) { currentVolume = getPlayerVolume() }
-  if(currentVolume != announcementVolume) { return }
+  if(currentVolume == previousVolume || !matchesAnnouncementVolume(currentVolume, announcementVolume)) { return }
   logWarn("Retrying lagged group volume restore for ${correlationId}; level remained at ${currentVolume} instead of ${previousVolume}")
   componentSetGroupLevelLocal(new BigDecimal(previousVolume))
 }
@@ -9261,10 +9271,13 @@ void sendTransportCommandAttempt(Map active) {
     active.rejected = false
     active.sentAt = now()
     active.avtBoundary = stampParentPayload([:]).sequence
+    String source = commandName == 'stop' ? getLastTransportPlaybackSnapshot()?.currentUri?.toString() : null
+    Boolean tvStop = source?.startsWith('x-sonos-htastream:') == true
     logDebug("Sending UPnP transport command ${commandName} as ${action}, attempt ${active.attempts} (${active.id})")
     try {
       postSonosSoapAsync('transportCommandSoapCallback', params,
-          [transportCommandId: active.id, action: action, command: commandName, endpointHost: getDeviceIp()])
+          [transportCommandId: active.id, action: action, command: commandName, endpointHost: getDeviceIp(),
+           tvStop: tvStop])
       runIn(TRANSPORT_WATCHDOG_SECONDS, 'watchTransportCommand', [overwrite: true,
           data: [commandId: active.id]])
     } catch(Exception e) {
@@ -9276,7 +9289,8 @@ void sendTransportCommandAttempt(Map active) {
 }
 
 void transportCommandSoapCallback(AsyncResponse response, Map data = null) {
-  reportTransportEndpointFailure(response, data)
+  Boolean unsupportedTvStop = data?.tvStop == true && response?.status == 500 && upnpSoapErrorCode(response) == '701'
+  if(!unsupportedTvStop) { reportTransportEndpointFailure(response, data) }
   Boolean successStatus = response?.status == 200 && !response.hasError()
   Boolean confirmed = successStatus && transportSoapReply(response, data?.action?.toString()) != null
   if(successStatus && !confirmed) {
@@ -9289,6 +9303,10 @@ void transportCommandSoapCallback(AsyncResponse response, Map data = null) {
     if(active == null || !commandId || active.id?.toString() != commandId) { return }
     if(confirmed) {
       transportCommandSoapAcknowledged(commandId, "UPnP ${data?.action}")
+      return
+    }
+    if(unsupportedTvStop) {
+      finishTransportCommand(active, false, 'Sonos rejected Stop on TV input (UPnP 701); no retry')
       return
     }
     Integer responseStatus = response?.status as Integer
@@ -10235,6 +10253,12 @@ static Boolean isQueueOnlyUri(String uri) {
 
 /** Describe a failed SOAP response, including the UPnP errorCode from the fault body when present. */
 String describeSoapFailure(AsyncResponse response) {
+  String code = upnpSoapErrorCode(response)
+  return "HTTP ${response?.status}: ${response?.getErrorMessage()}${code ? ", UPnP error ${code}" : ''}".toString()
+}
+
+@CompileStatic
+String upnpSoapErrorCode(AsyncResponse response) {
   String detail = null
   try { detail = response?.getErrorData()?.toString() } catch(Exception ignored) { detail = null }
   String code = null
@@ -10243,7 +10267,7 @@ String describeSoapFailure(AsyncResponse response) {
     Integer end = detail.indexOf('<', start)
     if(end > start) { code = detail.substring(start + 'errorCode>'.length(), end).trim() }
   }
-  return "HTTP ${response?.status}: ${response?.getErrorMessage()}${code ? ", UPnP error ${code}" : ''}".toString()
+  return code
 }
 
 /** REPLACE of a container: RemoveAllTracksFromQueue -> AddURIToQueue -> SetAVTransportURI(queue) -> final callback. */
@@ -10436,8 +10460,9 @@ static BigDecimal resolveExplicitVolumeSentinel(BigDecimal volume) {
 }
 
 @CompileStatic
-Integer getAnnouncementVolume(BigDecimal requestedVolume) {
-  Integer currentVolume = getPlayerVolume()
+Integer getAnnouncementVolume(BigDecimal requestedVolume, Boolean useGroupVolume = false) {
+  Integer currentVolume = useGroupVolume && isGroupedAndCoordinator() ? getGroupVolumeState() : null
+  if(currentVolume == null) { currentVolume = getPlayerVolume() }
   Integer boost = getTTSBoostAmount()
   Integer resolvedVolume = calculateAnnouncementVolume(requestedVolume, currentVolume, boost)
   logDebug("Announcement volume: requested=${requestedVolume}, current=${currentVolume}, boost=${boost}, resolved=${resolvedVolume}")
@@ -10790,6 +10815,10 @@ String getLocalUpnpHostForGroupOperation() {
 }
 
 void componentPlayTextNoRestoreLocal(String text, BigDecimal volume = null, String voice = null) {
+  if(isGroupedAndNotCoordinator()) {
+    logWarn('Skipping direct stream TTS because this player is now a follower')
+    return
+  }
   logDebug("${device} play text ${text} (volume ${volume != null ? volume : 'not set'})")
   Map tts = textToSpeech(text, voice)
   String streamUrl = tts?.uri?.toString()
@@ -10874,7 +10903,12 @@ void componentPlayTextWithRestoreLocal(String text, BigDecimal volume = null, St
   String streamUrl = tts?.uri?.toString()
   if(!streamUrl) { logWarn('TTS did not return a stream URI'); return }
   Integer duration = coerceClipDuration(tts?.duration) ?: 30
-  componentPlayStreamWithRestoreLocal(streamUrl, duration, volume)
+  playAnnouncementStream(streamUrl, duration, volume)
+}
+
+void playAnnouncementStream(String streamUrl, Integer duration, BigDecimal volume) {
+  if(routeGroupedPlaybackCommandToCoordinator('playAnnouncementStream', [streamUrl, duration, volume])) { return }
+  componentPlayStreamWithRestoreLocal(streamUrl, duration, getAnnouncementVolume(volume, true) as BigDecimal)
 }
 
 void componentPlayStreamWithRestoreLocal(String streamUrl, Integer duration, BigDecimal volume = null, String retry = null, Map pending = null) {
@@ -10903,6 +10937,9 @@ void componentPlayStreamWithRestoreLocal(String streamUrl, Integer duration, Big
           runtimeState.streamTransportIntentGuid?.toString() != pending.intentGuid.toString()) {
         runtimeState.remove('pendingAnnouncementRequest')
         abortReason = 'superseded-by-newer-transport-intent'
+      } else if(isGroupedAndNotCoordinator()) {
+        if(retry) { runtimeState.remove('pendingAnnouncementRequest') }
+        abortReason = 'player-is-group-follower'
       } else if(retry && snapshot == null) {
         runtimeState.remove('pendingAnnouncementRequest')
         abortReason = 'no-usable-transport-snapshot'
@@ -11687,6 +11724,10 @@ void addURIToQueue(String enqueuedURI, String enqueuedURIMetaData = null) {
 }
 
 void componentLoadStreamUrlLocal(String streamUrl, BigDecimal volume = null, Boolean restoreVolumeAfterTrack = false) {
+  if(restoreVolumeAfterTrack == true && isGroupedAndNotCoordinator()) {
+    logWarn('Skipping direct stream track because this player is now a follower')
+    return
+  }
   logDebug("${device} play track ${streamUrl} (volume ${volume != null ? volume : 'not set'})")
   volume = resolveExplicitVolumeSentinel(volume)
   if(volume != null && restoreVolumeAfterTrack == true) {
@@ -11912,10 +11953,12 @@ void observeUpnpPlaybackSource(Map snapshot) {
   if(!(snapshot instanceof Map)) { return }
   String uri = snapshot.currentUri?.toString() ?: snapshot.trackUri?.toString()
   String itemClass = snapshot.currentUriClass?.toString()
-  Boolean isHomeTheater = uri?.startsWith('x-sonos-htastream:') == true ||
-      itemClass?.contains('linein.homeTheater') == true
-  Boolean isAirPlay = isAirPlayAudioSource(uri) || itemClass?.contains('linein.airplay') == true
-  if(!isHomeTheater && !isAirPlay && !itemClass) { return }
+  // Media URIs identify the source even when AVTransport retains an earlier input's metadata.
+  Boolean isMediaUri = uri != null && MEDIA_SOURCE_URI_PREFIXES.any { String prefix -> uri.startsWith(prefix) }
+  Boolean isHomeTheater = !isMediaUri && (uri?.startsWith('x-sonos-htastream:') == true ||
+      itemClass?.contains('linein.homeTheater') == true)
+  Boolean isAirPlay = !isMediaUri && (isAirPlayAudioSource(uri) || itemClass?.contains('linein.airplay') == true)
+  if(!isMediaUri && !isHomeTheater && !isAirPlay && !itemClass) { return }
   if(uri) { sendEvent(name: 'audioSource', value: uri) }
   String signalStatus = 'not-ht'
   if(isHomeTheater) {

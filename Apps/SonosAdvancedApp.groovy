@@ -6709,6 +6709,7 @@ void startNextGroupAnnouncement(String groupDni) {
       }
       return
     }
+    if(pendingGroupAssembly(groupDni) != null) { return }
     if(getActiveGroupOperation() != null) {
       logDebug("Deferring queued announcement for ${groupDni} while a Sonos group operation is active")
       runIn(2, 'startNextGroupAnnouncementCallback', [data: [groupDni: groupDni], overwrite: true])
@@ -7473,17 +7474,16 @@ void processGroupCommandRequest(Map data) {
 
     Map args = request.args instanceof Map ? (Map)request.args : [:]
     String requestId = request.requestId as String
-    logDebug("Processing group command ${command} for ${groupDni}${requestId ? " (${requestId})" : ''}")
 
     Map activeOperation = getActiveGroupOperation()
-    if(activeOperation && activeOperation.groupDni as String == groupDni &&
-        activeOperation.phase != 'COMPLETE' &&
-        isPlaybackCommandThatWaitsForTopology(command)) {
+    Map assembly = pendingGroupAssembly(groupDni)
+    if(isPlaybackCommandThatWaitsForTopology(command) && (assembly != null ||
+        (activeOperation?.groupDni == groupDni && activeOperation.phase != 'COMPLETE'))) {
       // Piston runs commonly send media or transport commands immediately after
       // explicit group activation. Hold transport commands until that requested
       // topology operation completes; Favorite and playlist loads go directly to the coordinator.
       logDebug("Waiting for topology change to complete before processing group command ${command} for ${groupDni}")
-      deferGroupCommandRequest(request)
+      deferGroupCommandRequest(assembly == null ? request : request + [assemblyToken: assembly.token])
       return
     }
     if(isGroupOperationCommand(command) && activeOperation && activeOperation.groupDni as String != groupDni) {
@@ -7491,6 +7491,7 @@ void processGroupCommandRequest(Map data) {
       return
     }
 
+    logDebug("Processing group command ${command} for ${groupDni}${requestId ? " (${requestId})" : ''}")
     try {
       Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
       String coordinatorId = groupDevice.getDataValue('groupCoordinatorId')
@@ -7501,11 +7502,10 @@ void processGroupCommandRequest(Map data) {
       List<String> followerIds = playerIds.findAll { String id -> id != resolvedCoordinatorId }
       List<ChildDeviceWrapper> playerDevices = playerIds.collect { String id -> rinconMap[id] }.findAll { it != null }
       ChildDeviceWrapper currentMediaCoordinator
-      if(isGroupOperationCommand(command)) {
-        // Removal commands speak for other groups only while their own group is on. Eviction never cancels its own
-        // group's assembly, which still has to form.
-        Boolean assembles = command in ['on', 'groupPlayers', 'joinPlayersToCoordinator']
-        Boolean claimsPlayers = assembles || getGroupOperationChildValue(groupDevice, 'switch') == 'on'
+      if(isGroupOperationCommand(command) && !(command in ['on', 'groupPlayers', 'joinPlayersToCoordinator'])) {
+        // Assembly commands handle conflicts in startGroupAssembly. Removal commands claim other groups' players
+        // only while their own group is on. Eviction leaves its own assembly running.
+        Boolean claimsPlayers = getGroupOperationChildValue(groupDevice, 'switch') == 'on'
         cancelPendingGroupAssemblies(groupDni, claimsPlayers ? playerIds : [], command != 'evictUnlistedPlayers')
       }
 
@@ -7720,7 +7720,8 @@ Boolean isPlayerPlaybackCommandThatWaitsForGroupOperation(String command) {
   return command in [
     'play', 'pause', 'stop', 'nextTrack', 'previousTrack', 'setTrack', 'selectLineIn', 'selectTV', 'playTrack',
     'playHighPriorityTrack', 'loadAudioClip', 'loadHighPriorityAudioClip',
-    'speak', 'speakNoRestore', 'playHighPriorityTTS',
+    'speak', 'speakNoRestore', 'playHighPriorityTTS', 'playTextAndRestore', 'playTextAndResume',
+    'playAnnouncementStream', 'playAnnouncementTextNoRestore', 'playHighPriorityTrackStream',
     'setRepeatMode', 'repeatOne', 'repeatAll', 'repeatNone',
     'setShuffle', 'shuffleOn', 'shuffleOff', 'setCrossfade', 'enableCrossfade', 'disableCrossfade'
   ]
@@ -7809,8 +7810,7 @@ void deferGroupCommandRequest(Map request) {
     }
     deferred.add(request)
     atomicState[DEFERRED_GROUP_COMMANDS_STATE_KEY] = deferred
-    Map activeOperation = getActiveGroupOperation()
-    logDebug("Deferring group command ${request.command} for ${request.groupDni} until group operation ${activeOperation?.operationId ?: '(unknown)'} completes; phase=${activeOperation?.phase ?: 'unknown'}, queueDepth=${deferred.size()}")
+    logDebug("Deferring group command ${request.command} for ${request.groupDni}; queueDepth=${deferred.size()}")
   }
 }
 
@@ -7822,15 +7822,15 @@ void drainDeferredGroupOperationCommands() {
     List<Map> deferred = atomicState[DEFERRED_GROUP_COMMANDS_STATE_KEY] instanceof List
         ? (List<Map>)atomicState[DEFERRED_GROUP_COMMANDS_STATE_KEY]
         : []
-    atomicState.remove(DEFERRED_GROUP_COMMANDS_STATE_KEY)
-    if(deferred.isEmpty()) { return }
-
-    Map nextRequest = deferred.remove(0)
-    if(!deferred.isEmpty()) {
-      atomicState[DEFERRED_GROUP_COMMANDS_STATE_KEY] = deferred
+    Integer ready = deferred.findIndexOf { Map request ->
+      !isPlaybackCommandThatWaitsForTopology(request.command as String) || pendingGroupAssembly(request.groupDni as String) == null
     }
+    if(ready < 0) { return }
+    Map nextRequest = deferred.remove(ready.intValue())
+    if(deferred.isEmpty()) { atomicState.remove(DEFERRED_GROUP_COMMANDS_STATE_KEY) }
+    else { atomicState[DEFERRED_GROUP_COMMANDS_STATE_KEY] = deferred }
     logDebug("Draining deferred group command ${nextRequest.command} for ${nextRequest.groupDni}; remaining=${deferred.size()}")
-    processGroupCommandRequest([request: nextRequest])
+    if(nextRequest.assemblyToken == null) { processGroupCommandRequest([request: nextRequest]) }
     if(atomicState[DEFERRED_GROUP_COMMANDS_STATE_KEY] instanceof List && !getActiveGroupOperation()) {
       runIn(1, 'drainDeferredGroupOperationCommands', [overwrite: true])
     }
@@ -7895,17 +7895,19 @@ void handleJoinAdditiveGroupImmediate(ChildDeviceWrapper groupDevice) {
 }
 
 /**
- * Assemble a group at once, or record it as pending when a detach has to happen first. Pending assemblies advance on
- * topology publication (evaluatePendingGroupAssemblies); checkPendingGroupAssembly covers changes that never arrive.
+ * Reuse an in-flight assembly for the same target and mode. Pending assemblies advance on topology publication
+ * (evaluatePendingGroupAssemblies); checkPendingGroupAssembly covers changes that never arrive.
  */
 void startGroupAssembly(ChildDeviceWrapper groupDevice, String mode) {
   synchronized(appLock('work')) {
     String groupDni = groupDevice.getDeviceNetworkId()
     List<String> requiredIds = (List<String>)getDeviceDataExactTarget(groupDevice).requiredPlayerIds
+    Map pending = pendingGroupAssembly(groupDni)
+    if(pending?.mode == mode && pending.requiredPlayerIds == requiredIds) { return }
     cancelPendingGroupAssemblies(groupDni, requiredIds)
     Map assembly = [token: UUID.randomUUID().toString(), mode: mode, startedAt: now(),
       requiredPlayerIds: requiredIds, preservedPlayerIds: [], detachSentAt: [:], detachRequests: 0]
-    if(!advanceGroupAssembly(groupDevice, assembly, false)) { return }
+    if(!advanceGroupAssembly(groupDevice, assembly, false) && !assembly.finalPlayerIds) { return }
     appMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)[groupDni] = assembly
     scheduleGroupAssemblyCheck(groupDni, assembly)
   }
@@ -7915,6 +7917,36 @@ Boolean advanceGroupAssembly(ChildDeviceWrapper groupDevice, Map assembly, Boole
   return assembly.mode == GROUPING_MODE_ADDITIVE
       ? assembleAdditiveGroup(groupDevice, assembly, resend)
       : assembleExactGroup(groupDevice, assembly, resend)
+}
+
+Map pendingGroupAssembly(String groupDni) {
+  return appMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)[groupDni]
+}
+
+Boolean assemblyIncludesPlayer(Map assembly, String playerId) {
+  return playerId != null && (assembly.requiredPlayerIds.contains(playerId) ||
+      assembly.preservedPlayerIds.contains(playerId) || assembly.finalPlayerIds?.contains(playerId))
+}
+
+Map pendingPlayerGroupAssembly(String playerId) {
+  return appMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY).values().find { Map assembly ->
+    assemblyIncludesPlayer(assembly, playerId)
+  }
+}
+
+Boolean groupAssemblyConfirmed(ChildDeviceWrapper groupDevice, String mode, List<String> expectedPlayerIds) {
+  String coordinatorId = groupDevice.getDataValue('groupCoordinatorId')?.trim()
+  ChildDeviceWrapper coordinator = buildRinconMap()[coordinatorId]
+  List<String> members = normalizeGroupPlayerIds(getGroupOperationChildValue(coordinator, 'groupPlayerIds'))
+  return isSonosCoordinator(coordinator) &&
+      getGroupOperationChildValue(coordinator, 'groupCoordinatorId') == coordinatorId &&
+      members.containsAll(expectedPlayerIds) &&
+      (mode == GROUPING_MODE_ADDITIVE || members.size() == expectedPlayerIds.size())
+}
+
+void awaitGroupAssemblyConfirmation(Map assembly, List<String> playerIds) {
+  assembly.finalPlayerIds = playerIds
+  assembly.confirmBy = now() + GROUP_ASSEMBLY_CHECK_MS
 }
 
 /** Send a detach for players not yet asked to leave sourceId; resend repeats requests a full check-up old. */
@@ -7936,7 +7968,8 @@ void sendAssemblyDetach(Map assembly, ChildDeviceWrapper detachDevice, String so
 }
 
 void scheduleGroupAssemblyCheck(String groupDni, Map assembly) {
-  Long remaining = (assembly.startedAt as Long) + GROUP_ASSEMBLY_DEADLINE_MS - now()
+  Long deadline = assembly.finalPlayerIds ? assembly.confirmBy as Long : (assembly.startedAt as Long) + GROUP_ASSEMBLY_DEADLINE_MS
+  Long remaining = deadline - now()
   runInMillis(Math.max(1L, Math.min(GROUP_ASSEMBLY_CHECK_MS, remaining)), 'checkPendingGroupAssembly',
       [data: [groupDni: groupDni, token: assembly.token], overwrite: false])
 }
@@ -7947,32 +7980,55 @@ void cancelPendingGroupAssemblies(String groupDni, Collection<String> playerIds,
     Map<String, Map> pending = appMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)
     List<String> superseded = pending.findAll { String dni, Map assembly ->
       dni == groupDni ? cancelOwn : ((List<String>)assembly.requiredPlayerIds + (List<String>)assembly.preservedPlayerIds +
-          (List<String>)assembly.waitingForPlayerIds).any { String pid -> playerIds?.contains(pid) }
+          ((List<String>)assembly.waitingForPlayerIds ?: []) + ((List<String>)assembly.finalPlayerIds ?: [])).any { String pid -> playerIds?.contains(pid) }
     }.keySet().toList()
     superseded.each { String dni ->
-      pending.remove(dni)
+      finishPendingGroupAssembly(dni, pending[dni], false)
       logDebug("Pending group assembly for ${dni} superseded by a newer command")
     }
     saveAppMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY, pending)
   }
 }
 
-void removePendingGroupAssembly(String groupDni) {
-  Map<String, Map> pending = appMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)
-  pending.remove(groupDni)
-  saveAppMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY, pending)
+void finishPendingGroupAssembly(String groupDni, Map assembly, Boolean confirmed) {
+  appMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY).remove(groupDni)
+  finishAssemblyDeferredRequests(DEFERRED_GROUP_COMMANDS_STATE_KEY, assembly.token as String, confirmed)
+  finishAssemblyDeferredRequests(DEFERRED_PLAYER_COMMANDS_STATE_KEY, assembly.token as String, confirmed)
+  Map queue = appMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY)[groupDni]
+  if(queue?.pending) {
+    if(confirmed) {
+      String coordinatorId = getChildDevice(groupDni)?.getDataValue('groupCoordinatorId')
+      ((List<Map>)queue.pending).each { Map item -> item.coordinatorId = coordinatorId }
+      runInMillis(1, 'startNextGroupAnnouncementCallback', [data: [groupDni: groupDni], overwrite: false])
+    } else {
+      queue.pending = []
+    }
+  }
+  scheduleDeferredGroupCommandDrains()
+}
+
+/** Only topology confirmation releases commands tied to this assembly. After a reload, its token stays unreleased. */
+void finishAssemblyDeferredRequests(String key, String token, Boolean confirmed) {
+  List<Map> deferred = atomicState[key] as List<Map>
+  if(!deferred) { return }
+  List<Map> remaining = []
+  deferred.each { Map request ->
+    if(request.assemblyToken != token) {
+      remaining.add(request)
+    } else if(confirmed) {
+      request.remove('assemblyToken')
+      remaining.add(request)
+    }
+  }
+  if(remaining.isEmpty()) { atomicState.remove(key) }
+  else { atomicState[key] = remaining }
 }
 
 /** New topology was published: take the next step for every assembly it unblocks. Never resends. */
 void evaluatePendingGroupAssemblies() {
   synchronized(appLock('work')) {
     new LinkedHashMap<String, Map>(appMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)).each { String groupDni, Map assembly ->
-      // Past the deadline only the timed check-up may act, so a late event cannot revive an old command.
-      if(now() - (assembly.startedAt as Long) >= GROUP_ASSEMBLY_DEADLINE_MS) { return }
-      ChildDeviceWrapper groupDevice = getChildDevice(groupDni)
-      if(groupDevice == null || !advanceGroupAssembly(groupDevice, assembly, false)) {
-        removePendingGroupAssembly(groupDni)
-      }
+      updatePendingGroupAssembly(groupDni, assembly, false)
     }
   }
 }
@@ -7981,20 +8037,39 @@ void evaluatePendingGroupAssemblies() {
 void checkPendingGroupAssembly(Map data = [:]) {
   synchronized(appLock('work')) {
     String groupDni = data?.groupDni as String
-    Map assembly = appMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)[groupDni]
+    Map assembly = pendingGroupAssembly(groupDni)
     if(assembly == null || assembly.token != data?.token) { return }
-    ChildDeviceWrapper groupDevice = getChildDevice(groupDni)
-    Boolean expired = now() - (assembly.startedAt as Long) >= GROUP_ASSEMBLY_DEADLINE_MS
-    if(groupDevice == null || !advanceGroupAssembly(groupDevice, assembly, !expired)) {
-      removePendingGroupAssembly(groupDni)
-      return
-    }
-    if(!expired) {
+    updatePendingGroupAssembly(groupDni, assembly, true)
+  }
+}
+
+void updatePendingGroupAssembly(String groupDni, Map assembly, Boolean timer) {
+  ChildDeviceWrapper groupDevice = getChildDevice(groupDni)
+  if(groupDevice == null) {
+    finishPendingGroupAssembly(groupDni, assembly, false)
+    return
+  }
+  if(assembly.finalPlayerIds) {
+    if(groupAssemblyConfirmed(groupDevice, assembly.mode as String, (List<String>)assembly.finalPlayerIds)) {
+      finishPendingGroupAssembly(groupDni, assembly, true)
+    } else if(timer && now() >= (assembly.confirmBy as Long)) {
+      logWarn("Group assembly for ${groupDni} was not confirmed; discarding deferred playback")
+      finishPendingGroupAssembly(groupDni, assembly, false)
+    } else if(timer) {
       scheduleGroupAssemblyCheck(groupDni, assembly)
-      return
     }
-    removePendingGroupAssembly(groupDni)
-    forceGroupAssembly(groupDevice, assembly)
+    return
+  }
+  Boolean expired = now() - (assembly.startedAt as Long) >= GROUP_ASSEMBLY_DEADLINE_MS
+  if(expired && !timer) { return }
+  Boolean waitingForDetach = advanceGroupAssembly(groupDevice, assembly, timer && !expired)
+  if(waitingForDetach && expired) { forceGroupAssembly(groupDevice, assembly) }
+  if(assembly.finalPlayerIds || (waitingForDetach && !expired)) {
+    if(timer) { scheduleGroupAssemblyCheck(groupDni, assembly) }
+  } else {
+    Boolean confirmed = !waitingForDetach &&
+        groupAssemblyConfirmed(groupDevice, assembly.mode as String, (List<String>)assembly.requiredPlayerIds)
+    finishPendingGroupAssembly(groupDni, assembly, confirmed)
   }
 }
 
@@ -8018,6 +8093,7 @@ void forceGroupAssembly(ChildDeviceWrapper groupDevice, Map assembly) {
       ? additiveRoster(coordinatorId, requiredIds, assembly)
       : [coordinatorId] + requiredIds.findAll { String pid -> pid != coordinatorId }
   if(ordered.size() > 1) {
+    awaitGroupAssemblyConfirmation(assembly, ordered)
     desiredDevice.playerCreateGroupRequest(JsonOutput.toJson([args: [ordered, null]]))
   }
 }
@@ -8080,6 +8156,7 @@ Boolean assembleExactGroup(ChildDeviceWrapper groupDevice, Map assembly, Boolean
     List<String> ordered = [coordinatorId] + requiredIds.findAll { String pid -> pid != coordinatorId }
     if(ordered.size() > 1) {
       logDebug("on() creating exact group ${ordered} with coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
+      awaitGroupAssemblyConfirmation(assembly, ordered)
       desiredDevice.playerCreateGroupRequest(JsonOutput.toJson([args: [ordered, null]]))
     } else {
       logDebug("on() already exact singleton for ${groupDevice.getDeviceNetworkId()}")
@@ -8090,6 +8167,7 @@ Boolean assembleExactGroup(ChildDeviceWrapper groupDevice, Map assembly, Boolean
     // coordinator claims coordinatorId but isGroupCoordinator still off — treat as detached, assemble by create
     List<String> ordered = [coordinatorId] + requiredIds.findAll { String pid -> pid != coordinatorId }
     logDebug("on() creating exact group ${ordered} with coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
+    awaitGroupAssemblyConfirmation(assembly, ordered)
     desiredDevice.playerCreateGroupRequest(JsonOutput.toJson([args: [ordered, null]]))
     return false
   }
@@ -8098,6 +8176,7 @@ Boolean assembleExactGroup(ChildDeviceWrapper groupDevice, Map assembly, Boolean
   if(extras.isEmpty() && missing.isEmpty()) {
     return false
   }
+  awaitGroupAssemblyConfirmation(assembly, requiredIds)
   if(extras && missing) {
     logDebug("on() evicting ${extras} and adding ${missing} in one step for ${groupDevice.getDeviceNetworkId()}")
     desiredDevice.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [missing, extras]]))
@@ -8182,16 +8261,19 @@ Boolean assembleAdditiveGroup(ChildDeviceWrapper groupDevice, Map assembly, Bool
   if(isSolo) {
     List<String> ordered = additiveRoster(coordinatorId, requiredIds, assembly)
     logDebug("joinPlayersToCoordinator() creating group ${ordered} with coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
+    awaitGroupAssemblyConfirmation(assembly, ordered)
     desiredDevice.playerCreateGroupRequest(JsonOutput.toJson([args: [ordered, null]]))
     return false
   }
   if(!desiredIsCoordinator) {
     List<String> ordered = additiveRoster(coordinatorId, requiredIds, assembly)
     logDebug("joinPlayersToCoordinator() creating group ${ordered} with coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
+    awaitGroupAssemblyConfirmation(assembly, ordered)
     desiredDevice.playerCreateGroupRequest(JsonOutput.toJson([args: [ordered, null]]))
     return false
   }
   logDebug("joinPlayersToCoordinator() adding ${missing} to coordinator ${coordinatorId} for ${groupDevice.getDeviceNetworkId()}")
+  awaitGroupAssemblyConfirmation(assembly, membersOfDesired + missing)
   desiredDevice.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [missing, []]]))
   return false
 }
@@ -10981,12 +11063,16 @@ void finishGroupOperation(Map operation, String status, String errorCode = null,
       storeGroupingContext(operation)
     }
     atomicState.remove(GROUP_OPERATION_STATE_KEY)
-    if(atomicState[DEFERRED_GROUP_COMMANDS_STATE_KEY] instanceof List) {
-      runIn(1, 'drainDeferredGroupOperationCommands', [overwrite: true])
-    }
-    if(atomicState[DEFERRED_PLAYER_COMMANDS_STATE_KEY] instanceof List) {
-      runIn(1, 'drainDeferredGroupPlayerCommands', [overwrite: true])
-    }
+    scheduleDeferredGroupCommandDrains()
+  }
+}
+
+void scheduleDeferredGroupCommandDrains() {
+  if(atomicState[DEFERRED_GROUP_COMMANDS_STATE_KEY]) {
+    runIn(1, 'drainDeferredGroupOperationCommands', [overwrite: true])
+  }
+  if(atomicState[DEFERRED_PLAYER_COMMANDS_STATE_KEY]) {
+    runIn(1, 'drainDeferredGroupPlayerCommands', [overwrite: true])
   }
 }
 
@@ -11029,7 +11115,7 @@ void deferGroupPlayerCommand(Map request) {
     }
     deferred.add(request)
     atomicState[DEFERRED_PLAYER_COMMANDS_STATE_KEY] = deferred
-    logDebug("Deferring player command ${request.command} from ${request.playerDni} until the active group operation completes")
+    logDebug("Deferring player command ${request.command} from ${request.playerDni}; queueDepth=${deferred.size()}")
   }
 }
 
@@ -11043,12 +11129,15 @@ void drainDeferredGroupPlayerCommands() {
     List<Map> deferred = atomicState[DEFERRED_PLAYER_COMMANDS_STATE_KEY] instanceof List
         ? (List<Map>)atomicState[DEFERRED_PLAYER_COMMANDS_STATE_KEY]
         : []
-    atomicState.remove(DEFERRED_PLAYER_COMMANDS_STATE_KEY)
-    if(deferred.isEmpty()) { return }
-
-    Map nextRequest = deferred.remove(0)
-    if(!deferred.isEmpty()) { atomicState[DEFERRED_PLAYER_COMMANDS_STATE_KEY] = deferred }
-    processPlayerCommandRequest([request: nextRequest])
+    Integer ready = deferred.findIndexOf { Map request ->
+      String playerId = getChildDevice(request.playerDni as String)?.getDataValue('id')
+      pendingPlayerGroupAssembly(playerId) == null
+    }
+    if(ready < 0) { return }
+    Map nextRequest = deferred.remove(ready.intValue())
+    if(deferred.isEmpty()) { atomicState.remove(DEFERRED_PLAYER_COMMANDS_STATE_KEY) }
+    else { atomicState[DEFERRED_PLAYER_COMMANDS_STATE_KEY] = deferred }
+    if(nextRequest.assemblyToken == null) { processPlayerCommandRequest([request: nextRequest]) }
     if(atomicState[DEFERRED_PLAYER_COMMANDS_STATE_KEY] instanceof List && !getActiveGroupOperation()) {
       runIn(1, 'drainDeferredGroupPlayerCommands', [overwrite: true])
     }
@@ -11144,11 +11233,12 @@ void processPlayerCommandRequest(Map data) {
     }
     Map activeOperation = getActiveGroupOperation()
     String sourcePlayerId = source.getDataValue('id') as String
-    if(activeOperation && activeOperation.phase != 'COMPLETE' &&
-        normalizeGroupPlayerIds(activeOperation.requiredPlayerIds).contains(sourcePlayerId) &&
-        isPlayerPlaybackCommandThatWaitsForGroupOperation(command)) {
+    Map assembly = pendingPlayerGroupAssembly(sourcePlayerId)
+    if(isPlayerPlaybackCommandThatWaitsForGroupOperation(command) && (assembly != null ||
+        (activeOperation && activeOperation.phase != 'COMPLETE' &&
+            normalizeGroupPlayerIds(activeOperation.requiredPlayerIds).contains(sourcePlayerId)))) {
       logDebug("Waiting for topology change to complete before processing player command ${command} from ${playerDni}")
-      deferGroupPlayerCommand(request)
+      deferGroupPlayerCommand(assembly == null ? request : request + [assemblyToken: assembly.token])
       return
     }
 
@@ -11294,6 +11384,28 @@ void processPlayerCommandRequest(Map data) {
             args.size() > 2 ? args[2] as String : null,
             args.size() > 3 ? (args[3] as Integer) : 0
           )
+          break
+        case 'playAnnouncementStream':
+          String streamUri = args.size() > 0 ? args[0] as String : null
+          if(!streamUri) { break }
+          Integer duration = args.size() > 1 && args[1] != null ? args[1] as Integer : 30
+          BigDecimal requestedStreamVolume = toBigDecimal(args.size() > 2 ? args[2] : null)
+          coordinator.componentPlayStreamWithRestoreLocal(
+              streamUri, duration, coordinator.getAnnouncementVolume(requestedStreamVolume, true) as BigDecimal)
+          break
+        case 'playAnnouncementTextNoRestore':
+          String announcementText = args.size() > 0 ? args[0] as String : null
+          if(!announcementText) { break }
+          BigDecimal requestedTextVolume = toBigDecimal(args.size() > 1 ? args[1] : null)
+          coordinator.componentPlayTextNoRestoreLocal(announcementText,
+              coordinator.getAnnouncementVolume(requestedTextVolume, true) as BigDecimal,
+              args.size() > 2 ? args[2] as String : null)
+          break
+        case 'playHighPriorityTrackStream':
+          String trackUri = args.size() > 0 ? args[0] as String : null
+          if(trackUri) {
+            coordinator.componentLoadStreamUrlLocal(trackUri, toBigDecimal(args.size() > 1 ? args[1] : null), true)
+          }
           break
         case 'speak':
           source.devicePlayText(

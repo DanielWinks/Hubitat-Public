@@ -45,6 +45,23 @@ class SonosAppPlayerDouble extends ChildDeviceWrapper {
   Integer codeRevisionMigrations = 0
   void applyCodeRevisionMigration() { codeRevisionMigrations++ }
 
+  Integer getAnnouncementVolume(BigDecimal requested, Boolean useGroupVolume) {
+    assert useGroupVolume
+    return requested == -1G ? 0 : ((requested ?: currentValues.groupVolume) as Integer) + 4
+  }
+
+  void componentLoadStreamUrlLocal(String uri, BigDecimal volume, Boolean restoreVolume) {
+    commands << [name: 'trackStream', args: [uri, volume, restoreVolume]]
+  }
+
+  void componentPlayStreamWithRestoreLocal(String uri, Integer duration, BigDecimal volume) {
+    commands << [name: 'streamWithRestore', args: [uri, duration, volume]]
+  }
+
+  void componentPlayTextNoRestoreLocal(String text, BigDecimal volume, String voice) {
+    commands << [name: 'textNoRestore', args: [text, volume, voice]]
+  }
+
   Object getSetting(String name) { reads << "getSetting:${name}".toString(); return settings[name] }
   Object currentValue(String n, boolean skipCache = false) { reads << "currentValue:${n}".toString(); return currentValues[n] }
   void setGroupVolume(BigDecimal level, BigDecimal duration = null) { commands << [name: 'setGroupVolume', level: level] }
@@ -150,6 +167,8 @@ class SonosAppPlayerDouble extends ChildDeviceWrapper {
   void updateBatchPlaybackState(String json) { refreshedPlaybackUpdates << json }
   void playerPlay() { commands << [name: 'playerPlay'] }
   void play() { commands << [name: 'play'] }
+  void devicePlayTrack(String uri, BigDecimal volume) { commands << [name: 'devicePlayTrack', uri: uri] }
+  void setTrack(String uri) { commands << [name: 'setTrack', uri: uri] }
   Map getFavoritesMap() { return favoritesMap }
   Map getPlaylistsMap() { return playlistsMap }
   void getFavorites() { commands << [name: 'getFavorites'] }
@@ -1633,8 +1652,8 @@ class SonosAdvancedAppSpec extends Specification {
     then:
     creates()*.playerIds == [['RINCON_COORD', 'RINCON_FOLLOW', 'RINCON_SECOND']]
     detaches().isEmpty()
-    assemblyChecks().isEmpty()
-    appScript.appMemoryMap('pendingGroupAssemblies').isEmpty()
+    assemblyChecks().size() == 1
+    appScript.appMemoryMap('pendingGroupAssemblies')['GROUP-DNI'].finalPlayerIds == creates()[0].playerIds
     appScript.logs.every { !it.toString().contains('Group command on failed') }
   }
 
@@ -1655,7 +1674,7 @@ class SonosAdvancedAppSpec extends Specification {
     coordinator.commands.findAll { it.name == 'playerModifyGroupMembers' } ==
         [[name: 'playerModifyGroupMembers', add: ['RINCON_FOLLOW'], remove: []]]
     detaches().isEmpty()
-    assemblyChecks().isEmpty()
+    assemblyChecks().size() == 1
   }
 
   def "on() detaches its coordinator from another group and schedules one check-up at 8 seconds"() {
@@ -1690,6 +1709,7 @@ class SonosAdvancedAppSpec extends Specification {
     clock.millis += 1500L
     makeCoordinatorSolo()
     appScript.evaluatePendingGroupAssemblies()
+    makeAnnouncementRosterExact()
     appScript.evaluatePendingGroupAssemblies()
     checkAfter(clock, 6000L)
 
@@ -1697,6 +1717,182 @@ class SonosAdvancedAppSpec extends Specification {
     detaches().size() == 1
     creates()*.playerIds == [['RINCON_COORD', 'RINCON_FOLLOW']]
     assemblyChecks().isEmpty()
+  }
+
+  def "#command waits for the final roster after #activation"() {
+    given:
+    arrangeCoordinatorInOldGroup()
+    appScript.processGroupCommandRequest([request: request(activation)])
+    Map playback = request(command, [uri: 'http://example.test/track.mp3', volume: '10'], 2)
+
+    when:
+    appScript.processGroupCommandRequest([request: playback])
+    appScript.processPlayerCommandRequest([request: [playerDni: follower.deviceNetworkId, command: 'play']])
+    makeCoordinatorSolo()
+    appScript.evaluatePendingGroupAssemblies()
+    appScript.drainDeferredGroupOperationCommands()
+    appScript.drainDeferredGroupPlayerCommands()
+
+    then:
+    creates().size() == 1
+    appScript.atomicState.deferredGroupOperationCommands*.requestId == [playback.requestId]
+    appScript.atomicState.deferredGroupPlayerCommands*.command == ['play']
+    [coordinator, follower, extra].every { player ->
+      player.commands.every { !(it.name in [dispatch, 'playerPlay']) }
+    }
+    appScript.asyncCalls.every { it.cb != 'audioClipPostCallback' }
+
+    when:
+    String roster = creates()[0].playerIds.join(',')
+    [coordinator, follower].each { player ->
+      player.currentValues.groupPlayerIds = roster
+      player.currentValues.groupCoordinatorId = 'RINCON_COORD'
+      player.currentValues.groupId = 'GROUP-C'
+    }
+    appScript.evaluatePendingGroupAssemblies()
+    appScript.drainDeferredGroupOperationCommands()
+    appScript.drainDeferredGroupPlayerCommands()
+
+    then:
+    coordinator.commands.count { it.name == 'playerPlay' } == 1
+    follower.commands.empty
+    !appScript.atomicState.deferredGroupOperationCommands
+    !appScript.atomicState.deferredGroupPlayerCommands
+    if(dispatch) {
+      assert coordinator.commands.count { it.name == dispatch } == 1
+    } else {
+      assert appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'].active.coordinatorId == 'RINCON_COORD'
+    }
+
+    where:
+    activation                 | command         | dispatch
+    'on'                       | 'play'          | 'play'
+    'groupPlayers'             | 'playTrack'     | 'devicePlayTrack'
+    'joinPlayersToCoordinator' | 'setTrack'      | 'setTrack'
+    'on'                       | 'playAudioClip' | null
+  }
+
+  def "an announcement already queued waits for one-step assembly and uses the confirmed coordinator"() {
+    given:
+    arrangeFollowerInOldGroup()
+    appScript.processGroupCommandRequest([request: request('on')])
+    Map item = [correlationId: 'queued-clip', command: 'playAudioClip', uri: 'http://example.test/clip.mp3',
+        coordinatorId: 'RINCON_FOLLOW', playerIds: ['RINCON_COORD', 'RINCON_FOLLOW']]
+    Map queue = [pending: [item]]
+    appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'] = queue
+
+    when:
+    appScript.startNextGroupAnnouncement('GROUP-DNI')
+
+    then:
+    queue.pending == [item]
+    queue.active == null
+    appScript.asyncCalls.every { it.cb != 'audioClipPostCallback' }
+
+    when:
+    makeAnnouncementRosterExact()
+    follower.currentValues.groupCoordinatorId = 'RINCON_COORD'
+    follower.currentValues.groupId = 'GROUP-C'
+    appScript.evaluatePendingGroupAssemblies()
+    runScheduledCallbacks(['startNextGroupAnnouncementCallback'])
+
+    then:
+    queue.active.coordinatorId == 'RINCON_COORD'
+    queue.pending.empty
+  }
+
+  def "repeated on() preserves queued and deferred announcements while waiting for #phase"() {
+    given:
+    arrangeCoordinatorInOldGroup()
+    appScript.processGroupCommandRequest([request: request('on')])
+    if(phase == 'final roster') {
+      makeCoordinatorSolo()
+      appScript.evaluatePendingGroupAssemblies()
+    }
+    Map item = [correlationId: 'queued-clip', command: 'playAudioClip', uri: 'http://example.test/queued.mp3',
+        coordinatorId: 'RINCON_FOLLOW', playerIds: ['RINCON_COORD', 'RINCON_FOLLOW']]
+    Map queue = [pending: [item]]
+    appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'] = queue
+    Map clip = request('playAudioClip', [uri: 'http://example.test/deferred.mp3'], 2)
+    appScript.processGroupCommandRequest([request: clip])
+    String token = appScript.pendingGroupAssembly('GROUP-DNI').token
+    Integer createCount = creates().size()
+
+    when:
+    appScript.processGroupCommandRequest([request: request('on', [:], 3)])
+    appScript.startNextGroupAnnouncement('GROUP-DNI')
+
+    then:
+    appScript.pendingGroupAssembly('GROUP-DNI').token == token
+    appScript.atomicState.deferredGroupOperationCommands*.assemblyToken == [token]
+    queue.pending == [item]
+    queue.active == null
+    detaches().size() == 1
+    creates().size() == createCount
+    assemblyChecks().size() == 1
+
+    when:
+    if(phase == 'detach') {
+      makeCoordinatorSolo()
+      appScript.evaluatePendingGroupAssemblies()
+    }
+    makeAnnouncementRosterExact()
+    follower.currentValues.groupCoordinatorId = 'RINCON_COORD'
+    follower.currentValues.groupId = 'GROUP-C'
+    appScript.evaluatePendingGroupAssemblies()
+    runScheduledCallbacks(['startNextGroupAnnouncementCallback'])
+    appScript.drainDeferredGroupOperationCommands()
+
+    then:
+    queue.active.correlationId == 'queued-clip'
+    queue.active.coordinatorId == 'RINCON_COORD'
+    queue.pending*.uri == ['http://example.test/deferred.mp3']
+    !appScript.atomicState.deferredGroupOperationCommands
+    creates().size() == 1
+
+    where:
+    phase << ['detach', 'final roster']
+  }
+
+  def "an unconfirmed forced group discards waiting playback"() {
+    given:
+    Map clock = arrangeCoordinatorInOldGroup()
+    appScript.processGroupCommandRequest([request: request('on')])
+    appScript.processGroupCommandRequest([request: request('play', [:], 2)])
+
+    when:
+    3.times { checkAfter(clock, 8000L) }
+
+    then:
+    creates().size() == 1
+    appScript.atomicState.deferredGroupOperationCommands*.command == ['play']
+
+    when:
+    checkAfter(clock, 8000L)
+    appScript.drainDeferredGroupOperationCommands()
+
+    then:
+    !appScript.atomicState.deferredGroupOperationCommands
+    appScript.appMemoryMap('pendingGroupAssemblies').isEmpty()
+    [coordinator, follower, extra].every { it.commands.every { command -> command.name != 'play' } }
+  }
+
+  def "a code reload cannot replay playback from an assembly that was never confirmed"() {
+    given:
+    arrangeCoordinatorInOldGroup()
+    appScript.processGroupCommandRequest([request: request('on')])
+    appScript.processGroupCommandRequest([request: request('play', [:], 2)])
+    appScript.processPlayerCommandRequest([request: [playerDni: follower.deviceNetworkId, command: 'play']])
+
+    when:
+    appScript.resetAppRuntimeMemory()
+    appScript.drainDeferredGroupOperationCommands()
+    appScript.drainDeferredGroupPlayerCommands()
+
+    then:
+    !appScript.atomicState.deferredGroupOperationCommands
+    !appScript.atomicState.deferredGroupPlayerCommands
+    [coordinator, follower, extra].every { it.commands.every { command -> !(command.name in ['play', 'playerPlay']) } }
   }
 
   def "ZGT publication queues an evaluation only while an assembly is pending"() {
@@ -1734,7 +1930,7 @@ class SonosAdvancedAppSpec extends Specification {
     then:
     detaches().size() == 3
     creates()*.playerIds == [['RINCON_COORD', 'RINCON_FOLLOW']]
-    assemblyChecks().isEmpty()
+    assemblyChecks().size() == 1
     appScript.logs.any { it.toString().contains('assembly timed out after 24s') &&
         it.toString().contains('3 detach request(s)') && it.toString().contains('RINCON_EXTRA') }
   }
@@ -1989,8 +2185,9 @@ class SonosAdvancedAppSpec extends Specification {
 
     then: 'no detach from the stale group; the group is created directly'
     extra.commands.every { it.name != 'playerModifyGroupMembers' }
-    appScript.scheduled.every { List job -> job[1] != 'checkPendingGroupAssembly' }
-    coordinator.commands.any { it.name == 'playerCreateGroup' }
+    assemblyChecks().size() == 1
+    creates()*.playerIds == [['RINCON_COORD', 'RINCON_FOLLOW']]
+    appScript.appMemoryMap('pendingGroupAssemblies')['GROUP-DNI'].finalPlayerIds == creates()[0].playerIds
   }
 
   def "the first inbound child call after a code load schedules the revision migration exactly once"() {
@@ -2452,6 +2649,38 @@ class SonosAdvancedAppSpec extends Specification {
     then:
     coordinator.commands.find { it.name == 'playerModifyGroupMembers' }?.add == ['RINCON_EXTRA']
     follower.commands.empty
+  }
+
+  def "follower direct audio is dispatched to the current coordinator in the parent callback"() {
+    given:
+    coordinator.currentValues.groupVolume = 7
+    Map playerRequest = [playerDni: follower.deviceNetworkId, command: command,
+      requestId: 'follower-audio', args: args]
+
+    when:
+    Boolean accepted = appScript.playerCommandRequest(playerRequest)
+
+    then:
+    accepted
+    coordinator.commands.empty
+    follower.commands.empty
+
+    when:
+    runScheduledCallbacks()
+
+    then:
+    coordinator.commands == expected
+    follower.commands.empty
+
+    where:
+    command                         | args                                         | expected
+    'playAnnouncementStream'        | ['http://example.test/speech.mp3', 2, -1G]   | [[name: 'streamWithRestore', args: ['http://example.test/speech.mp3', 2, 0G]]]
+    'playAnnouncementStream'        | ['http://example.test/speech.mp3']           | [[name: 'streamWithRestore', args: ['http://example.test/speech.mp3', 30, 11G]]]
+    'playAnnouncementTextNoRestore' | ['test', null, 'voice']                      | [[name: 'textNoRestore', args: ['test', 11G, 'voice']]]
+    'playAnnouncementTextNoRestore' | ['test']                                     | [[name: 'textNoRestore', args: ['test', 11G, null]]]
+    'playAnnouncementTextNoRestore' | []                                           | []
+    'playAnnouncementStream'        | []                                           | []
+    'playHighPriorityTrackStream'   | ['http://example.test/track.mp3', 10G]        | [[name: 'trackStream', args: ['http://example.test/track.mp3', 10G, true]]]
   }
 
   def "player parent requests are acknowledged by the return value and processed from a new execution"() {
