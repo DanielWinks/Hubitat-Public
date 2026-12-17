@@ -100,7 +100,7 @@ void setLoggingOverride(Map override) {
 metadata {
   definition(
     name: 'Sonos Advanced Sleep Timer',
-    version: '0.20.6',
+    version: '0.20.7',
     namespace: 'dwinks',
     author: 'Daniel Winks',
     component: true,
