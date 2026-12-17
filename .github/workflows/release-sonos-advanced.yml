@@ -85,7 +85,6 @@ jobs:
         run: |
           python3 - <<'PY'
           import os
-          import json
           import re
           import subprocess
           from pathlib import Path
@@ -96,8 +95,9 @@ jobs:
           major, minor, _ = (int(part) for part in new_version.split("."))
 
           # A minor release starts its summary at the immediately preceding release.
-          # A patch release rebuilds the complete current-minor summary from code history
-          # and receives the previously published notes as context to preserve details.
+          # A patch release rebuilds the complete current-minor summary from code history.
+          # Published notes are not reused: they can come from the Markdown release notes
+          # file, which is used only when 'use_release_notes' is selected.
           tags = subprocess.check_output(
               ["git", "tag", "--list", "v*", "--sort=-version:refname"], text=True
           ).splitlines()
@@ -133,22 +133,7 @@ jobs:
           git_log_args.extend(sonos_advanced_paths)
           commits = subprocess.check_output(git_log_args, text=True)
 
-          manifest = json.loads(Path("PackageManifests/SonosAdvancedController/packageManifest.json").read_text())
-          existing_minor_notes = []
-          if increment == "patch":
-              note_text = manifest.get("releaseNotes", "")
-              entries = re.split(r"(?:\\r\\n|\r\n|\n)(?=\d+\.\d+\.\d+)", note_text)
-              prefix = f"{major}.{minor}."
-              matching_entries = [
-                  entry.strip() for entry in entries if re.match(r"\s*" + re.escape(prefix) + r"\d+\b", entry)
-              ]
-              for entry in matching_entries:
-                  entry_body = re.sub(r"^\s*\d+\.\d+\.\d+\s*-\s*", "", entry, count=1)
-                  existing_minor_notes.extend(
-                      line.strip() for line in entry_body.splitlines() if line.strip().startswith("-")
-                  )
-
-          notes = list(existing_minor_notes)
+          notes = []
           for subject in commits.splitlines():
               subject = subject.strip()
               if subject and subject not in [note[2:] for note in notes if note.startswith("- ")]:
