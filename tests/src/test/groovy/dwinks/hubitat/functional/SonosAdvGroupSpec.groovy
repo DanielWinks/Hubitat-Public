@@ -350,6 +350,24 @@ class SonosAdvGroupSpec extends Specification {
     groupRequests().drop(11).every { Map request -> request.args.volume == '-1' }
   }
 
+  def "group announcements have contiguous submission sequences within each priority"() {
+    given:
+    driver.ANNOUNCEMENT_SUBMISSION_BY_DNI.clear()
+
+    when:
+    driver.requestGroupCommand('playAudioClip')
+    driver.requestGroupCommand('refresh')
+    driver.requestGroupCommand('playHighPriorityTrack')
+    driver.requestGroupCommand('enqueueLowPriorityTrack')
+    driver.requestGroupCommand('playHighPriorityTrack')
+
+    then:
+    groupRequests()*.announcementSequence == [1L, null, 1L, 2L, 2L]
+    groupRequests()[2].previousAnnouncementAt == null
+    groupRequests()[3].previousAnnouncementAt == groupRequests()[0].createdAt
+    groupRequests()[4].previousAnnouncementAt == groupRequests()[2].createdAt
+  }
+
   def "group command request IDs stay unique when the in-memory sequence resets with a new epoch"() {
     when:
     driver.requestGroupCommand('refresh')

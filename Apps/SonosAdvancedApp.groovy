@@ -369,6 +369,10 @@ preferences {
 @Field static final String CATALOG_SNAPSHOTS_MEMORY_KEY = 'catalogSnapshots'
 @Field static final String UNMUTE_RESTORE_LEVELS_MEMORY_KEY = 'unmuteRestoreLevels'
 @Field static final String GROUP_COMMAND_INBOX_MEMORY_KEY = 'groupCommandInbox'
+@Field static final Long GROUP_COMMAND_INBOX_STALE_MS = 30_000L
+@Field static final String GROUP_ANNOUNCEMENT_SUBMISSIONS_KEY = 'groupAnnouncementSubmissions'
+@Field static final Integer GROUP_ANNOUNCEMENT_GAP_SECONDS = 60
+@Field static final Long GROUP_ANNOUNCEMENT_APP_LOADED_AT = Instant.now().toEpochMilli()
 @Field static final String CHILD_MANAGED_SETTINGS_STATE_KEY = 'childManagedSettings'
 @Field static final List<String> CHILD_MANAGED_SETTING_NAMES = [
   'maximumTtsRetention', 'groupAnnouncementMode', 'highPriorityAnnouncementMode',
@@ -662,6 +666,7 @@ preferences {
   AUDIO_CLIP_QUEUES_STATE_KEY, GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY, AVT_EVENTS_BY_DNI_STATE_KEY,
   PLAYER_READINGS_STATE_KEY, GROUP_RENDERING_STATE_KEY, PENDING_GROUP_RENDERING_STATE_KEY,
   DEVICE_COMMAND_CLEAR_TIMES_STATE_KEY, PENDING_GROUP_STATE_QUEUE_KEY, CATALOG_SNAPSHOTS_MEMORY_KEY, GROUP_COMMAND_INBOX_MEMORY_KEY,
+  GROUP_ANNOUNCEMENT_SUBMISSIONS_KEY,
   UNMUTE_RESTORE_LEVELS_MEMORY_KEY, HUB_SESSION_MEMORY_KEY, ZGT_RELEASE_REQUESTS_MEMORY_KEY,
   ZGT_ELECTION_SESSION_MEMORY_KEY, ZGT_GRANTED_MEMORY_KEY, ZGT_FAILED_CANDIDATES_MEMORY_KEY, ZGT_REELECTION_SWEEP_MEMORY_KEY,
   ZGT_HEALTH_PROBE_MEMORY_KEY, ZGT_LAST_UPDATE_AT_MEMORY_KEY, AVT_DEST_OWNER_MEMORY_KEY,
@@ -6636,8 +6641,9 @@ void enqueueGroupAnnouncement(ChildDeviceWrapper groupDevice, ChildDeviceWrapper
       item.chimeBeforeHighPriorityTTS = false
       logDebug("Suppressing chime for successive TTS announcement ${correlationId} in ${groupDni}")
     }
-    if(command == 'playHighPriorityTrack' && queue.priorityActive instanceof Map) {
-      pendingAnnouncements.add(0, item)
+    if(command == 'playHighPriorityTrack' && (queue.priorityActive instanceof Map ||
+        pendingAnnouncements.any { Map queued -> queued.command == 'playHighPriorityTrack' })) {
+      insertHighPriorityGroupAnnouncement(pendingAnnouncements, item)
       queue.pending = pendingAnnouncements
       queues[groupDni] = queue
       saveAppMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY, queues)
@@ -6671,7 +6677,7 @@ void enqueueGroupAnnouncement(ChildDeviceWrapper groupDevice, ChildDeviceWrapper
       // An explicitly selected standard stream takes over the current queue
       // item. Stale callbacks from that item are ignored by the correlation ID.
       List<Map> pendingHighPriority = queue.pending instanceof List ? (List<Map>)queue.pending : []
-      pendingHighPriority.add(0, item)
+      insertHighPriorityGroupAnnouncement(pendingHighPriority, item)
       queue.pending = pendingHighPriority
       String activeCorrelationId = queue.active.correlationId?.toString()
       queues[groupDni] = queue
@@ -6686,7 +6692,7 @@ void enqueueGroupAnnouncement(ChildDeviceWrapper groupDevice, ChildDeviceWrapper
       return
     }
     List<Map> pending = queue.pending instanceof List ? (List<Map>)queue.pending : []
-    if(command == 'playHighPriorityTrack') { pending.add(0, item) }
+    if(command == 'playHighPriorityTrack') { insertHighPriorityGroupAnnouncement(pending, item) }
     else { pending.add(item) }
     queue.pending = pending
     queues[groupDni] = queue
@@ -6694,6 +6700,11 @@ void enqueueGroupAnnouncement(ChildDeviceWrapper groupDevice, ChildDeviceWrapper
     logDebug("Queued group announcement ${correlationId} (${command}) for ${groupDni}; pending=${pending.size()}")
     startNextGroupAnnouncement(groupDni)
   }
+}
+
+void insertHighPriorityGroupAnnouncement(List<Map> pending, Map item) {
+  Integer firstRegular = pending.findIndexOf { Map queued -> queued.command != 'playHighPriorityTrack' }
+  pending.add(firstRegular < 0 ? pending.size() : firstRegular, item)
 }
 
 void startNextGroupAnnouncement(String groupDni) {
@@ -7301,30 +7312,64 @@ Boolean acceptGroupCommandRequest(Map request) {
     return true
   }
   // Callbacks run in parallel and take the work lock in any order, so a group activation followed by Play
-  // could run Play first. Requests wait in an arrival-ordered inbox; each callback processes the oldest entry.
-  enqueueGroupCommandInbox(groupDni, new LinkedHashMap(request))
-  runInMillis(1, 'processGroupCommandRequest', [overwrite: false, data: [request: new LinkedHashMap(request), inbox: true]])
+  // could run Play first. Requests wait in an arrival-ordered inbox keyed by GUID; each callback drains
+  // through its own key so a dropped callback can never leave the group permanently one command behind.
+  Map queuedRequest = new LinkedHashMap(request)
+  String inboxKey = enqueueGroupCommandInbox(groupDni, queuedRequest)
+  runInMillis(1, 'processGroupCommandRequest', [overwrite: false,
+    data: [request: new LinkedHashMap(queuedRequest), groupDni: groupDni, inboxKey: inboxKey, inbox: true]])
   return true
 }
 
-void enqueueGroupCommandInbox(String groupDni, Map request) {
-  withMemoryMap(GROUP_COMMAND_INBOX_MEMORY_KEY) { Map<String, Map> inbox ->
+String enqueueGroupCommandInbox(String groupDni, Map request) {
+  return (String)withMemoryMap(GROUP_COMMAND_INBOX_MEMORY_KEY) { Map<String, Map> inbox ->
     Map<String, Map> entries = inbox[groupDni] instanceof Map ? (Map<String, Map>)inbox[groupDni] : new LinkedHashMap<String, Map>()
-    entries.put(UUID.randomUUID().toString(), request)
+    String key = request?.requestId?.toString()?.trim()
+    if(!key || entries.containsKey(key)) { key = UUID.randomUUID().toString() }
+    entries.put(key, [request: request, enqueuedAt: now()])
     inbox[groupDni] = entries
+    return key
   }
 }
 
-/** Remove and return the oldest queued command for a group, in arrival order. */
-Map popGroupCommandInbox(String groupDni) {
-  return (Map)withMemoryMap(GROUP_COMMAND_INBOX_MEMORY_KEY) { Map<String, Map> inbox ->
+/**
+ * Remove and return all queued commands for a group up to and including inboxKey, in arrival order.
+ * If inboxKey is already absent, an earlier callback already drained it and this callback is a no-op.
+ * Stale preceding entries whose callbacks were lost long ago are expired instead of replayed.
+ */
+List<Map> takeGroupCommandInboxThrough(String groupDni, String inboxKey) {
+  if(!groupDni) { return [] }
+  List<Map> expired = []
+  Long currentTime = now()
+  List<Map> ready = (List<Map>)withMemoryMap(GROUP_COMMAND_INBOX_MEMORY_KEY) { Map<String, Map> inbox ->
     Map<String, Map> entries = inbox[groupDni] instanceof Map ? (Map<String, Map>)inbox[groupDni] : null
-    if(entries == null || entries.isEmpty()) { return null }
-    String oldest = entries.keySet().iterator().next()
-    Map request = entries.remove(oldest)
+    if(entries == null || entries.isEmpty()) { return [] }
+    if(inboxKey && !entries.containsKey(inboxKey)) { return [] }
+    List<Map> drained = []
+    for(String key in new ArrayList<String>(entries.keySet())) {
+      Map record = entries.remove(key)
+      Map req = record?.request instanceof Map ? (Map)record.request : record
+      Long enqueuedAt = record?.enqueuedAt instanceof Number ? ((Number)record.enqueuedAt).longValue() : null
+      Boolean isTarget = inboxKey != null && key == inboxKey
+      if(!isTarget && enqueuedAt != null && (currentTime - enqueuedAt) > GROUP_COMMAND_INBOX_STALE_MS) {
+        if(req != null) {
+          expired.add([key: key, request: req, ageMs: currentTime - enqueuedAt])
+          // Retire the sequence without replaying the expired announcement.
+          if(req.announcementSequence != null) { drained.add(req + [inboxExpired: true]) }
+        }
+      } else if(req != null) {
+        drained.add(req)
+      }
+      if(isTarget) { break }
+    }
     if(entries.isEmpty()) { inbox.remove(groupDni) }
-    return request
+    return drained
   }
+  expired.each { Map dropped ->
+    Map req = (Map)dropped.request
+    logWarn("Discarding orphaned group command ${req.command ?: 'unknown'} (${dropped.key}) for ${groupDni}; inbox entry aged ${dropped.ageMs}ms without running")
+  }
+  return ready
 }
 
 /**
@@ -7343,6 +7388,7 @@ void clearPendingCommandsForDevice(String deviceDni) {
     List<Map> deferredGroups = atomicState[DEFERRED_GROUP_COMMANDS_STATE_KEY] instanceof List
         ? (List<Map>)atomicState[DEFERRED_GROUP_COMMANDS_STATE_KEY] : []
     withMemoryMap(GROUP_COMMAND_INBOX_MEMORY_KEY) { Map<String, Map> inbox -> inbox.remove(deviceDni) }
+    appMemoryMap(GROUP_ANNOUNCEMENT_SUBMISSIONS_KEY).remove(deviceDni)
     cancelPendingGroupAssemblies(deviceDni, [])
     deferredGroups = deferredGroups.findAll { Map request -> request.groupDni?.toString() != deviceDni }
     if(deferredGroups.isEmpty()) { atomicState.remove(DEFERRED_GROUP_COMMANDS_STATE_KEY) }
@@ -7449,11 +7495,99 @@ Boolean isRequestOlderThanDeviceCommandClear(String deviceDni, Object createdAt)
 
 void processGroupCommandRequest(Map data) {
   synchronized(appLock('work')) {
-    Map request = data?.request instanceof Map ? (Map)data.request : null
-    if(data?.inbox && request != null) {
-      // Process the oldest queued command for this group, not necessarily the one that scheduled this callback.
-      request = popGroupCommandInbox(request.groupDni?.toString())
+    if(data?.inbox == true) {
+      String targetGroupDni = data.groupDni?.toString() ?:
+          (data.request instanceof Map ? ((Map)data.request).groupDni?.toString() : null)
+      String inboxKey = data.inboxKey?.toString()
+      List<Map> requests = takeGroupCommandInboxThrough(targetGroupDni, inboxKey)
+      requests.each { Map queuedRequest ->
+        if(queuedRequest.announcementSequence != null) {
+          receiveOrderedGroupAnnouncement(targetGroupDni, queuedRequest)
+        } else {
+          executeGroupCommandRequest(queuedRequest)
+        }
+      }
+      return
     }
+    Map request = data?.request instanceof Map ? (Map)data.request : null
+    executeGroupCommandRequest(request)
+  }
+}
+
+/** Called under appLock('work'). Each priority has its own driver submission sequence. */
+void receiveOrderedGroupAnnouncement(String groupDni, Map request) {
+  if(!(request?.epoch instanceof Number) || !(request.createdAt instanceof Number) ||
+      !(request.announcementSequence instanceof Number)) { return }
+  Long createdAt = request.createdAt as Long
+  if(isRequestOlderThanDeviceCommandClear(groupDni, createdAt)) { return }
+  Long epoch = request.epoch as Long
+  Long sequence = request.announcementSequence as Long
+  if(sequence < 1L) { return }
+  String priority = request.command == 'playHighPriorityTrack' ? 'high' : 'normal'
+  Map streams = appMemoryMap(GROUP_ANNOUNCEMENT_SUBMISSIONS_KEY)
+  Map priorities = (Map)streams[groupDni]
+  if(priorities == null) {
+    priorities = [:]
+    streams[groupDni] = priorities
+  }
+  Map stream = (Map)priorities[priority]
+  if(stream != null && epoch < (stream.epoch as Long)) { return }
+  if(stream == null || epoch > (stream.epoch as Long)) {
+    stream = [epoch: epoch, next: 1L, pending: [:]]
+    priorities[priority] = stream
+  }
+  if(sequence < (stream.next as Long)) { return }
+  Long previousAt = request.previousAnnouncementAt instanceof Number ? request.previousAnnouncementAt as Long : null
+  if(previousAt != null && sequence > (stream.next as Long) &&
+      ((createdAt >= GROUP_ANNOUNCEMENT_APP_LOADED_AT && previousAt < GROUP_ANNOUNCEMENT_APP_LOADED_AT) ||
+        isRequestOlderThanDeviceCommandClear(groupDni, previousAt))) {
+    stream.next = sequence
+    stream.remove('gap')
+  }
+  Map pending = (Map)stream.pending
+  if(!pending.containsKey(sequence)) { pending[sequence] = request }
+  drainOrderedGroupAnnouncements(groupDni, priority, stream)
+}
+
+void drainOrderedGroupAnnouncements(String groupDni, String priority, Map stream) {
+  Map pending = (Map)stream.pending
+  Long next = stream.next as Long
+  while(pending.containsKey(next)) {
+    Map request = (Map)pending.remove(next)
+    next++
+    stream.next = next
+    stream.remove('gap')
+    if(request.inboxExpired != true) { executeGroupCommandRequest(request) }
+  }
+  if(!pending.isEmpty() && !stream.gap) {
+    String gap = UUID.randomUUID().toString()
+    stream.gap = gap
+    runIn(GROUP_ANNOUNCEMENT_GAP_SECONDS, 'groupAnnouncementSubmissionGap', [overwrite: false,
+      data: [groupDni: groupDni, priority: priority, gap: gap]])
+  }
+}
+
+/** Bound the wait if a submission never reaches the app. Late arrivals for skipped numbers are dropped. */
+void groupAnnouncementSubmissionGap(Map data) {
+  String groupDni = data?.groupDni?.toString()
+  String priority = data?.priority?.toString()
+  String gap = data?.gap?.toString()
+  if(!groupDni || !priority || !gap) { return }
+  synchronized(appLock('work')) {
+    Map priorities = (Map)appMemoryMap(GROUP_ANNOUNCEMENT_SUBMISSIONS_KEY)[groupDni]
+    Map stream = (Map)priorities?.get(priority)
+    if(stream?.gap != gap) { return }
+    stream.remove('gap')
+    Map pending = (Map)stream.pending
+    if(!pending) { return }
+    Long first = pending.keySet().min() as Long
+    logWarn("Group announcement submission gap for ${groupDni}, priority=${priority}: expected ${stream.next}, resuming at ${first}")
+    stream.next = first
+    drainOrderedGroupAnnouncements(groupDni, priority, stream)
+  }
+}
+
+void executeGroupCommandRequest(Map request) {
     String groupDni = request?.groupDni as String
     String command = request?.command as String
     if(!groupDni || !command) {
@@ -7696,7 +7830,6 @@ void processGroupCommandRequest(Map data) {
     } catch(Exception e) {
       logWarn("Group command ${command} failed for ${groupDni}, requestId=${requestId ?: 'unknown'}, correlation=${args.correlationId ?: 'none'}: ${e.message}")
     }
-  }
 }
 
 Boolean isGroupOperationCommand(String command) {

@@ -120,6 +120,7 @@ void setLoggingOverride(Map override) {
 // Parent-bound requests carry [epoch, sequence]: epoch identifies this driver load, sequence is a per-DNI counter.
 @Field static final Long DRIVER_EPOCH = Instant.now().toEpochMilli()
 @Field static final ConcurrentHashMap<String, Long> PARENT_SEQUENCE_BY_DNI = new ConcurrentHashMap<String, Long>()
+@Field static final ConcurrentHashMap<String, Map> ANNOUNCEMENT_SUBMISSION_BY_DNI = new ConcurrentHashMap<String, Map>()
 
 @Field static final Set<String> ACTIVE_GROUP_STATE_KEYS = Collections.unmodifiableSet(new HashSet<String>([]))
 
@@ -465,9 +466,21 @@ void requestGroupCommand(String command, Map args = [:]) {
   }
   String dni = device.getDeviceNetworkId()
   Long nextSequence
+  Long createdAt
+  Map announcement = [:]
   synchronized(PARENT_SEQUENCE_BY_DNI) {
     nextSequence = (PARENT_SEQUENCE_BY_DNI.get(dni) ?: 0L) + 1L
     PARENT_SEQUENCE_BY_DNI.put(dni, nextSequence)
+    createdAt = now()
+    if(command in ['playAudioClip', 'playHighPriorityTrack', 'enqueueLowPriorityTrack']) {
+      String priority = command == 'playHighPriorityTrack' ? 'high' : 'normal'
+      Map submissions = ANNOUNCEMENT_SUBMISSION_BY_DNI.get(dni) ?: [:]
+      Map previous = (Map)submissions[priority]
+      Long sequence = ((previous?.sequence ?: 0L) as Long) + 1L
+      announcement = [announcementSequence: sequence, previousAnnouncementAt: previous?.at]
+      submissions[priority] = [sequence: sequence, at: createdAt]
+      ANNOUNCEMENT_SUBMISSION_BY_DNI.put(dni, submissions)
+    }
   }
   Map payload = [
     version: 1,
@@ -476,10 +489,11 @@ void requestGroupCommand(String command, Map args = [:]) {
     requestId: UUID.randomUUID().toString(),
     epoch: DRIVER_EPOCH,
     sequence: nextSequence,
-    createdAt: now(),
+    createdAt: createdAt,
     command: command,
     args: args ?: [:]
   ]
+  payload.putAll(announcement)
   logDebug("Sending parent app request action=${command}, requestId=${payload.requestId}, sourceDni=${payload.groupDni}")
   sendGroupAppRequest(payload)
 }

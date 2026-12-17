@@ -2775,6 +2775,252 @@ class SonosAdvancedAppSpec extends Specification {
     processing[1].contains('command play ')
   }
 
+  def "a dropped group command callback does not leave later TTS commands permanently one behind"() {
+    given: 'two TTS commands are enqueued and the first callback is lost'
+    Map first = request('playAudioClip', [uri: 'http://hub.local/tts/first.mp3', correlationId: 'corr-first'], 1)
+    Map second = request('playHighPriorityTrack', [uri: 'http://hub.local/tts/second.mp3', correlationId: 'corr-second'], 2)
+    appScript.acceptGroupCommandRequest(first)
+    appScript.acceptGroupCommandRequest(second)
+    List<List> jobs = appScript.scheduled.findAll { List job -> job[1] == 'processGroupCommandRequest' }
+    assert jobs.size() == 2
+    assert jobs[0][2].data.inboxKey == first.requestId
+    assert jobs[1][2].data.inboxKey == second.requestId
+
+    when: 'only the second callback fires, followed later by a third TTS command'
+    appScript.processGroupCommandRequest(jobs[1][2].data)
+    Map third = request('playAudioClip', [uri: 'http://hub.local/tts/third.mp3', correlationId: 'corr-third'], 3)
+    appScript.acceptGroupCommandRequest(third)
+    List thirdJob = appScript.scheduled.findAll { List job -> job[1] == 'processGroupCommandRequest' }.last()
+    appScript.processGroupCommandRequest(thirdJob[2].data)
+
+    then: 'all three commands run in order and the third command runs immediately instead of replaying the second'
+    List<String> processing = appScript.logs.findAll { String line -> line.contains('Processing group command') }
+    processing.size() == 3
+    processing[0].contains("(${first.requestId})")
+    processing[1].contains("(${second.requestId})")
+    processing[2].contains("(${third.requestId})")
+    appScript.appMemoryMap(appScript.GROUP_COMMAND_INBOX_MEMORY_KEY).isEmpty()
+  }
+
+  def "group announcements wait for a lower driver submission number even when their callbacks run first"() {
+    given:
+    makeAnnouncementRosterExact()
+    Long submittedAt = appScript.GROUP_ANNOUNCEMENT_APP_LOADED_AT + 100L
+    List<Map> submissions = commands.withIndex().collect { String command, int index ->
+      request(command, [uri: "http://hub.local/tts/${index}.mp3"], index + 1) +
+        [epoch: 1L, announcementSequence: index + 1L, createdAt: submittedAt + index,
+          previousAnnouncementAt: index == 0 ? null : submittedAt + index - 1L]
+    }
+
+    when:
+    [2, 1].each { int index ->
+      appScript.acceptGroupCommandRequest(submissions[index])
+      runScheduledCallbacks(['processGroupCommandRequest'])
+    }
+
+    then:
+    !appScript.logs.any { it.contains('Processing group command') }
+    appScript.scheduled.count { it[1] == 'groupAnnouncementSubmissionGap' } == 1
+
+    when:
+    appScript.acceptGroupCommandRequest(submissions[0])
+    runScheduledCallbacks(['processGroupCommandRequest'])
+    runScheduledCallbacks(['groupAnnouncementSubmissionGap'])
+
+    then:
+    appScript.logs.findAll { it.contains('Processing group command') }.collect { it.split('\\(').last() } ==
+      submissions.collect { "${it.requestId})".toString() }
+
+    where:
+    commands << [
+      ['playAudioClip', 'playAudioClip', 'playAudioClip'],
+      ['playHighPriorityTrack', 'playHighPriorityTrack', 'playHighPriorityTrack']
+    ]
+  }
+
+  def "high priority group announcements waiting behind a chime keep their submission order"() {
+    given:
+    makeAnnouncementRosterExact()
+    Map queues = appScript.appMemoryMap('groupAnnouncementQueues')
+    queues[group.deviceNetworkId] = [active: [correlationId: 'regular-active'],
+      priorityActive: [correlationId: 'high-active'], pending: [[command: 'playAudioClip', correlationId: 'regular-waiting']]]
+
+    when:
+    ['high-first', 'high-second'].each { String id ->
+      appScript.enqueueGroupAnnouncement(group, coordinator, [coordinator, follower],
+        'playHighPriorityTrack', [uri: 'http://hub.local/tts/test.mp3', correlationId: id], id)
+    }
+    queues[group.deviceNetworkId].remove('priorityActive')
+    appScript.enqueueGroupAnnouncement(group, coordinator, [coordinator, follower],
+      'playHighPriorityTrack', [uri: 'http://hub.local/tts/test.mp3', correlationId: 'high-third'], 'high-third')
+
+    then:
+    queues[group.deviceNetworkId].pending*.correlationId == ['high-first', 'high-second', 'high-third', 'regular-waiting']
+  }
+
+  def "an absent group announcement submission is skipped after the gap timeout"() {
+    given:
+    Long submittedAt = appScript.GROUP_ANNOUNCEMENT_APP_LOADED_AT + 100L
+    Map first = request('playAudioClip', [uri: 'http://hub.local/tts/first.mp3'], 1) +
+      [epoch: 1L, announcementSequence: 1L, createdAt: submittedAt]
+    Map second = request('playAudioClip', [uri: 'http://hub.local/tts/second.mp3'], 2) +
+      [epoch: 1L, announcementSequence: 2L, createdAt: submittedAt + 1L, previousAnnouncementAt: submittedAt]
+
+    when:
+    appScript.acceptGroupCommandRequest(second)
+    runScheduledCallbacks(['processGroupCommandRequest', 'groupAnnouncementSubmissionGap'])
+    appScript.acceptGroupCommandRequest(first)
+    runScheduledCallbacks(['processGroupCommandRequest'])
+
+    then:
+    List<String> processing = appScript.logs.findAll { it.contains('Processing group command') }
+    processing.size() == 1
+    processing[0].contains(second.requestId)
+  }
+
+  def "an urgent announcement proceeds while the normal priority has a missing predecessor"() {
+    given:
+    Long submittedAt = appScript.GROUP_ANNOUNCEMENT_APP_LOADED_AT + 100L
+    Map normal = request('playAudioClip', [uri: 'http://hub.local/tts/normal.mp3'], 2) +
+      [epoch: 1L, announcementSequence: 2L, createdAt: submittedAt + 1L, previousAnnouncementAt: submittedAt]
+    Map high = request('playHighPriorityTrack', [uri: 'http://hub.local/tts/high.mp3'], 3) +
+      [epoch: 1L, announcementSequence: 1L, createdAt: submittedAt + 2L]
+
+    when:
+    appScript.acceptGroupCommandRequest(normal)
+    appScript.acceptGroupCommandRequest(high)
+    runScheduledCallbacks(['processGroupCommandRequest'])
+
+    then:
+    List<String> processed = appScript.logs.findAll { it.contains('Processing group command') }
+    processed.size() == 1
+    processed.first().contains(high.requestId)
+  }
+
+  def "a post-boundary predecessor releases an out-of-order burst without waiting for the gap timer"() {
+    given:
+    Long boundary = appScript.GROUP_ANNOUNCEMENT_APP_LOADED_AT
+    if(initialized) {
+      appScript.clearPendingCommandsForDevice(group.deviceNetworkId)
+      boundary = appScript.appMemoryMap('deviceCommandClearTimes')[group.deviceNetworkId].at as Long
+    }
+    Map first = request('playAudioClip', [uri: 'http://hub.local/tts/first.mp3'], 51) +
+      [epoch: 1L, announcementSequence: 51L, createdAt: boundary + 1L, previousAnnouncementAt: boundary - 1L]
+    Map second = request('playAudioClip', [uri: 'http://hub.local/tts/second.mp3'], 52) +
+      [epoch: 1L, announcementSequence: 52L, createdAt: boundary + 2L, previousAnnouncementAt: boundary + 1L]
+
+    when:
+    appScript.acceptGroupCommandRequest(second)
+    runScheduledCallbacks(['processGroupCommandRequest'])
+    appScript.acceptGroupCommandRequest(first)
+    runScheduledCallbacks(['processGroupCommandRequest'])
+
+    then:
+    appScript.logs.findAll { it.contains('Processing group command') }.collect { it.split('\\(').last() } ==
+      [first, second].collect { "${it.requestId})".toString() }
+
+    where:
+    initialized << [false, true]
+  }
+
+  def "submissions already in flight when the app loads still drain in order"() {
+    given:
+    Long loadedAt = appScript.GROUP_ANNOUNCEMENT_APP_LOADED_AT
+    Map first = request('playAudioClip', [uri: 'http://hub.local/tts/first.mp3'], 1) +
+      [epoch: 1L, announcementSequence: 1L, createdAt: loadedAt - 2L]
+    Map second = request('playAudioClip', [uri: 'http://hub.local/tts/second.mp3'], 2) +
+      [epoch: 1L, announcementSequence: 2L, createdAt: loadedAt - 1L, previousAnnouncementAt: loadedAt - 2L]
+
+    when:
+    appScript.acceptGroupCommandRequest(second)
+    runScheduledCallbacks(['processGroupCommandRequest'])
+    appScript.acceptGroupCommandRequest(first)
+    runScheduledCallbacks(['processGroupCommandRequest'])
+
+    then:
+    appScript.logs.findAll { it.contains('Processing group command') }.collect { it.split('\\(').last() } ==
+      [first, second].collect { "${it.requestId})".toString() }
+  }
+
+  def "malformed submission metadata and an empty gap callback leave no work behind"() {
+    given:
+    Long submittedAt = appScript.GROUP_ANNOUNCEMENT_APP_LOADED_AT + 100L
+    Map request = request('playAudioClip', [uri: 'http://hub.local/tts/clip.mp3']) +
+      [announcementSequence: 1L, epoch: 1L, createdAt: submittedAt]
+
+    when:
+    appScript.receiveOrderedGroupAnnouncement(group.deviceNetworkId, request + [epoch: null])
+    appScript.receiveOrderedGroupAnnouncement(group.deviceNetworkId, request + [createdAt: null])
+
+    then:
+    appScript.appMemoryMap(appScript.GROUP_ANNOUNCEMENT_SUBMISSIONS_KEY).isEmpty()
+
+    when:
+    Map stream = [epoch: 1L, next: 1L, pending: [:], gap: 'empty-gap']
+    appScript.appMemoryMap(appScript.GROUP_ANNOUNCEMENT_SUBMISSIONS_KEY)[group.deviceNetworkId] = [normal: stream]
+    appScript.groupAnnouncementSubmissionGap([groupDni: group.deviceNetworkId, priority: 'normal', gap: 'empty-gap'])
+
+    then:
+    !stream.containsKey('gap')
+    !appScript.logs.any { it.contains('Processing group command') }
+  }
+
+  def "stale orphaned group inbox entries are discarded instead of replayed when a newer command runs"() {
+    given: 'an orphaned command whose callback never fired ages past the inbox stale threshold'
+    Long submittedAt = appScript.GROUP_ANNOUNCEMENT_APP_LOADED_AT + 100L
+    Map orphaned = request('playAudioClip', [uri: 'http://hub.local/tts/old.mp3', correlationId: 'corr-old'], 1) +
+      [epoch: 1L, announcementSequence: 1L, createdAt: submittedAt]
+    Map fresh = request('playAudioClip', [uri: 'http://hub.local/tts/new.mp3', correlationId: 'corr-new'], 2) +
+      [epoch: 1L, announcementSequence: 2L, createdAt: submittedAt + 1L, previousAnnouncementAt: submittedAt]
+    appScript.acceptGroupCommandRequest(orphaned)
+    Map entries = (Map)appScript.appMemoryMap(appScript.GROUP_COMMAND_INBOX_MEMORY_KEY)[group.deviceNetworkId]
+    ((Map)entries[orphaned.requestId]).enqueuedAt = System.currentTimeMillis() - (appScript.GROUP_COMMAND_INBOX_STALE_MS + 5_000L)
+    appScript.acceptGroupCommandRequest(fresh)
+    List freshJob = appScript.scheduled.findAll { List job -> job[1] == 'processGroupCommandRequest' }.last()
+
+    when: 'the fresh command callback runs'
+    appScript.processGroupCommandRequest(freshJob[2].data)
+
+    then: 'the stale orphaned entry is discarded and only the fresh command executes'
+    List<String> processing = appScript.logs.findAll { String line -> line.contains('Processing group command') }
+    processing.size() == 1
+    processing[0].contains("(${fresh.requestId})")
+    appScript.logs.any { String line -> line.contains('Discarding orphaned group command') && line.contains(orphaned.requestId as String) }
+    appScript.appMemoryMap(appScript.GROUP_COMMAND_INBOX_MEMORY_KEY).isEmpty()
+  }
+
+  def "a late callback for an already-drained inbox key does not pop a newer unrelated command"() {
+    given: 'three commands are enqueued'
+    Map first = request('play', [:], 1)
+    Map second = request('pause', [:], 2)
+    Map third = request('stop', [:], 3)
+    appScript.acceptGroupCommandRequest(first)
+    appScript.acceptGroupCommandRequest(second)
+    appScript.acceptGroupCommandRequest(third)
+    List<List> jobs = appScript.scheduled.findAll { List job -> job[1] == 'processGroupCommandRequest' }
+    assert jobs.size() == 3
+
+    when: 'the second callback drains first and second, then the late first callback arrives before the third'
+    appScript.processGroupCommandRequest(jobs[1][2].data)
+    appScript.processGroupCommandRequest(jobs[0][2].data)
+
+    then: 'the third command remains queued for its own callback'
+    List<String> processingBeforeThird = appScript.logs.findAll { String line -> line.contains('Processing group command') }
+    processingBeforeThird.size() == 2
+    processingBeforeThird[0].contains("(${first.requestId})")
+    processingBeforeThird[1].contains("(${second.requestId})")
+    ((Map)appScript.appMemoryMap(appScript.GROUP_COMMAND_INBOX_MEMORY_KEY)[group.deviceNetworkId]).keySet() as List == [third.requestId]
+
+    when: 'the third callback runs'
+    appScript.processGroupCommandRequest(jobs[2][2].data)
+
+    then: 'the third command executes and the inbox is empty'
+    List<String> processingAfterThird = appScript.logs.findAll { String line -> line.contains('Processing group command') }
+    processingAfterThird.size() == 3
+    processingAfterThird[2].contains("(${third.requestId})")
+    appScript.appMemoryMap(appScript.GROUP_COMMAND_INBOX_MEMORY_KEY).isEmpty()
+  }
+
   def "player identifier resolver accepts MAC DNI and IP forms"() {
     given:
     extra.dataValues.deviceIp = '192.168.1.33'
