@@ -1318,6 +1318,9 @@ class SonosAdvPlayerSpec extends Specification {
   def "idle high priority TTS retries a rejected TuneIn restore without touching audio clips"() {
     given:
     driver.device.dataValues.capabilities = ''
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', transportState: 'STOPPED'
+    ]
     driver.metaClass.textToSpeech = { String text, String voice ->
       [uri: 'http://example.test/tts.mp3', duration: 2] as LinkedHashMap
     }
@@ -1544,7 +1547,9 @@ class SonosAdvPlayerSpec extends Specification {
     driver.retryAnnouncementStart(retry)
 
     then:
-    driver.asyncCalls.isEmpty()
+    !driver.asyncCalls.any { it.cb in ['setAVTransportURIAndPlayCallback', 'localControlCallback'] }
+    driver.asyncCalls.any { it.cb == 'announcementMediaInfoCaptureCallback' }
+    driver.asyncCalls.any { it.cb == 'announcementTransportInfoCaptureCallback' }
     driver.runtimeState.directStreamTtsRestore == null
     driver.scheduled.count { it[1] == 'retryAnnouncementStart' } == 1
 
@@ -1707,30 +1712,32 @@ class SonosAdvPlayerSpec extends Specification {
     driver.retryAnnouncementStart(retry)
 
     then:
-    driver.asyncCalls.isEmpty()
+    !driver.asyncCalls.any { it.cb in ['setAVTransportURIAndPlayCallback', 'localControlCallback'] }
     driver.runtimeState.directStreamTtsRestore == null
     driver.logs.any { it.contains('superseded-by-newer-transport-intent') }
 
     when: 'a group announcement is superseded the same way'
+    driver.asyncCalls.clear()
     driver.playerPlayGroupAnnouncementStream('http://example.test/speech', 4G, 'group-superseded')
     Map groupRetry = driver.scheduled.last()[2].data
     driver.runtimeState.streamTransportIntentGuid = 'newer-user-intent'
     driver.retryAnnouncementStart(groupRetry)
 
     then:
-    driver.asyncCalls.isEmpty()
+    !driver.asyncCalls.any { it.cb in ['setAVTransportURIAndPlayCallback', 'localControlCallback'] }
     playerStateMessages().any { Map event ->
       event.kind == 'groupAnnouncementProgress' && event.correlationId == 'group-superseded' && event.phase == 'FAILED'
     }
 
     when: 'a user transport command cancels the pending token outright, the retry is silent'
+    driver.asyncCalls.clear()
     driver.componentPlayStreamWithRestoreLocal('http://example.test/speech', 2, 4G)
     Map cancelledRetry = driver.scheduled.last()[2].data
     driver.recordStreamTransportIntent('stop')
     driver.retryAnnouncementStart(cancelledRetry)
 
     then:
-    driver.asyncCalls.isEmpty()
+    !driver.asyncCalls.any { it.cb in ['setAVTransportURIAndPlayCallback', 'localControlCallback'] }
     driver.runtimeState.directStreamTtsRestore == null
   }
 
@@ -1776,7 +1783,7 @@ class SonosAdvPlayerSpec extends Specification {
     driver.retryAnnouncementStart(retry)
 
     then:
-    driver.asyncCalls.isEmpty()
+    !driver.asyncCalls.any { it.cb in ['setAVTransportURIAndPlayCallback', 'localControlCallback'] }
     playerStateMessages().any { Map event ->
       event.kind == 'groupAnnouncementProgress' && event.correlationId == 'group-cancel' && event.phase == 'FAILED'
     }
@@ -7786,8 +7793,17 @@ class SonosAdvPlayerSpec extends Specification {
     driver.device.currentValues.putAll([isGrouped: 'on', isGroupCoordinator: 'off', status: 'stopped'])
     driver.settings.ttsBoostAmount = 10
     driver.device.currentValues.volume = 40
-    driver.device.dataValues.putAll([capabilities: capability, normalAnnouncementMode: mode,
-      highPriorityAnnouncementMode: mode])
+    driver.device.dataValues.putAll([
+      capabilities: capability,
+      announcementCommandModes: JsonOutput.toJson([
+        speak: mode,
+        playText: mode,
+        playTextAndRestore: mode,
+        playTextAndResume: mode,
+        playHighPriorityTTS: mode,
+        playHighPriorityTrack: mode
+      ])
+    ])
     driver.metaClass.textToSpeech = { String text, String voice ->
       [uri: 'http://example.test/follower.mp3', duration: 2] as LinkedHashMap
     }
@@ -7804,20 +7820,22 @@ class SonosAdvPlayerSpec extends Specification {
 
     where:
     command                   | capability   | mode                      | arguments            | routedCommand                   | routedArgs
-    'speak'                   | 'AUDIO_CLIP' | 'automatic'               | ['test']              | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, null]
+    'speak'                   | 'AUDIO_CLIP' | 'automatic'               | ['test']              | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, null, true]
     'playHighPriorityTrack'   | 'AUDIO_CLIP' | 'alwaysCoordinatorStream' | ['http://example.test/track.mp3', 10] | 'playHighPriorityTrackStream' | ['http://example.test/track.mp3', 10G]
-    'speak'                   | 'AUDIO_CLIP' | 'automatic'               | ['test', 10, 'voice'] | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G]
-    'playText'                | 'AUDIO_CLIP' | 'alwaysCoordinatorStream' | ['test', 10]          | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G]
-    'playHighPriorityTTS'     | 'AUDIO_CLIP' | 'alwaysCoordinatorStream' | ['test', 10, 'voice'] | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G]
-    'playTextAndRestore'      | ''           | 'alwaysNonInterrupting'   | ['test', 10]          | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G]
-    'playTextAndResume'       | ''           | 'alwaysNonInterrupting'   | ['test', 10]          | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G]
+    'speak'                   | 'AUDIO_CLIP' | 'automatic'               | ['test', 10, 'voice'] | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G, true]
+    'playText'                | 'AUDIO_CLIP' | 'alwaysCoordinatorStream' | ['test', 10]          | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G, true]
+    'playHighPriorityTTS'     | 'AUDIO_CLIP' | 'alwaysCoordinatorStream' | ['test', 10, 'voice'] | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G, true]
+    'playTextAndRestore'      | ''           | 'alwaysNonInterrupting'   | ['test', 10]          | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G, true]
+    'playTextAndResume'       | ''           | 'alwaysNonInterrupting'   | ['test', 10]          | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G, true]
+    'playTrackAndRestore'     | ''           | 'alwaysNonInterrupting'   | ['http://example.test/chime.mp3', 35] | 'playAnnouncementStream' | ['http://example.test/chime.mp3', 0, 35G, false]
+    'playTrackAndResume'      | ''           | 'alwaysNonInterrupting'   | ['http://example.test/chime.mp3', 35] | 'playAnnouncementStream' | ['http://example.test/chime.mp3', 0, 35G, false]
     'devicePlayTextNoRestore' | 'AUDIO_CLIP' | 'automatic'               | ['test', 10G, 'voice']| 'playAnnouncementTextNoRestore' | ['test', 10G, 'voice']
   }
 
   def "player TTS uses priority-specific chime settings and tracks do not chime"() {
     given:
     captureParentAudioClipRequests()
-    driver.metaClass.shouldUseAnnouncementAudioClip = { Boolean highPriority -> true }
+    driver.metaClass.shouldUseAnnouncementAudioClip = { String commandKey = 'speak' -> true }
     driver.metaClass.textToSpeech = { String text, String voice ->
       [uri: "http://example.test/${text}.mp3", duration: 2] as LinkedHashMap
     }
@@ -7861,7 +7879,7 @@ class SonosAdvPlayerSpec extends Specification {
   def "public restore resume and speak commands send audioClip requests to the parent app"() {
     given:
     captureParentAudioClipRequests()
-    driver.metaClass.shouldUseAnnouncementAudioClip = { Boolean highPriority -> true }
+    driver.metaClass.shouldUseAnnouncementAudioClip = { String commandKey = 'speak' -> true }
     driver.metaClass.textToSpeech = { String text, String voice -> [uri: 'http://example.test/zero.mp3', duration: 1] as LinkedHashMap }
     driver.device.dataValues.capabilities = 'AUDIO_CLIP'
     driver.device.currentValues.volume = 5
@@ -7881,45 +7899,45 @@ class SonosAdvPlayerSpec extends Specification {
 
   def "automatic announcement policy reads current playback and HDMI signal attributes"() {
     given:
-    driver.device.dataValues.normalAnnouncementMode = 'automatic'
+    driver.device.dataValues.announcementCommandModes = JsonOutput.toJson([speak: 'automatic'])
     driver.device.currentValues.audioSource = 'x-sonos-http:active-track'
     driver.device.currentValues.status = 'paused'
     driver.device.currentValues.transportStatus = 'stopped'
 
     expect:
-    !driver.shouldUseAnnouncementAudioClip(false)
+    !driver.shouldUseAnnouncementAudioClip('speak')
 
     when:
     driver.device.currentValues.status = 'playing'
 
     then:
-    driver.shouldUseAnnouncementAudioClip(false)
+    driver.shouldUseAnnouncementAudioClip('speak')
 
     when:
     driver.device.currentValues.audioSource = 'x-sonos-htastream:RINCON_TEST:spdif'
     driver.device.currentValues.audioSourceSignalStatus = 'no-signal'
 
     then:
-    !driver.shouldUseAnnouncementAudioClip(false)
+    !driver.shouldUseAnnouncementAudioClip('speak')
 
     when:
     driver.device.currentValues.audioSourceSignalStatus = 'signal'
 
     then:
-    driver.shouldUseAnnouncementAudioClip(false)
+    driver.shouldUseAnnouncementAudioClip('speak')
   }
 
   def "paused AirPlay follower routes speak through the parent audioClip scheduler"() {
     given:
     captureParentAudioClipRequests()
-    driver.metaClass.shouldUseAnnouncementAudioClip = { Boolean highPriority -> true }
+    driver.metaClass.shouldUseAnnouncementAudioClip = { String commandKey = 'speak' -> true }
     driver.metaClass.textToSpeech = { String text, String voice ->
       [uri: 'http://example.test/airplay.mp3', duration: 2] as LinkedHashMap
     }
     driver.device.currentValues.putAll([isGrouped: 'on', isGroupCoordinator: 'off'])
     driver.device.currentValues.audioSource = 'airplay:current-stream'
     driver.device.dataValues.capabilities = 'AUDIO_CLIP'
-    driver.device.dataValues.normalAnnouncementMode = 'automatic'
+    driver.device.dataValues.announcementCommandModes = JsonOutput.toJson([speak: 'automatic'])
     driver.device.currentValues.status = 'paused'
 
     when:
@@ -7934,9 +7952,20 @@ class SonosAdvPlayerSpec extends Specification {
   def "AirPlay detection uses only the current audioSource attribute"() {
     given:
     driver.device.currentValues.audioSource = 'Not Available'
+    driver.device.currentValues.status = 'stopped'
+    driver.device.currentValues.transportStatus = 'stopped'
+    driver.device.dataValues.announcementCommandModes = JsonOutput.toJson([speak: 'automatic'])
 
     expect:
-    !driver.isCurrentAirPlayAudioSource()
+    !driver.isAirPlayAudioSource(driver.device.currentValue('audioSource')?.toString())
+    !driver.shouldUseAnnouncementAudioClip('speak')
+
+    when:
+    driver.device.currentValues.audioSource = 'airplay:current-stream'
+
+    then:
+    driver.isAirPlayAudioSource(driver.device.currentValue('audioSource')?.toString())
+    driver.shouldUseAnnouncementAudioClip('speak')
   }
 
   def "fallback announcements treat zero as omitted and minus one as explicit zero"() {
@@ -7999,6 +8028,9 @@ class SonosAdvPlayerSpec extends Specification {
     driver.metaClass.componentSetGroupLevelLocal = { BigDecimal level -> appliedVolumes.add(level) }
     driver.metaClass.setAVTransportURIAndPlay = { String uri -> }
     driver.device.dataValues.capabilities = ''
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', transportState: 'STOPPED'
+    ]
 
     when:
     driver.playTrack('http://example.test/track.mp3', 0)
@@ -8350,4 +8382,1332 @@ class SonosAdvPlayerSpec extends Specification {
     parentPlayerRequests*.action.contains('reportZgtSubscriptionLost')
   }
 
+  def "per-command announcement modes route playTrackAndRestore and playTextAndRestore to coordinator stream when configured"() {
+    given:
+    captureParentAudioClipRequests()
+    driver.device.dataValues.capabilities = 'AUDIO_CLIP'
+    driver.device.dataValues.announcementCommandModes = JsonOutput.toJson([
+      playTrackAndRestore: 'alwaysCoordinatorStream',
+      playTextAndRestore: 'alwaysCoordinatorStream',
+      speak: 'alwaysNonInterrupting'
+    ])
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 20, status: 'stopped'])
+    driver.settings.ttsBoostAmount = 10
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0',
+      currentUriMetaData: '',
+      transportState: 'STOPPED'
+    ]
+    driver.metaClass.textToSpeech = { String text, String voice ->
+      [uri: 'http://example.test/tts.mp3', duration: 2] as LinkedHashMap
+    }
+
+    when: 'playTrackAndRestore runs with alwaysCoordinatorStream'
+    driver.playTrackAndRestore('http://example.test/chime.mp3', 100)
+
+    then: 'it uses UPnP SetAVTransportURI instead of audioClip'
+    playerRequestMessages().findAll { Map request -> request.action == 'enqueueAudioClip' }.isEmpty()
+    driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('http://example.test/chime.mp3') }
+
+    when: 'speak runs with alwaysNonInterrupting'
+    driver.asyncCalls.clear()
+    driver.speak('hello', 50)
+
+    then: 'speak still uses audioClip'
+    playerRequestMessages().count { Map request -> request.action == 'enqueueAudioClip' } == 1
+  }
+
+  def "direct playTrackAndRestore stream completes and restores previous queue playback on AVTransport STOPPED"() {
+    given:
+    driver.device.dataValues.capabilities = 'AUDIO_CLIP'
+    driver.device.dataValues.announcementCommandModes = JsonOutput.toJson([playTrackAndRestore: 'alwaysCoordinatorStream'])
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 18, status: 'playing'])
+    driver.settings.ttsBoostAmount = 0
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0',
+      currentUriMetaData: '',
+      track: '3',
+      positionMillis: 45000L,
+      positionObservedAt: System.currentTimeMillis(),
+      playMode: 'NORMAL',
+      transportState: 'PLAYING'
+    ]
+
+    when:
+    driver.playTrackAndRestore('http://example.test/siren.mp3', 80)
+
+    then:
+    driver.runtimeState.directStreamTtsRestore?.streamUri == 'http://example.test/siren.mp3'
+    driver.scheduled.any { List job -> job[0] == 300 && job[1] == 'restoreDirectStreamTts' }
+
+    when: 'AVTransport reports the siren playing with duration, then stopped'
+    driver.handleAvtNotification(avtBody(
+      '<AVTransportURI val="http://example.test/siren.mp3"/>' +
+      '<CurrentTrackURI val="http://example.test/siren.mp3"/>' +
+      '<CurrentTrackDuration val="0:00:08"/>' +
+      '<TransportState val="PLAYING"/>'
+    ))
+    assert driver.scheduled.any { List job -> job[0] == 18 && job[1] == 'restoreDirectStreamTts' }
+    driver.asyncCalls.clear()
+    driver.handleAvtNotification(avtBody(
+      '<AVTransportURI val="http://example.test/siren.mp3"/>' +
+      '<CurrentTrackURI val="http://example.test/siren.mp3"/>' +
+      '<TransportState val="STOPPED"/>'
+    ))
+
+    then: 'playback restore starts immediately and restores volume'
+    driver.runtimeState.directStreamTtsRestore == null
+    driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('DesiredVolume>18<') }
+    driver.asyncCalls.any { Map call -> call.cb == 'announcementPlaybackUriRestored' && call.params?.body?.toString()?.contains('x-rincon-queue:RINCON_TEST#0') }
+  }
+
+  def "missing cached transport snapshot triggers active GetMediaInfo and GetTransportInfo capture before announcement"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 22])
+    driver.settings.ttsBoostAmount = 0
+    driver.runtimeState.remove('lastTransportPlaybackSnapshot')
+
+    when:
+    driver.playerPlayGroupAnnouncementStream('http://example.test/ann.mp3', 40G, 'corr-capture')
+
+    then:
+    List<Map> mediaCalls = driver.asyncCalls.findAll { Map call -> call.cb == 'announcementMediaInfoCaptureCallback' }
+    List<Map> transportCalls = driver.asyncCalls.findAll { Map call -> call.cb == 'announcementTransportInfoCaptureCallback' }
+    mediaCalls.size() == 1
+    transportCalls.size() == 1
+
+    when:
+    String token = mediaCalls[0].data.token as String
+    driver.announcementMediaInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetMediaInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <CurrentURI>x-sonosapi-stream:s12345?sid=254</CurrentURI>
+          <CurrentURIMetaData></CurrentURIMetaData>
+        </u:GetMediaInfoResponse>
+      </s:Body></s:Envelope>'''), [token: token])
+    driver.announcementTransportInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <CurrentTransportState>PLAYING</CurrentTransportState>
+        </u:GetTransportInfoResponse>
+      </s:Body></s:Envelope>'''), [token: token])
+
+    then:
+    driver.runtimeState.groupAnnouncementStream?.correlationId == 'corr-capture'
+    driver.asyncCalls.any { Map call -> call.cb == 'setAVTransportURIAndPlayCallback' && call.params?.body?.toString()?.contains('http://example.test/ann.mp3') }
+  }
+
+  def "direct HTTP track restore seeks REL_TIME directly without TRACK_NR and tolerates multi-candidate URI fallback"() {
+    given:
+    driver.runtimeState.groupAnnouncementStream = [correlationId: 'corr-http', uri: 'http://example.test/ann.mp3',
+      previousGroupVolume: 15, announcementVolume: 30, startExternalIntentSeq: 0L]
+    driver.runtimeState[driver.ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] = [
+      correlationId: 'corr-http',
+      announcementUri: 'http://example.test/ann.mp3',
+      currentUri: 'x-sonos-vli:RINCON_TEST:1,spotify:123',
+      enqueuedUri: 'http://example.test/podcast.mp3',
+      track: '1',
+      positionMillis: 30000L,
+      transportState: 'PLAYING',
+      previousGroupVolume: 15,
+      announcementVolume: 30,
+      startExternalIntentSeq: 0L
+    ]
+
+    when: 'restore begins with currentUri and it fails with HTTP 400'
+    driver.restoreGroupAnnouncementPlayback('corr-http')
+    Map firstUriCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementPlaybackUriRestored' }
+    driver.asyncCalls.clear()
+    driver.announcementPlaybackUriRestored(new AsyncResponse(status: 400, data: ''), firstUriCall.data as Map)
+
+    then: 'it falls back to enqueuedUri'
+    Map secondUriCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementPlaybackUriRestored' }
+    secondUriCall.params.body.toString().contains('http://example.test/podcast.mp3')
+
+    when: 'enqueuedUri succeeds'
+    driver.asyncCalls.clear()
+    driver.announcementPlaybackUriRestored(new AsyncResponse(status: 200, data: ''), secondUriCall.data as Map)
+
+    then: 'it seeks REL_TIME directly without sending TRACK_NR'
+    Map seekCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementPlaybackSeekRestored' }
+    seekCall.params.body.toString().contains('<Unit>REL_TIME</Unit>')
+    seekCall.params.body.toString().contains('<Target>00:00:30</Target>')
+    !driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('TRACK_NR') }
+  }
+
+  def "AirPlay source under alwaysCoordinatorStream skips UPnP URI restore cleanly while restoring volume"() {
+    given:
+    driver.device.currentValues.volume = 40
+    driver.runtimeState.groupAnnouncementStream = [correlationId: 'corr-airplay', uri: 'http://example.test/ann.mp3',
+      previousGroupVolume: 12, announcementVolume: 40, startExternalIntentSeq: 0L]
+    driver.runtimeState[driver.ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] = [
+      correlationId: 'corr-airplay',
+      announcementUri: 'http://example.test/ann.mp3',
+      currentUri: 'x-sonos-vli:RINCON_TEST:1,airplay:123',
+      transportState: 'PLAYING',
+      previousGroupVolume: 12,
+      announcementVolume: 40,
+      startExternalIntentSeq: 0L
+    ]
+
+    when:
+    driver.restoreGroupAnnouncementPlayback('corr-airplay')
+
+    then: 'volume is restored and no doomed SetAVTransportURI is sent for AirPlay'
+    driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('DesiredVolume>12<') }
+    !driver.asyncCalls.any { Map call -> call.cb == 'announcementPlaybackUriRestored' }
+    playerStateMessages().any { Map cmd -> cmd.kind == 'groupAnnouncementProgress' && cmd.phase == 'PLAYBACK_RESTORED' && cmd.skipped == 'unrestorable-source' }
+  }
+
+  def "TV home theater source skips seek and tolerates HTTP 500 on Play during restore"() {
+    given:
+    driver.device.currentValues.volume = 35
+    driver.runtimeState.groupAnnouncementStream = [correlationId: 'corr-tv', uri: 'http://example.test/ann.mp3',
+      previousGroupVolume: 20, announcementVolume: 35, startExternalIntentSeq: 0L]
+    driver.runtimeState[driver.ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] = [
+      correlationId: 'corr-tv',
+      announcementUri: 'http://example.test/ann.mp3',
+      currentUri: 'x-sonos-htastream:RINCON_TEST:spdif',
+      transportState: 'PLAYING',
+      previousGroupVolume: 20,
+      announcementVolume: 35,
+      startExternalIntentSeq: 0L
+    ]
+
+    when:
+    driver.restoreGroupAnnouncementPlayback('corr-tv')
+    Map uriCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementPlaybackUriRestored' }
+    driver.asyncCalls.clear()
+    driver.announcementPlaybackUriRestored(new AsyncResponse(status: 200, data: ''), uriCall.data as Map)
+    Map playCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementPlaybackTransportRestored' }
+    driver.announcementPlaybackTransportRestored(new AsyncResponse(status: 500, data: ''), playCall.data as Map)
+
+    then: 'no Seek is sent and TV restore completes as restored=true'
+    !driver.asyncCalls.any { Map call -> call.cb == 'announcementPlaybackSeekRestored' }
+    playerStateMessages().any { Map cmd -> cmd.kind == 'groupAnnouncementProgress' && cmd.phase == 'PLAYBACK_RESTORED' && cmd.restored == true }
+  }
+
+  def "group coordinator stream publishes ACTIVE on PLAYING and DONE on STOPPED via AVTransport"() {
+    given:
+    driver.runtimeState.groupAnnouncementStream = [
+      correlationId: 'corr-group-avt',
+      uri: 'http://example.test/group-ann.mp3',
+      phase: 'STARTING',
+      activeObserved: false,
+      previousGroupVolume: 15,
+      announcementVolume: 30,
+      startExternalIntentSeq: 0L
+    ]
+
+    when: 'AVTransport reports the announcement URI playing, then stopped'
+    driver.handleAvtNotification(avtBody(
+      '<AVTransportURI val="http://example.test/group-ann.mp3"/>' +
+      '<CurrentTrackURI val="http://example.test/group-ann.mp3"/>' +
+      '<TransportState val="PLAYING"/>'
+    ))
+    driver.handleAvtNotification(avtBody(
+      '<AVTransportURI val="http://example.test/group-ann.mp3"/>' +
+      '<CurrentTrackURI val="http://example.test/group-ann.mp3"/>' +
+      '<TransportState val="STOPPED"/>'
+    ))
+
+    then:
+    playerStateMessages().findAll { Map cmd -> cmd.kind == 'groupAnnouncementProgress' && cmd.correlationId == 'corr-group-avt' }*.phase == ['ACTIVE', 'DONE']
+    driver.runtimeState.groupAnnouncementStream == null
+  }
+
+  def "cold queue capture populates track number, track URI, play mode, and restores TRACK_NR then REL_TIME then Play"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 20])
+    driver.settings.ttsBoostAmount = 0
+    driver.runtimeState.remove('lastTransportPlaybackSnapshot')
+
+    when:
+    driver.playerPlayGroupAnnouncementStream('http://example.test/ann.mp3', 30G, 'corr-cold-queue')
+    String token = driver.asyncCalls.find { Map call -> call.cb == 'announcementMediaInfoCaptureCallback' }.data.token as String
+    driver.announcementMediaInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetMediaInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <CurrentURI>x-rincon-queue:RINCON_TEST#0</CurrentURI>
+          <CurrentURIMetaData></CurrentURIMetaData>
+        </u:GetMediaInfoResponse>
+      </s:Body></s:Envelope>'''), driver.asyncCalls.find { Map call -> call.cb == 'announcementMediaInfoCaptureCallback' }.data as Map)
+    driver.announcementTransportInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <CurrentTransportState>PLAYING</CurrentTransportState>
+        </u:GetTransportInfoResponse>
+      </s:Body></s:Envelope>'''), driver.asyncCalls.find { Map call -> call.cb == 'announcementTransportInfoCaptureCallback' }.data as Map)
+    driver.announcementTransportSettingsCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetTransportSettingsResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <PlayMode>SHUFFLE</PlayMode>
+        </u:GetTransportSettingsResponse>
+      </s:Body></s:Envelope>'''), driver.asyncCalls.find { Map call -> call.cb == 'announcementTransportSettingsCaptureCallback' }.data as Map)
+
+    then:
+    Map posCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementPositionCaptureCallback' }
+    posCall != null
+
+    when:
+    driver.announcementPositionCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <Track>7</Track>
+          <TrackURI>x-sonos-http:track-7.mp3</TrackURI>
+          <RelTime>00:01:30</RelTime>
+        </u:GetPositionInfoResponse>
+      </s:Body></s:Envelope>'''), posCall.data as Map)
+    driver.restoreGroupAnnouncementPlayback('corr-cold-queue')
+    Map uriCall = driver.asyncCalls.findAll { Map call -> call.cb == 'announcementPlaybackUriRestored' }.last()
+    driver.announcementPlaybackUriRestored(new AsyncResponse(status: 200, data: ''), uriCall.data as Map)
+    Map trackSeekCall = driver.asyncCalls.findAll { Map call -> call.cb == 'announcementPlaybackSeekRestored' }.last()
+    String trackSeekBody = trackSeekCall.params.body.toString()
+    driver.announcementPlaybackSeekRestored(new AsyncResponse(status: 200, data: ''), trackSeekCall.data as Map)
+    Map posSeekCall = driver.asyncCalls.findAll { Map call -> call.cb == 'announcementPlaybackSeekRestored' }.last()
+    String posSeekBody = posSeekCall.params.body.toString()
+    driver.announcementPlaybackSeekRestored(new AsyncResponse(status: 200, data: ''), posSeekCall.data as Map)
+    Map playCall = driver.asyncCalls.findAll { Map call -> call.cb == 'announcementPlaybackTransportRestored' }.last()
+    driver.announcementPlaybackTransportRestored(new AsyncResponse(status: 200, data: ''), playCall.data as Map)
+
+    then:
+    trackSeekBody.contains('<Unit>TRACK_NR</Unit>')
+    trackSeekBody.contains('<Target>7</Target>')
+    posSeekBody.contains('<Unit>REL_TIME</Unit>')
+    posSeekBody.contains('<Target>00:01:30</Target>')
+    playCall.params.body.toString().contains('Play')
+    driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('SetPlayMode') && call.params?.body?.toString()?.contains('SHUFFLE') }
+    playerStateMessages().any { Map cmd -> cmd.kind == 'groupAnnouncementProgress' && cmd.phase == 'PLAYBACK_RESTORED' && cmd.restored == true }
+  }
+
+  def "out-of-order observer execution still completes and stale terminal events do not kill replacement announcements"() {
+    given:
+    driver.runtimeState.groupAnnouncementStream = [
+      correlationId: 'corr-1',
+      uri: 'http://example.test/one.mp3',
+      phase: 'LOADING',
+      activeObserved: false,
+      startAvtSeq: 10L
+    ]
+    Map playingObs = [
+      seq: 11L,
+      snapshot: [currentUri: 'http://example.test/one.mp3', trackUri: 'http://example.test/one.mp3', transportState: 'PLAYING'],
+      playbackState: 'PLAYBACK_STATE_PLAYING',
+      stateSeq: 11L,
+      uriSeq: 11L,
+      groupOwnerId: 'corr-1'
+    ]
+    Map stoppedObs = [
+      seq: 12L,
+      snapshot: [currentUri: 'http://example.test/one.mp3', trackUri: 'http://example.test/one.mp3', transportState: 'STOPPED'],
+      playbackState: 'PLAYBACK_STATE_IDLE',
+      stateSeq: 12L,
+      uriSeq: 11L,
+      groupOwnerId: 'corr-1'
+    ]
+
+    when: 'STOPPED reaches the observer before PLAYING'
+    driver.observeAnnouncementStreamAvt(stoppedObs)
+    driver.observeAnnouncementStreamAvt(playingObs)
+
+    then:
+    playerStateMessages().findAll { Map cmd -> cmd.kind == 'groupAnnouncementProgress' && cmd.correlationId == 'corr-1' }*.phase == ['ACTIVE', 'DONE']
+    driver.runtimeState.groupAnnouncementStream == null
+
+    when: 'a replacement announcement starts before a stale terminal observation from corr-1 arrives'
+    driver.runtimeState.groupAnnouncementStream = [
+      correlationId: 'corr-2',
+      uri: 'http://example.test/two.mp3',
+      phase: 'ACTIVE',
+      activeObserved: true,
+      startAvtSeq: 20L
+    ]
+    driver.observeAnnouncementStreamAvt(stoppedObs)
+
+    then:
+    driver.runtimeState.groupAnnouncementStream?.correlationId == 'corr-2'
+  }
+
+  def "external playback takeover triggers INTERRUPTED and skips restore for group and direct announcements"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 20])
+    driver.runtimeState.announcementPlaybackSnapshot = [
+      correlationId: 'corr-ext-group',
+      currentUri: 'x-rincon-queue:RINCON_TEST#0',
+      trackUri: 'x-sonos-http:orig.mp3',
+      transportState: 'PLAYING'
+    ]
+    driver.runtimeState.groupAnnouncementStream = [
+      correlationId: 'corr-ext-group',
+      uri: 'http://example.test/ann.mp3',
+      phase: 'ACTIVE',
+      activeObserved: true,
+      startAvtSeq: 10L
+    ]
+
+    when:
+    driver.observeAnnouncementStreamAvt([
+      seq: 11L,
+      snapshot: [currentUri: 'http://external.test/radio.mp3', trackUri: 'http://external.test/radio.mp3', transportState: 'PLAYING'],
+      playbackState: 'PLAYBACK_STATE_PLAYING',
+      stateSeq: 11L,
+      uriSeq: 11L,
+      groupOwnerId: 'corr-ext-group'
+    ])
+
+    then:
+    playerStateMessages().any { Map cmd -> cmd.kind == 'groupAnnouncementProgress' && cmd.correlationId == 'corr-ext-group' && cmd.phase == 'INTERRUPTED' }
+    driver.runtimeState.groupAnnouncementStream == null
+    driver.runtimeState.announcementPlaybackSnapshot == null
+
+    when: 'an external source replaces an active direct stream'
+    driver.runtimeState.announcementPlaybackSnapshot = [
+      correlationId: 'corr-ext-direct',
+      currentUri: 'x-rincon-queue:RINCON_TEST#0',
+      trackUri: 'x-sonos-http:orig.mp3',
+      transportState: 'PLAYING'
+    ]
+    driver.runtimeState.directStreamTtsRestore = [
+      correlationId: 'corr-ext-direct',
+      streamUri: 'http://example.test/direct.mp3',
+      duration: 0,
+      activeObserved: true,
+      previousGroupVolume: 20,
+      announcementVolume: 30,
+      startAvtSeq: 20L,
+      fallbackGeneration: 1
+    ]
+    driver.observeAnnouncementStreamAvt([
+      seq: 21L,
+      snapshot: [currentUri: 'http://external.test/radio2.mp3', trackUri: 'http://external.test/radio2.mp3', transportState: 'PLAYING'],
+      playbackState: 'PLAYBACK_STATE_PLAYING',
+      stateSeq: 21L,
+      uriSeq: 21L,
+      directOwnerId: 'corr-ext-direct'
+    ])
+
+    then:
+    driver.runtimeState.directStreamTtsRestore == null
+    driver.runtimeState.announcementPlaybackSnapshot == null
+    !driver.asyncCalls.any { Map call -> call.cb == 'announcementPlaybackUriRestored' }
+  }
+
+  def "obsolete 300s fallback timer does not interrupt a long direct announcement after duration arrives"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 20])
+    driver.device.dataValues.capabilities = ''
+    driver.device.dataValues.announcementCommandModes = JsonOutput.toJson([playTrackAndRestore: 'alwaysCoordinatorStream'])
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0',
+      trackUri: 'x-sonos-http:music.mp3',
+      track: '1',
+      transportState: 'STOPPED'
+    ]
+
+    when:
+    driver.playTrackAndRestore('http://example.test/long-track.mp3', 35)
+    Map initialTimerData = driver.scheduled.find { List job -> job[1] == 'restoreDirectStreamTts' }[2].data as Map
+    driver.handleAvtNotification(avtBody(
+      '<AVTransportURI val="http://example.test/long-track.mp3"/>' +
+      '<CurrentTrackURI val="http://example.test/long-track.mp3"/>' +
+      '<CurrentTrackDuration val="0:10:00"/>' +
+      '<TransportState val="PLAYING"/>'
+    ))
+    driver.restoreDirectStreamTts(initialTimerData)
+
+    then: 'the original 300s timer is rejected and the announcement stays active'
+    driver.runtimeState.directStreamTtsRestore?.duration == 600
+    driver.runtimeState.directStreamTtsRestore?.fallbackGeneration == 2
+    !driver.asyncCalls.any { Map call -> call.cb == 'announcementPlaybackUriRestored' }
+
+    when: 'the track finishes'
+    driver.handleAvtNotification(avtBody('<TransportState val="STOPPED"/>'))
+
+    then: 'restoration runs'
+    driver.runtimeState.directStreamTtsRestore == null
+    driver.asyncCalls.any { Map call -> call.cb == 'announcementPlaybackUriRestored' }
+  }
+
+  def "unusable cached snapshot fields are repaired in both callback orders without overwriting newer AVT fields"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 20])
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: '',
+      currentUriMetaData: 'stale-meta',
+      transportState: 'TRANSITIONING'
+    ]
+
+    when: 'capture runs and GetTransportInfo arrives before GetMediaInfo'
+    driver.playerPlayGroupAnnouncementStream('http://example.test/ann.mp3', 25G, 'corr-repair-1')
+    Map mediaCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementMediaInfoCaptureCallback' }
+    Map transportCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementTransportInfoCaptureCallback' }
+    driver.announcementTransportInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <CurrentTransportState>STOPPED</CurrentTransportState>
+        </u:GetTransportInfoResponse>
+      </s:Body></s:Envelope>'''), transportCall.data as Map)
+    driver.announcementMediaInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetMediaInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <CurrentURI>x-sonosapi-stream:live-radio</CurrentURI>
+          <CurrentURIMetaData>fresh-meta</CurrentURIMetaData>
+        </u:GetMediaInfoResponse>
+      </s:Body></s:Envelope>'''), mediaCall.data as Map)
+
+    then:
+    driver.runtimeState.announcementPlaybackSnapshot?.currentUri == 'x-sonosapi-stream:live-radio'
+    driver.runtimeState.announcementPlaybackSnapshot?.currentUriMetaData == 'fresh-meta'
+    driver.runtimeState.announcementPlaybackSnapshot?.transportState == 'STOPPED'
+
+    when: 'a newer AVT notification updates currentUri before an older capture callback arrives'
+    driver.runtimeState.remove('groupAnnouncementStream')
+    driver.runtimeState.remove('announcementPlaybackSnapshot')
+    driver.runtimeState.lastTransportPlaybackSnapshot = [currentUri: '', transportState: 'TRANSITIONING']
+    driver.playerPlayGroupAnnouncementStream('http://example.test/ann2.mp3', 25G, 'corr-repair-2')
+    Map mediaCall2 = driver.asyncCalls.findAll { Map call -> call.cb == 'announcementMediaInfoCaptureCallback' }.last()
+    driver.handleAvtNotification(avtBody(
+      '<AVTransportURI val="http://newer.test/stream.mp3"/>' +
+      '<TransportState val="PLAYING"/>'
+    ))
+    driver.announcementMediaInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetMediaInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <CurrentURI>http://older.test/stream.mp3</CurrentURI>
+          <CurrentURIMetaData></CurrentURIMetaData>
+        </u:GetMediaInfoResponse>
+      </s:Body></s:Envelope>'''), mediaCall2.data as Map)
+
+    then: 'the newer AVT URI is preserved'
+    driver.runtimeState.lastTransportPlaybackSnapshot?.currentUri == 'http://newer.test/stream.mp3'
+  }
+
+  def "partial AVTransport notifications across URI, state, and duration complete regardless of arrival order"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 20])
+    driver.device.dataValues.capabilities = ''
+    driver.device.dataValues.announcementCommandModes = JsonOutput.toJson([playTrackAndRestore: 'alwaysCoordinatorStream'])
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0',
+      transportState: 'STOPPED'
+    ]
+
+    when: 'PLAYING arrives before the announcement URI, then URI arrives, then duration arrives separately, then STOPPED'
+    driver.playTrackAndRestore('http://example.test/split-track.mp3', 30)
+    driver.handleAvtNotification(avtBody('<TransportState val="PLAYING"/>'))
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="http://example.test/split-track.mp3"/><CurrentTrackURI val="http://example.test/split-track.mp3"/>'))
+    driver.handleAvtNotification(avtBody('<CurrentTrackDuration val="0:06:00"/>'))
+
+    then:
+    driver.runtimeState.directStreamTtsRestore?.activeObserved == true
+    driver.runtimeState.directStreamTtsRestore?.duration == 360
+
+    when:
+    driver.handleAvtNotification(avtBody('<TransportState val="STOPPED"/>'))
+
+    then:
+    driver.runtimeState.directStreamTtsRestore == null
+    driver.asyncCalls.any { Map call -> call.cb == 'announcementPlaybackUriRestored' }
+  }
+
+  def "player track commands set applyTtsBoost=false while TTS commands set applyTtsBoost=true"() {
+    given:
+    captureParentAudioClipRequests()
+    driver.metaClass.textToSpeech = { String text, String voice ->
+      [uri: "http://example.test/${text}.mp3", duration: 2] as LinkedHashMap
+    }
+    driver.device.dataValues.capabilities = 'AUDIO_CLIP'
+    driver.device.dataValues.announcementCommandModes = JsonOutput.toJson([
+      playTrack: 'alwaysNonInterrupting',
+      playTrackAndRestore: 'alwaysNonInterrupting',
+      playTrackAndResume: 'alwaysNonInterrupting',
+      playHighPriorityTrack: 'alwaysNonInterrupting',
+      speak: 'alwaysNonInterrupting',
+      playText: 'alwaysNonInterrupting',
+      playHighPriorityTTS: 'alwaysNonInterrupting'
+    ])
+
+    when:
+    driver.playTrack('http://example.test/track.mp3', 35)
+    driver.playTrackAndRestore('http://example.test/restore.mp3', 35)
+    driver.playTrackAndResume('http://example.test/resume.mp3', 35)
+    driver.playHighPriorityTrack('http://example.test/urgent.mp3', 35)
+    driver.speak('hello', 35)
+    driver.playText('world', 35)
+    driver.playHighPriorityTTS('alert', 35)
+    List<Map> requests = playerRequestMessages().findAll { Map r -> r.action == 'enqueueAudioClip' }
+
+    then:
+    requests.size() == 7
+    requests[0..3].every { Map r -> r.args.applyTtsBoost == false }
+    requests[4..6].every { Map r -> r.args.applyTtsBoost == true }
+  }
+
+  def "playerPlayGroupAnnouncementStream applies ttsBoostAmount only when applyTtsBoost is true"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 20])
+    driver.settings.ttsBoostAmount = 10
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0',
+      transportState: 'STOPPED'
+    ]
+
+    when: 'a track stream runs with explicit volume 35 and applyTtsBoost=false'
+    driver.playerPlayGroupAnnouncementStream('http://example.test/track1.mp3', 35G, 'corr-no-boost', false)
+
+    then:
+    driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('DesiredVolume>35<') }
+    !driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('DesiredVolume>45<') }
+
+    when: 'a track stream runs with omitted volume null and applyTtsBoost=false'
+    driver.asyncCalls.clear()
+    driver.runtimeState.remove('groupAnnouncementStream')
+    driver.playerPlayGroupAnnouncementStream('http://example.test/track2.mp3', null, 'corr-null-vol', false)
+
+    then: 'group volume is left untouched'
+    !driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('SetGroupVolume') }
+    driver.asyncCalls.any { Map call -> call.cb == 'setAVTransportURIAndPlayCallback' }
+
+    when: 'a track stream runs with -1 silence sentinel and applyTtsBoost=false'
+    driver.asyncCalls.clear()
+    driver.runtimeState.remove('groupAnnouncementStream')
+    driver.playerPlayGroupAnnouncementStream('http://example.test/track3.mp3', -1G, 'corr-zero-vol', false)
+
+    then:
+    driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('DesiredVolume>0<') }
+
+    when: 'a TTS stream runs with explicit volume 35 and applyTtsBoost=true'
+    driver.asyncCalls.clear()
+    driver.runtimeState.remove('groupAnnouncementStream')
+    driver.playerPlayGroupAnnouncementStream('http://example.test/tts.mp3', 35G, 'corr-with-boost', true)
+
+    then:
+    driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('DesiredVolume>45<') }
+  }
+
+  def "concurrent AVTransport observers never re-process an already consumed event"() {
+    given:
+    driver.runtimeState.groupAnnouncementStream = [
+      correlationId: 'corr-dedupe',
+      uri: 'http://example.test/dedupe.mp3',
+      phase: 'LOADING',
+      activeObserved: false,
+      startAvtSeq: 10L
+    ]
+    Map loadingStopped = [
+      seq: 11L,
+      snapshot: [currentUri: 'http://example.test/dedupe.mp3', trackUri: 'http://example.test/dedupe.mp3', transportState: 'STOPPED'],
+      playbackState: 'PLAYBACK_STATE_IDLE',
+      stateSeq: 11L,
+      uriSeq: 11L,
+      groupOwnerId: 'corr-dedupe'
+    ]
+    Map playingObs = [
+      seq: 12L,
+      snapshot: [currentUri: 'http://example.test/dedupe.mp3', trackUri: 'http://example.test/dedupe.mp3', transportState: 'PLAYING'],
+      playbackState: 'PLAYBACK_STATE_PLAYING',
+      stateSeq: 12L,
+      uriSeq: 11L,
+      groupOwnerId: 'corr-dedupe'
+    ]
+    driver.runtimeState.pendingAnnouncementAvtEvents = [loadingStopped, playingObs]
+
+    when: 'observer 1 drains and processes loading STOPPED then PLAYING, then earlier STOPPED is replayed'
+    driver.observeAnnouncementStreamAvt()
+    driver.observeAnnouncementStreamAvt(loadingStopped)
+
+    then: 'the announcement stays active and DONE is not emitted'
+    playerStateMessages().findAll { Map cmd -> cmd.kind == 'groupAnnouncementProgress' && cmd.correlationId == 'corr-dedupe' }*.phase == ['ACTIVE']
+    driver.runtimeState.groupAnnouncementStream?.phase == 'ACTIVE'
+
+    when: 'a genuinely newer STOPPED observation arrives'
+    driver.observeAnnouncementStreamAvt([
+      seq: 13L,
+      snapshot: [currentUri: 'http://example.test/dedupe.mp3', trackUri: 'http://example.test/dedupe.mp3', transportState: 'STOPPED'],
+      playbackState: 'PLAYBACK_STATE_IDLE',
+      stateSeq: 13L,
+      uriSeq: 11L,
+      groupOwnerId: 'corr-dedupe'
+    ])
+
+    then: 'DONE is emitted once and the announcement clears'
+    playerStateMessages().findAll { Map cmd -> cmd.kind == 'groupAnnouncementProgress' && cmd.correlationId == 'corr-dedupe' }*.phase == ['ACTIVE', 'DONE']
+    driver.runtimeState.groupAnnouncementStream == null
+  }
+
+  def "replacement announcement without explicit volume preserves temporary volume ownership and restores to 15"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'on', isGroupCoordinator: 'on', groupVolume: 15, volume: 15])
+    driver.settings.ttsBoostAmount = 0
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0',
+      trackUri: 'x-sonos-http:music.mp3',
+      track: '1',
+      transportState: 'STOPPED'
+    ]
+
+    when: 'a group TTS announcement starts at 60 and is replaced by a high-priority track with omitted volume'
+    driver.playerPlayGroupAnnouncementStream('http://example.test/tts.mp3', 60G, 'corr-vol-1', true)
+    driver.device.currentValues.groupVolume = 60
+    driver.playerPlayGroupAnnouncementStream('http://example.test/track.mp3', null, 'corr-vol-2', false)
+
+    then: 'the replacement preserves previousGroupVolume 15 and announcementVolume 60 without sending a redundant SetGroupVolume'
+    driver.runtimeState.groupAnnouncementStream?.previousGroupVolume == 15
+    driver.runtimeState.groupAnnouncementStream?.announcementVolume == 60
+    driver.asyncCalls.count { Map call -> call.params?.body?.toString()?.contains('SetGroupVolume') } == 1
+
+    when: 'the replacement finishes and volume is restored'
+    driver.asyncCalls.clear()
+    driver.restoreTemporaryAnnouncementVolume('corr-vol-2', 15, 60)
+
+    then: 'group volume restores back to 15'
+    driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('DesiredVolume>15<') }
+
+    when: 'a direct stream TTS at 60 is replaced by a track with omitted volume, then user manually changes volume to 32'
+    driver.asyncCalls.clear()
+    driver.runtimeState.remove('groupAnnouncementStream')
+    driver.runtimeState.remove('announcementPlaybackSnapshot')
+    driver.runtimeState.remove('announcementVolumeRestoreSent')
+    driver.device.currentValues.groupVolume = 15
+    driver.componentPlayStreamWithRestoreLocal('http://example.test/direct-tts.mp3', 10, 60G)
+    driver.device.currentValues.groupVolume = 60
+    driver.componentPlayStreamWithRestoreLocal('http://example.test/direct-track.mp3', 0, null)
+
+    then:
+    driver.runtimeState.directStreamTtsRestore?.previousGroupVolume == 15
+    driver.runtimeState.directStreamTtsRestore?.announcementVolume == 60
+
+    when: 'the user manually changes groupVolume to 32 during replacement playback and the stream completes'
+    driver.asyncCalls.clear()
+    driver.device.currentValues.groupVolume = 32
+    driver.restoreDirectStreamTts([correlationId: driver.runtimeState.directStreamTtsRestore.correlationId])
+
+    then: 'independent volume change protection leaves volume at 32'
+    !driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('DesiredVolume>15<') }
+  }
+
+  def "cold queue capture waits for GetTransportSettings before starting so playMode is preserved"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 20])
+    driver.settings.ttsBoostAmount = 0
+    driver.runtimeState.remove('lastTransportPlaybackSnapshot')
+
+    when: 'GetMediaInfo (queue) and GetTransportInfo (STOPPED) arrive before GetTransportSettings'
+    driver.playerPlayGroupAnnouncementStream('http://example.test/ann.mp3', 25G, 'corr-playmode-race')
+    Map mediaCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementMediaInfoCaptureCallback' }
+    Map transportCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementTransportInfoCaptureCallback' }
+    Map settingsCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementTransportSettingsCaptureCallback' }
+    driver.announcementMediaInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetMediaInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <CurrentURI>x-rincon-queue:RINCON_TEST#0</CurrentURI>
+          <CurrentURIMetaData></CurrentURIMetaData>
+        </u:GetMediaInfoResponse>
+      </s:Body></s:Envelope>'''), mediaCall.data as Map)
+    driver.announcementTransportInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <CurrentTransportState>STOPPED</CurrentTransportState>
+        </u:GetTransportInfoResponse>
+      </s:Body></s:Envelope>'''), transportCall.data as Map)
+
+    then: 'the announcement has not started yet while waiting for GetTransportSettings'
+    driver.runtimeState.groupAnnouncementStream == null
+
+    when: 'GetTransportSettings arrives with REPEAT_ALL'
+    driver.announcementTransportSettingsCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetTransportSettingsResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <PlayMode>REPEAT_ALL</PlayMode>
+        </u:GetTransportSettingsResponse>
+      </s:Body></s:Envelope>'''), settingsCall.data as Map)
+
+    then: 'the announcement starts with playMode REPEAT_ALL captured'
+    driver.runtimeState.announcementPlaybackSnapshot?.playMode == 'REPEAT_ALL'
+    driver.runtimeState.groupAnnouncementStream?.correlationId == 'corr-playmode-race'
+  }
+
+  def "capture callbacks replace stale snapshot URI and state while preserving earlier GetTransportSettings playMode"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 20])
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'http://stale.test/old.mp3',
+      currentUriMetaData: 'stale-meta',
+      track: '5',
+      positionMillis: 45000L,
+      transportState: 'PLAYING'
+    ]
+    String token = driver.reserveDeferredAnnouncement([group: true, uri: 'http://example.test/ann.mp3', volume: 25G, id: 'corr-stale-replace'], false)
+    driver.dispatchAnnouncementSnapshotCapture(token)
+    Map mediaCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementMediaInfoCaptureCallback' }
+    Map transportCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementTransportInfoCaptureCallback' }
+    Map settingsCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementTransportSettingsCaptureCallback' }
+
+    when: 'GetTransportSettings arrives first, then GetMediaInfo returns empty URI and GetTransportInfo returns NO_MEDIA_PRESENT'
+    driver.announcementTransportSettingsCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetTransportSettingsResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <PlayMode>SHUFFLE</PlayMode>
+        </u:GetTransportSettingsResponse>
+      </s:Body></s:Envelope>'''), settingsCall.data as Map)
+    driver.announcementMediaInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetMediaInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <CurrentURI></CurrentURI>
+          <CurrentURIMetaData></CurrentURIMetaData>
+        </u:GetMediaInfoResponse>
+      </s:Body></s:Envelope>'''), mediaCall.data as Map)
+    driver.announcementTransportInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <CurrentTransportState>NO_MEDIA_PRESENT</CurrentTransportState>
+        </u:GetTransportInfoResponse>
+      </s:Body></s:Envelope>'''), transportCall.data as Map)
+
+    then:
+    driver.runtimeState.announcementPlaybackSnapshot?.currentUri == ''
+    driver.runtimeState.announcementPlaybackSnapshot?.transportState == 'NO_MEDIA_PRESENT'
+    driver.runtimeState.announcementPlaybackSnapshot?.track == null
+    driver.runtimeState.announcementPlaybackSnapshot?.positionMillis == null
+    driver.runtimeState.announcementPlaybackSnapshot?.playMode == 'SHUFFLE'
+  }
+
+  def "obsolete snapshot retry timer does not trigger premature second position capture attempt"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 20])
+    driver.settings.ttsBoostAmount = 0
+    driver.runtimeState.remove('lastTransportPlaybackSnapshot')
+
+    when: 'cold capture starts (gen 1) and media/transport/settings transition to position capture (gen 2, attempt 1)'
+    driver.playerPlayGroupAnnouncementStream('http://example.test/ann.mp3', 25G, 'corr-retry-gen')
+    Map initialTimerData = driver.scheduled.find { List job -> job[1] == 'retryAnnouncementStart' }[2].data as Map
+    Map mediaCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementMediaInfoCaptureCallback' }
+    Map transportCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementTransportInfoCaptureCallback' }
+    Map settingsCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementTransportSettingsCaptureCallback' }
+    driver.announcementMediaInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetMediaInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <CurrentURI>x-rincon-queue:RINCON_TEST#0</CurrentURI>
+          <CurrentURIMetaData></CurrentURIMetaData>
+        </u:GetMediaInfoResponse>
+      </s:Body></s:Envelope>'''), mediaCall.data as Map)
+    driver.announcementTransportInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <CurrentTransportState>PLAYING</CurrentTransportState>
+        </u:GetTransportInfoResponse>
+      </s:Body></s:Envelope>'''), transportCall.data as Map)
+    driver.announcementTransportSettingsCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetTransportSettingsResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <PlayMode>NORMAL</PlayMode>
+        </u:GetTransportSettingsResponse>
+      </s:Body></s:Envelope>'''), settingsCall.data as Map)
+
+    and: 'the obsolete gen 1 retry timer fires while attempt 1 position capture is in flight'
+    driver.retryAnnouncementStart(initialTimerData)
+
+    then: 'attempt remains 1 and only one GetPositionInfo was dispatched'
+    driver.runtimeState.pendingAnnouncementRequest?.positionAttempts == 1
+    driver.asyncCalls.count { Map call -> call.cb == 'announcementPositionCaptureCallback' } == 1
+
+    when: 'attempt 1 position response arrives'
+    Map posCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementPositionCaptureCallback' }
+    driver.announcementPositionCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <Track>2</Track>
+          <TrackURI>x-sonos-http:track-2.mp3</TrackURI>
+          <RelTime>00:00:42</RelTime>
+        </u:GetPositionInfoResponse>
+      </s:Body></s:Envelope>'''), posCall.data as Map)
+
+    then:
+    driver.runtimeState.groupAnnouncementStream?.correlationId == 'corr-retry-gen'
+  }
+
+  def "older GetMediaInfo metadata does not contaminate a newer AVTransport URI"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 20])
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'http://source-a.test/a.mp3',
+      transportState: 'PLAYING'
+    ]
+    String token = driver.reserveDeferredAnnouncement([group: true, uri: 'http://example.test/ann.mp3', volume: 25G, id: 'corr-meta-guard'], false)
+    driver.dispatchAnnouncementSnapshotCapture(token)
+    Map mediaCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementMediaInfoCaptureCallback' }
+
+    when: 'a newer URI-only AVT notification changes to source B without metadata, then older GetMediaInfo for source A arrives'
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="http://source-b.test/b.mp3"/>'))
+    driver.announcementMediaInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetMediaInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <CurrentURI>http://source-a.test/a.mp3</CurrentURI>
+          <CurrentURIMetaData>SOURCE-A-METADATA</CurrentURIMetaData>
+        </u:GetMediaInfoResponse>
+      </s:Body></s:Envelope>'''), mediaCall.data as Map)
+
+    then: 'source B URI is preserved and source A metadata is discarded'
+    driver.runtimeState.lastTransportPlaybackSnapshot?.currentUri == 'http://source-b.test/b.mp3'
+    !driver.runtimeState.lastTransportPlaybackSnapshot?.currentUriMetaData
+  }
+
+  def "late GetTransportSettings response for non-queue HTTP media does not consume position capture retry"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 20])
+    driver.settings.ttsBoostAmount = 0
+    driver.runtimeState.remove('lastTransportPlaybackSnapshot')
+
+    when: 'cold capture starts for a playing HTTP track, media and transport arrive first, then late settings arrives'
+    driver.playerPlayGroupAnnouncementStream('http://example.test/ann.mp3', 25G, 'corr-http-settings-late')
+    Map mediaCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementMediaInfoCaptureCallback' }
+    Map transportCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementTransportInfoCaptureCallback' }
+    Map settingsCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementTransportSettingsCaptureCallback' }
+    driver.announcementMediaInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetMediaInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <CurrentURI>http://example.test/podcast.mp3</CurrentURI>
+          <CurrentURIMetaData></CurrentURIMetaData>
+        </u:GetMediaInfoResponse>
+      </s:Body></s:Envelope>'''), mediaCall.data as Map)
+    driver.announcementTransportInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <CurrentTransportState>PLAYING</CurrentTransportState>
+        </u:GetTransportInfoResponse>
+      </s:Body></s:Envelope>'''), transportCall.data as Map)
+    driver.announcementTransportSettingsCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetTransportSettingsResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <PlayMode>NORMAL</PlayMode>
+        </u:GetTransportSettingsResponse>
+      </s:Body></s:Envelope>'''), settingsCall.data as Map)
+
+    then: 'position attempt remains 1 and only one GetPositionInfo request was sent'
+    driver.runtimeState.pendingAnnouncementRequest?.positionAttempts == 1
+    driver.asyncCalls.count { Map call -> call.cb == 'announcementPositionCaptureCallback' } == 1
+
+    when: 'the single GetPositionInfo response arrives'
+    Map posCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementPositionCaptureCallback' }
+    driver.announcementPositionCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <Track>1</Track>
+          <TrackURI>http://example.test/podcast.mp3</TrackURI>
+          <RelTime>00:05:10</RelTime>
+        </u:GetPositionInfoResponse>
+      </s:Body></s:Envelope>'''), posCall.data as Map)
+
+    then: 'the announcement starts cleanly'
+    driver.runtimeState.groupAnnouncementStream?.correlationId == 'corr-http-settings-late'
+  }
+
+  def "superseded replacement announcement with omitted volume respects independent volume changes"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'on', isGroupCoordinator: 'on', groupVolume: 15, volume: 15])
+    driver.settings.ttsBoostAmount = 0
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0',
+      trackUri: 'x-sonos-http:music.mp3',
+      track: '1',
+      transportState: 'STOPPED'
+    ]
+    driver.metaClass.setAVTransportURIAndPlay = { String uri, String meta = null, Map cb = null, Long expectedSeq = null -> false }
+
+    when: 'a group TTS at 60 is active, user changes groupVolume to 32, and a replacement track with omitted volume is superseded'
+    driver.runtimeState[driver.ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] = [
+      correlationId: 'corr-orig-group', previousGroupVolume: 15, announcementVolume: 60,
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', transportState: 'STOPPED'
+    ]
+    driver.runtimeState.groupAnnouncementStream = [
+      correlationId: 'corr-orig-group', uri: 'http://example.test/tts.mp3',
+      previousGroupVolume: 15, announcementVolume: 60
+    ]
+    driver.device.currentValues.groupVolume = 32
+    driver.asyncCalls.clear()
+    driver.playerPlayGroupAnnouncementStream('http://example.test/repl.mp3', null, 'corr-repl-group', false)
+
+    then: 'the abort does NOT force volume back to 15 over the user change to 32'
+    !driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('DesiredVolume>15<') }
+
+    when: 'the same happens on a direct stream replacement while groupVolume is still 60 (no independent change)'
+    driver.runtimeState.remove('groupAnnouncementStream')
+    driver.runtimeState.remove('announcementVolumeRestoreSent')
+    driver.runtimeState[driver.ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] = [
+      correlationId: 'corr-orig-direct', previousGroupVolume: 15, announcementVolume: 60,
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', transportState: 'STOPPED'
+    ]
+    driver.runtimeState.directStreamTtsRestore = [
+      correlationId: 'corr-orig-direct', streamUri: 'http://example.test/tts.mp3',
+      previousGroupVolume: 15, announcementVolume: 60
+    ]
+    driver.device.currentValues.groupVolume = 60
+    driver.asyncCalls.clear()
+    driver.componentPlayStreamWithRestoreLocal('http://example.test/repl-direct.mp3', 0, null)
+
+    then: 'guarded restore restores back to 15 when no user change occurred'
+    driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('DesiredVolume>15<') }
+
+    when: 'the direct stream replacement is superseded while groupVolume was changed to 32'
+    driver.runtimeState.remove('announcementVolumeRestoreSent')
+    driver.runtimeState[driver.ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] = [
+      correlationId: 'corr-orig-direct2', previousGroupVolume: 15, announcementVolume: 60,
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', transportState: 'STOPPED'
+    ]
+    driver.runtimeState.directStreamTtsRestore = [
+      correlationId: 'corr-orig-direct2', streamUri: 'http://example.test/tts.mp3',
+      previousGroupVolume: 15, announcementVolume: 60
+    ]
+    driver.device.currentValues.groupVolume = 32
+    driver.asyncCalls.clear()
+    driver.componentPlayStreamWithRestoreLocal('http://example.test/repl-direct2.mp3', 0, null)
+
+    then: 'it does NOT force volume back to 15'
+    !driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('DesiredVolume>15<') }
+  }
+
+  def "concurrent retry timer blocked at announcementLock rejects stale generation after #mode advances to position capture"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 20])
+    driver.settings.ttsBoostAmount = 0
+    driver.runtimeState.remove('lastTransportPlaybackSnapshot')
+
+    when: 'cold capture starts and GetMediaInfo arrives'
+    if(mode == 'group') {
+      driver.playerPlayGroupAnnouncementStream('http://example.test/ann.mp3', 25G, 'corr-concurrent-retry')
+    } else {
+      driver.componentPlayStreamWithRestoreLocal('http://example.test/ann.mp3', 10, 25G)
+    }
+    Map initialTimerData = driver.scheduled.find { List job -> job[1] == 'retryAnnouncementStart' }[2].data as Map
+    String token = initialTimerData.token as String
+    Map mediaCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementMediaInfoCaptureCallback' }
+    Map transportCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementTransportInfoCaptureCallback' }
+    driver.announcementMediaInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetMediaInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <CurrentURI>http://example.test/podcast.mp3</CurrentURI>
+          <CurrentURIMetaData></CurrentURIMetaData>
+        </u:GetMediaInfoResponse>
+      </s:Body></s:Envelope>'''), mediaCall.data as Map)
+
+    and: 'the gen-1 timer passes retryAnnouncementStart runtimeState check and blocks on announcementLock while GetTransportInfo starts position attempt 1'
+    Throwable workerError = null
+    Thread timerThread = new Thread({
+      try {
+        driver.retryAnnouncementStart(initialTimerData)
+      } catch(Throwable t) {
+        workerError = t
+      }
+    })
+    synchronized(driver.announcementLock()) {
+      timerThread.start()
+      long deadline = System.currentTimeMillis() + 5000L
+      while(timerThread.state != Thread.State.BLOCKED && timerThread.isAlive() && System.currentTimeMillis() < deadline) {
+        Thread.sleep(10L)
+      }
+      assert timerThread.state == Thread.State.BLOCKED
+      driver.announcementTransportInfoCaptureCallback(new AsyncResponse(status: 200, data: '''
+        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+          <u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+            <CurrentTransportState>PLAYING</CurrentTransportState>
+          </u:GetTransportInfoResponse>
+        </s:Body></s:Envelope>'''), transportCall.data as Map)
+    }
+    timerThread.join(5000L)
+
+    then: 'the unblocked gen-1 timer is rejected without advancing positionAttempts or dispatching a second GetPositionInfo'
+    !timerThread.isAlive()
+    workerError == null
+    driver.runtimeState.pendingAnnouncement == token
+    driver.runtimeState.pendingAnnouncementRequest?.positionAttempts == 1
+    driver.runtimeState.pendingAnnouncementRequest?.retryGeneration == 2
+    driver.asyncCalls.count { Map call -> call.cb == 'announcementPositionCaptureCallback' } == 1
+
+    when: 'attempt 1 position response arrives'
+    Map posCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementPositionCaptureCallback' }
+    driver.announcementPositionCaptureCallback(new AsyncResponse(status: 200, data: '''
+      <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+        <u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+          <Track>1</Track>
+          <TrackURI>http://example.test/podcast.mp3</TrackURI>
+          <RelTime>00:02:15</RelTime>
+        </u:GetPositionInfoResponse>
+      </s:Body></s:Envelope>'''), posCall.data as Map)
+
+    then: 'the announcement starts cleanly'
+    if(mode == 'group') {
+      driver.runtimeState.groupAnnouncementStream?.correlationId == 'corr-concurrent-retry'
+    } else {
+      driver.runtimeState.directStreamTtsRestore?.streamUri == 'http://example.test/ann.mp3'
+    }
+
+    where:
+    mode << ['group', 'direct']
+  }
+
+  def "concurrent position capture and retry timer preserve positionMillis, track identity, and REL_TIME restore for #mode"() {
+    given:
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 20])
+    driver.settings.ttsBoostAmount = 0
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0',
+      transportState: 'PLAYING'
+    ]
+    def origGetSnapshot = driver.metaClass.getMetaMethod('getLastTransportPlaybackSnapshot')
+    List<Boolean> heldRuntimeLockOnSnapshotRead = Collections.synchronizedList([])
+    driver.metaClass.getLastTransportPlaybackSnapshot = { ->
+      heldRuntimeLockOnSnapshotRead.add(Thread.holdsLock(driver.runtimeState))
+      return origGetSnapshot.invoke(driver)
+    }
+
+    when: 'the announcement defers to capture position'
+    if(mode == 'group') {
+      driver.playerPlayGroupAnnouncementStream('http://example.test/ann.mp3', 25G, 'corr-cr22')
+    } else {
+      driver.componentPlayStreamWithRestoreLocal('http://example.test/ann.mp3', 10, 25G)
+    }
+    Map timerData = driver.scheduled.find { List job -> job[1] == 'retryAnnouncementStart' }[2].data as Map
+    Map posCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementPositionCaptureCallback' }
+    heldRuntimeLockOnSnapshotRead.clear()
+
+    and: 'the retry timer and position callback race across announcementLock'
+    Throwable timerErr = null
+    Throwable posErr = null
+    Thread timerThread = new Thread({
+      try { driver.retryAnnouncementStart(timerData) } catch(Throwable t) { timerErr = t }
+    })
+    Thread posThread = new Thread({
+      try {
+        driver.announcementPositionCaptureCallback(new AsyncResponse(status: 200, data: '''
+          <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+            <u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+              <Track>4</Track>
+              <TrackURI>x-sonos-http:track-4.mp3</TrackURI>
+              <RelTime>00:02:15</RelTime>
+            </u:GetPositionInfoResponse>
+          </s:Body></s:Envelope>'''), posCall.data as Map)
+      } catch(Throwable t) { posErr = t }
+    })
+    synchronized(driver.announcementLock()) {
+      posThread.start()
+      timerThread.start()
+      long deadline = System.currentTimeMillis() + 5000L
+      while((posThread.state != Thread.State.BLOCKED || timerThread.state != Thread.State.BLOCKED) &&
+          System.currentTimeMillis() < deadline) {
+        Thread.sleep(10L)
+      }
+      assert posThread.state == Thread.State.BLOCKED
+      assert timerThread.state == Thread.State.BLOCKED
+    }
+    posThread.join(5000L)
+    timerThread.join(5000L)
+
+    then: 'the announcement starts once and preserves positionMillis, track, and trackUri'
+    !posThread.isAlive()
+    !timerThread.isAlive()
+    posErr == null
+    timerErr == null
+    heldRuntimeLockOnSnapshotRead && heldRuntimeLockOnSnapshotRead.every { it == true }
+    driver.asyncCalls.count { Map call -> call.cb == 'setAVTransportURIAndPlayCallback' } == 1
+    driver.runtimeState[driver.ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY]?.positionMillis == 135000L
+    driver.runtimeState[driver.ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY]?.track == '4'
+    driver.runtimeState[driver.ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY]?.trackUri == 'x-sonos-http:track-4.mp3'
+
+    when: 'playback restore runs'
+    if(mode == 'group') {
+      driver.restoreGroupAnnouncementPlayback('corr-cr22')
+    } else {
+      driver.restoreDirectStreamTts([correlationId: driver.runtimeState.directStreamTtsRestore.correlationId])
+    }
+    Map uriCall = driver.asyncCalls.findAll { Map call -> call.cb == 'announcementPlaybackUriRestored' }.last()
+    driver.announcementPlaybackUriRestored(new AsyncResponse(status: 200, data: ''), uriCall.data as Map)
+    Map trackSeekCall = driver.asyncCalls.findAll { Map call -> call.cb == 'announcementPlaybackSeekRestored' }.last()
+    String trackSeekBody = trackSeekCall.params.body.toString()
+    driver.announcementPlaybackSeekRestored(new AsyncResponse(status: 200, data: ''), trackSeekCall.data as Map)
+    Map posSeekCall = driver.asyncCalls.findAll { Map call -> call.cb == 'announcementPlaybackSeekRestored' }.last()
+    String posSeekBody = posSeekCall.params.body.toString()
+
+    then: 'restore issues TRACK_NR=4 and REL_TIME=00:02:15'
+    trackSeekBody.contains('<Unit>TRACK_NR</Unit>')
+    trackSeekBody.contains('<Target>4</Target>')
+    posSeekBody.contains('<Unit>REL_TIME</Unit>')
+    posSeekBody.contains('<Target>00:02:15</Target>')
+
+    where:
+    mode << ['group', 'direct']
+  }
+
+  def "a queue source with leftover AirPlay metadata is still restored"() {
+    given:
+    driver.runtimeState.announcementPlaybackSnapshot = [
+      correlationId: 'stale-airplay-class', announcementUri: 'http://example.test/ann.mp3',
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', currentUriClass: 'object.item.audioItem.linein.airplay',
+      transportState: 'PLAYING'
+    ]
+
+    when:
+    driver.restoreGroupAnnouncementPlayback('stale-airplay-class')
+
+    then:
+    driver.asyncCalls.any { Map call -> call.cb == 'announcementPlaybackUriRestored' &&
+      call.params.body.toString().contains('x-rincon-queue:RINCON_TEST#0') }
+  }
+
+  def "a failed track seek does not apply the saved position to another track"() {
+    given:
+    driver.runtimeState.announcementPlaybackSnapshot = [
+      correlationId: 'failed-track', currentUri: 'x-rincon-queue:RINCON_TEST#0', track: 7,
+      positionMillis: 150000L, transportState: 'PLAYING'
+    ]
+
+    when:
+    driver.restoreGroupAnnouncementPlayback('failed-track')
+    driver.announcementPlaybackUriRestored(new AsyncResponse(status: 200), driver.asyncCalls.last().data as Map)
+    driver.announcementPlaybackSeekRestored(new AsyncResponse(status: 500), driver.asyncCalls.last().data as Map)
+
+    then:
+    !driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('REL_TIME') }
+    driver.asyncCalls.last().cb == 'announcementPlaybackTransportRestored'
+  }
+
+  def "a high priority track still plays when the current source cannot be captured"() {
+    given:
+    driver.device.dataValues.announcementCommandModes = JsonOutput.toJson([playHighPriorityTrack: 'alwaysCoordinatorStream'])
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 20])
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', transportState: 'TRANSITIONING'
+    ]
+
+    when:
+    driver.playHighPriorityTrack('http://example.test/siren.mp3', 60)
+    driver.retryAnnouncementStart(driver.scheduled.find { List job -> job[1] == 'retryAnnouncementStart' }[2].data as Map)
+
+    then:
+    driver.asyncCalls.any { Map call -> call.cb == 'setAVTransportURIAndPlayCallback' &&
+      call.params.body.toString().contains('http://example.test/siren.mp3') }
+    driver.runtimeState.directStreamTrackVolumeRestore?.previousGroupVolume == 20
+  }
+
+  private void startObservedDirectTrack(String uri, String trackUri = uri) {
+    driver.device.dataValues.announcementCommandModes = JsonOutput.toJson([playTrackAndRestore: 'alwaysCoordinatorStream'])
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', volume: 20])
+    driver.runtimeState.lastTransportPlaybackSnapshot = [
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', trackUri: 'x-sonos-http:music.mp3', track: '3',
+      positionMillis: 45000L, positionObservedAt: System.currentTimeMillis(), playMode: 'NORMAL', transportState: 'PLAYING'
+    ]
+    driver.playTrackAndRestore(uri, 40)
+    assert driver.runtimeState.directStreamTtsRestore != null
+    driver.handleAvtNotification(avtBody("<AVTransportURI val=\"${uri}\"/><CurrentTrackURI val=\"${trackUri}\"/><TransportState val=\"PLAYING\"/>"))
+  }
+
+  def "a direct stream whose track URI resolves differently keeps ownership and restores"() {
+    given:
+    startObservedDirectTrack('http://example.test/list.m3u', 'http://cdn.example.test/media.mp3')
+
+    when:
+    driver.handleAvtNotification(avtBody('<TransportState val="PLAYING"/>'))
+
+    then:
+    driver.runtimeState.directStreamTtsRestore != null
+
+    when:
+    driver.handleAvtNotification(avtBody('<TransportState val="STOPPED"/>'))
+
+    then:
+    driver.asyncCalls.any { Map call -> call.cb == 'announcementPlaybackUriRestored' }
+    driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('DesiredVolume>20<') }
+  }
+
+  def "a group stream whose track URI resolves differently is not reported as interrupted"() {
+    given:
+    driver.runtimeState.groupAnnouncementStream = [correlationId: 'resolved-group', uri: 'http://example.test/list.m3u',
+      phase: 'LOADING', activeObserved: false, startExternalIntentSeq: 0L]
+
+    when:
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="http://example.test/list.m3u"/><CurrentTrackURI val="http://cdn.example.test/media.mp3"/><TransportState val="PLAYING"/>'))
+    driver.handleAvtNotification(avtBody('<TransportState val="PLAYING"/>'))
+    driver.handleAvtNotification(avtBody('<TransportState val="STOPPED"/>'))
+
+    then:
+    playerStateMessages().findAll { Map cmd -> cmd.kind == 'groupAnnouncementProgress' }*.phase == ['ACTIVE', 'DONE']
+  }
+
+  def "the unknown-duration fallback waits again while its stream is still playing"() {
+    given:
+    startObservedDirectTrack('http://example.test/live')
+    Map timer = driver.scheduled.find { List job -> job[1] == 'restoreDirectStreamTts' }[2].data as Map
+    driver.scheduled.clear()
+
+    when:
+    driver.restoreDirectStreamTts(timer)
+
+    then:
+    driver.runtimeState.directStreamTtsRestore != null
+    driver.scheduled.any { List job -> job[0] == 300 && job[1] == 'restoreDirectStreamTts' && job[2].data == timer }
+    !driver.asyncCalls.any { Map call -> call.cb == 'announcementPlaybackUriRestored' }
+  }
+
+  def "pausing a direct stream restores the earlier source without playing it"() {
+    given:
+    startObservedDirectTrack('http://example.test/track.mp3')
+    driver.asyncCalls.clear()
+
+    when:
+    driver.handleAvtNotification(avtBody('<TransportState val="PAUSED_PLAYBACK"/>'))
+    completeSilentRestore()
+
+    then:
+    driver.runtimeState.announcementPlaybackSnapshot == null
+    !driver.asyncCalls.any { Map call -> call.cb == 'announcementPlaybackTransportRestored' }
+    driver.asyncCalls.any { Map call -> call.params?.body?.toString()?.contains('DesiredVolume>20<') }
+  }
+
+  def "pausing a group stream restores the earlier source without playing it"() {
+    given:
+    driver.runtimeState.announcementPlaybackSnapshot = [
+      correlationId: 'paused-group', announcementUri: 'http://example.test/ann.mp3',
+      currentUri: 'x-rincon-queue:RINCON_TEST#0', track: 3, positionMillis: 45000L, transportState: 'PLAYING'
+    ]
+    driver.runtimeState.groupAnnouncementStream = [correlationId: 'paused-group', uri: 'http://example.test/ann.mp3',
+      phase: 'LOADING', activeObserved: false, startExternalIntentSeq: 0L]
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="http://example.test/ann.mp3"/><CurrentTrackURI val="http://example.test/ann.mp3"/><TransportState val="PLAYING"/>'))
+
+    when:
+    driver.handleAvtNotification(avtBody('<TransportState val="PAUSED_PLAYBACK"/>'))
+    driver.restoreGroupAnnouncementPlayback('paused-group')
+    completeSilentRestore()
+
+    then:
+    playerStateMessages().findAll { Map cmd -> cmd.kind == 'groupAnnouncementProgress' }*.phase == ['ACTIVE', 'DONE', 'PLAYBACK_RESTORED']
+    !driver.asyncCalls.any { Map call -> call.cb == 'announcementPlaybackTransportRestored' }
+  }
+
+  private void completeSilentRestore() {
+    Map uriCall = driver.asyncCalls.find { Map call -> call.cb == 'announcementPlaybackUriRestored' }
+    assert uriCall != null
+    driver.announcementPlaybackUriRestored(new AsyncResponse(status: 200), uriCall.data as Map)
+    2.times {
+      Map seek = driver.asyncCalls.findAll { Map call -> call.cb == 'announcementPlaybackSeekRestored' }.last()
+      driver.announcementPlaybackSeekRestored(new AsyncResponse(status: 200), seek.data as Map)
+    }
+  }
+
+  def "#command overlays an AirPlay session even when standard stream is selected"() {
+    given:
+    captureParentAudioClipRequests()
+    driver.metaClass.textToSpeech = { String text, String voice -> [uri: 'http://example.test/tts.mp3', duration: 2] as LinkedHashMap }
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', audioSource: 'x-sonos-vli:RINCON_TEST:1,airplay:123'])
+    driver.device.dataValues.capabilities = 'AUDIO_CLIP'
+    driver.device.dataValues.announcementCommandModes = JsonOutput.toJson([(command): 'alwaysCoordinatorStream'])
+
+    when:
+    driver."${command}"('http://example.test/clip.mp3')
+
+    then:
+    playerRequestMessages().any { Map entry -> entry.action == 'enqueueAudioClip' }
+    driver.runtimeState.directStreamTtsRestore == null
+
+    where:
+    command << ['speak', 'playTrackAndRestore']
+  }
 }

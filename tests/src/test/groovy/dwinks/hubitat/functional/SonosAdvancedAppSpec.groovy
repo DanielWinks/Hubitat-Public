@@ -54,12 +54,21 @@ class SonosAppPlayerDouble extends ChildDeviceWrapper {
     commands << [name: 'trackStream', args: [uri, volume, restoreVolume]]
   }
 
+  void componentPlayHighPriorityTrackLocal(String uri, BigDecimal volume) { commands << [name: 'highPriorityTrack', args: [uri, volume]] }
   void componentPlayStreamWithRestoreLocal(String uri, Integer duration, BigDecimal volume) {
     commands << [name: 'streamWithRestore', args: [uri, duration, volume]]
   }
 
   void componentPlayTextNoRestoreLocal(String text, BigDecimal volume, String voice) {
     commands << [name: 'textNoRestore', args: [text, volume, voice]]
+  }
+
+  void devicePlayText(String text, BigDecimal volume = null, String voice = null, String commandKey = 'speak') {
+    commands << [name: 'devicePlayText', args: [text, volume, voice, commandKey]]
+  }
+
+  void devicePlayTrackWithRestore(String uri, BigDecimal volume = null, String commandKey = 'playTrackAndRestore') {
+    commands << [name: 'devicePlayTrackWithRestore', args: [uri, volume, commandKey]]
   }
 
   Object getSetting(String name) { reads << "getSetting:${name}".toString(); return settings[name] }
@@ -133,20 +142,24 @@ class SonosAppPlayerDouble extends ChildDeviceWrapper {
     commands << [name: 'playerGetGroupsFull']
   }
 
-  void playerLoadAudioClip(String uri, BigDecimal volume, Integer duration, String correlationId) {
+  void playerLoadAudioClip(String uri, BigDecimal volume, Integer duration, String correlationId,
+      Boolean chimeBeforeTTS = false, Boolean applyTtsBoost = false) {
     commands << [name: 'playerLoadAudioClip', uri: uri, volume: volume,
-      duration: duration, correlationId: correlationId]
+      duration: duration, correlationId: correlationId, chimeBeforeTTS: chimeBeforeTTS,
+      applyTtsBoost: applyTtsBoost]
   }
 
   void playerLoadAudioClipHighPriority(String uri, BigDecimal volume, String correlationId,
-      Integer duration, Boolean chimeBeforeTTS = false) {
+      Integer duration, Boolean chimeBeforeTTS = false, Boolean applyTtsBoost = false) {
     commands << [name: 'playerLoadAudioClipHighPriority', uri: uri, volume: volume,
-      correlationId: correlationId, duration: duration, chimeBeforeTTS: chimeBeforeTTS]
+      correlationId: correlationId, duration: duration, chimeBeforeTTS: chimeBeforeTTS,
+      applyTtsBoost: applyTtsBoost]
   }
 
-  void playerPlayGroupAnnouncementStream(String uri, BigDecimal volume, String correlationId) {
+  void playerPlayGroupAnnouncementStream(String uri, BigDecimal volume, String correlationId,
+      Boolean applyTtsBoost = true) {
     commands << [name: 'playerPlayGroupAnnouncementStream', uri: uri, volume: volume,
-      correlationId: correlationId]
+      correlationId: correlationId, applyTtsBoost: applyTtsBoost]
   }
 
   void restoreGroupAnnouncementPlayback(String correlationId) {
@@ -1029,6 +1042,7 @@ class SonosAdvancedAppSpec extends Specification {
     player.dataValues.id = id
     player.dataValues.modelName = 'Sonos One'
     player.dataValues.name = id
+    player.dataValues.capabilities = 'PLAYBACK,AUDIO_CLIP'
     player.currentValues.groupId = groupId
     player.currentValues.groupCoordinatorId = coordinatorId
     player.currentValues.groupPlayerIds = playerIds
@@ -1722,6 +1736,7 @@ class SonosAdvancedAppSpec extends Specification {
   def "#command waits for the final roster after #activation"() {
     given:
     arrangeCoordinatorInOldGroup()
+    if(command == 'playTrack') { appScript.settings.announcementMode_playTrack = 'alwaysCoordinatorStream' }
     appScript.processGroupCommandRequest([request: request(activation)])
     Map playback = request(command, [uri: 'http://example.test/track.mp3', volume: '10'], 2)
 
@@ -2673,14 +2688,19 @@ class SonosAdvancedAppSpec extends Specification {
     follower.commands.empty
 
     where:
-    command                         | args                                         | expected
-    'playAnnouncementStream'        | ['http://example.test/speech.mp3', 2, -1G]   | [[name: 'streamWithRestore', args: ['http://example.test/speech.mp3', 2, 0G]]]
-    'playAnnouncementStream'        | ['http://example.test/speech.mp3']           | [[name: 'streamWithRestore', args: ['http://example.test/speech.mp3', 30, 11G]]]
-    'playAnnouncementTextNoRestore' | ['test', null, 'voice']                      | [[name: 'textNoRestore', args: ['test', 11G, 'voice']]]
-    'playAnnouncementTextNoRestore' | ['test']                                     | [[name: 'textNoRestore', args: ['test', 11G, null]]]
-    'playAnnouncementTextNoRestore' | []                                           | []
-    'playAnnouncementStream'        | []                                           | []
-    'playHighPriorityTrackStream'   | ['http://example.test/track.mp3', 10G]        | [[name: 'trackStream', args: ['http://example.test/track.mp3', 10G, true]]]
+    command                         | args                                                | expected
+    'playAnnouncementStream'        | ['http://example.test/speech.mp3', 2, -1G]          | [[name: 'streamWithRestore', args: ['http://example.test/speech.mp3', 2, 0G]]]
+    'playAnnouncementStream'        | ['http://example.test/speech.mp3']                  | [[name: 'streamWithRestore', args: ['http://example.test/speech.mp3', 30, 11G]]]
+    'playAnnouncementStream'        | ['http://example.test/track.mp3', 0, 35G, false]    | [[name: 'streamWithRestore', args: ['http://example.test/track.mp3', 0, 35G]]]
+    'playAnnouncementStream'        | ['http://example.test/track.mp3', 0, null, false]   | [[name: 'streamWithRestore', args: ['http://example.test/track.mp3', 0, null]]]
+    'playAnnouncementStream'        | ['http://example.test/track.mp3', 0, -1G, false]    | [[name: 'streamWithRestore', args: ['http://example.test/track.mp3', 0, -1G]]]
+    'playAnnouncementTextNoRestore' | ['test', null, 'voice']                             | [[name: 'textNoRestore', args: ['test', 11G, 'voice']]]
+    'playAnnouncementTextNoRestore' | ['test']                                            | [[name: 'textNoRestore', args: ['test', 11G, null]]]
+    'playAnnouncementTextNoRestore' | []                                                  | []
+    'playAnnouncementStream'        | []                                                  | []
+    'playHighPriorityTrackStream'   | ['http://example.test/track.mp3', 10G]              | [[name: 'highPriorityTrack', args: ['http://example.test/track.mp3', 10G]]]
+    'playHighPriorityTrackStream'   | ['http://example.test/track.mp3']                   | [[name: 'highPriorityTrack', args: ['http://example.test/track.mp3', null]]]
+    'playHighPriorityTrackStream'   | ['http://example.test/track.mp3', -1G]              | [[name: 'highPriorityTrack', args: ['http://example.test/track.mp3', -1G]]]
   }
 
   def "player parent requests are acknowledged by the return value and processed from a new execution"() {
@@ -3685,39 +3705,45 @@ class SonosAdvancedAppSpec extends Specification {
     ])] as Event)
 
     then: 'the request is acknowledged and deferred; nothing is written to a child inline'
-    coordinator.dataValues.normalAnnouncementMode == null
+    coordinator.dataValues.announcementCommandModes == null
 
     when:
     runScheduledCallbacks(['refreshPlayerPolicyCallback'])
 
     then:
-    coordinator.dataValues.normalAnnouncementMode == 'alwaysNonInterrupting'
-    coordinator.dataValues.highPriorityAnnouncementMode == 'alwaysCoordinatorStream'
+    Map modes = new groovy.json.JsonSlurper().parseText(coordinator.dataValues.announcementCommandModes as String) as Map
+    modes.speak == 'alwaysNonInterrupting'
+    modes.playTrack == 'alwaysNonInterrupting'
+    modes.playTrackAndRestore == 'alwaysNonInterrupting'
+    modes.playHighPriorityTTS == 'alwaysCoordinatorStream'
+    modes.playHighPriorityTrack == 'alwaysCoordinatorStream'
     !coordinator.dataValues.containsKey('useAudioClipForAirPlay')
   }
 
-  def "changing one announcement priority refreshes its policy without changing the other"() {
+  def "changing one per-command announcement setting refreshes its policy without changing others"() {
     given:
     appScript.settings.groupAnnouncementMode = 'alwaysNonInterrupting'
     appScript.settings.highPriorityAnnouncementMode = 'alwaysNonInterrupting'
     appScript.refreshPlayerAnnouncementPolicySnapshots(true)
 
     when:
-    appScript.handleNewUiSettingChange('newUiSetting|highPriorityAnnouncementMode|alwaysCoordinatorStream')
+    appScript.handleNewUiSettingChange('newUiSetting|announcementMode_playTrackAndRestore|alwaysCoordinatorStream')
 
     then:
-    coordinator.dataValues.normalAnnouncementMode == 'alwaysNonInterrupting'
-    coordinator.dataValues.highPriorityAnnouncementMode == 'alwaysCoordinatorStream'
-    follower.dataValues.normalAnnouncementMode == 'alwaysNonInterrupting'
-    follower.dataValues.highPriorityAnnouncementMode == 'alwaysCoordinatorStream'
+    Map coordModes = new groovy.json.JsonSlurper().parseText(coordinator.dataValues.announcementCommandModes as String) as Map
+    Map followerModes = new groovy.json.JsonSlurper().parseText(follower.dataValues.announcementCommandModes as String) as Map
+    coordModes.speak == 'alwaysNonInterrupting'
+    coordModes.playTrackAndRestore == 'alwaysCoordinatorStream'
+    followerModes.speak == 'alwaysNonInterrupting'
+    followerModes.playTrackAndRestore == 'alwaysCoordinatorStream'
   }
 
   def "duplicate enum setting selection is ignored without updating or firing an event"() {
     given:
-    appScript.settings.highPriorityAnnouncementMode = 'alwaysCoordinatorStream'
+    appScript.settings.announcementMode_playHighPriorityTTS = 'alwaysCoordinatorStream'
 
     when:
-    appScript.handleNewUiSettingChange('newUiSetting|highPriorityAnnouncementMode|alwaysCoordinatorStream')
+    appScript.handleNewUiSettingChange('newUiSetting|announcementMode_playHighPriorityTTS|alwaysCoordinatorStream')
 
     then:
     appScript.app.updatedSettings.isEmpty()
@@ -3725,11 +3751,57 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.logs.any { String message -> message.contains('Ignoring duplicate custom setting') }
 
     when:
-    appScript.handleNewUiSettingChange('newUiSetting|highPriorityAnnouncementMode|alwaysNonInterrupting')
+    appScript.handleNewUiSettingChange('newUiSetting|announcementMode_playHighPriorityTTS|alwaysNonInterrupting')
 
     then:
-    appScript.app.updatedSettings['highPriorityAnnouncementMode'] == 'alwaysNonInterrupting'
+    appScript.app.updatedSettings['announcementMode_playHighPriorityTTS'] == 'alwaysNonInterrupting'
     appScript.app.events.count { Map event -> event.name == 'newUiSettings' } == 1
+  }
+
+  def "ttsBoostAmount zero applies zero boost instead of falling back to ten"() {
+    given:
+    appScript.playerPreferencesUpdated([
+      deviceDni: coordinator.deviceNetworkId,
+      preferences: [ttsBoostAmount: 0]
+    ])
+    coordinator.currentValues.volume = 25
+
+    when:
+    appScript.enqueuePlayerAudioClip(coordinator, [uri: 'http://hub.local/tts/zero-boost.mp3', correlationId: 'zero-boost'])
+
+    then:
+    Map post = appScript.asyncCalls.find { Map call -> call.cb == 'audioClipPostCallback' }
+    Map body = new groovy.json.JsonSlurper().parseText(post.params.body as String) as Map
+    body.volume == 25
+  }
+
+  def "group playTrack and playTrackAndRestore respect their own announcement mode settings"() {
+    given:
+    makeAnnouncementRosterExact()
+    coordinator.currentValues.isGrouped = 'on'
+    coordinator.currentValues.isGroupCoordinator = 'on'
+    coordinator.currentValues.status = 'playing'
+    appScript.settings.announcementMode_playTrack = 'alwaysCoordinatorStream'
+    appScript.settings.announcementMode_playTrackAndRestore = 'alwaysNonInterrupting'
+
+    when: 'playTrack is called on the group with alwaysCoordinatorStream'
+    appScript.processGroupCommandRequest([request: request('playTrack', [uri: 'http://hub.local/music.mp3', volume: '45', sourceCommand: 'playTrack'])])
+
+    then: 'it routes straight to coordinator devicePlayTrack without queueing an audioClip'
+    coordinator.commands.any { Map cmd -> cmd.name == 'devicePlayTrack' && cmd.uri == 'http://hub.local/music.mp3' }
+    appScript.asyncCalls.findAll { Map call -> call.cb == 'audioClipPostCallback' }.isEmpty()
+
+    when: 'playTrackAndRestore is called on the group with alwaysNonInterrupting'
+    appScript.processGroupCommandRequest([request: request('playAudioClip', [uri: 'http://hub.local/alert.mp3', volume: '100', sourceCommand: 'playTrackAndRestore'])])
+    runScheduledCallbacks(['dispatchNextPlayerAudioClipsCallback'])
+
+    then: 'it dispatches synchronized audioClips with volume 100'
+    List<Map> posts = appScript.asyncCalls.findAll { Map call -> call.cb == 'audioClipPostCallback' }
+    posts.size() == 2
+    posts.every { Map post ->
+      Map body = new groovy.json.JsonSlurper().parseText(post.params.body as String) as Map
+      body.volume == 100 && body.streamUrl == 'http://hub.local/alert.mp3'
+    }
   }
 
   def "active group TTS sends POSTs to every player"() {
@@ -4135,7 +4207,7 @@ class SonosAdvancedAppSpec extends Specification {
     then:
     coordinator.commands.find { it.name == 'playerPlayGroupAnnouncementStream' } == [
       name: 'playerPlayGroupAnnouncementStream', uri: 'http://example.test/tts.mp3',
-      volume: 15G, correlationId: 'idle-announcement']
+      volume: 15G, correlationId: 'idle-announcement', applyTtsBoost: false]
     !follower.commands.any { it.name == 'playerLoadAudioClipHighPriority' }
     appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'].active.mode == 'COORDINATOR_STREAM'
   }
@@ -7137,8 +7209,8 @@ class SonosAdvancedAppSpec extends Specification {
     then:
     appScript.isPlayerStartupMode()
     recalculations.isEmpty()
-    coordinator.dataValues.normalAnnouncementMode == null
-    follower.dataValues.normalAnnouncementMode == null
+    coordinator.dataValues.announcementCommandModes == null
+    follower.dataValues.announcementCommandModes == null
     appScript.appMemoryMap(appScript.PENDING_VOLUME_RECALC_MEMORY_KEY).containsKey('request')
     appScript.appMemoryMap(appScript.PENDING_GROUP_STATE_QUEUE_KEY)[group.deviceNetworkId].volume == 44
     !appScript.scheduled.any { List job -> job[1] in ['recalculateVolumeStateCallback', 'drainGroupStateUpdates'] }
@@ -7150,8 +7222,8 @@ class SonosAdvancedAppSpec extends Specification {
     then:
     !appScript.isPlayerStartupMode()
     recalculations == [[players: [], groups: [], all: true]]
-    coordinator.dataValues.normalAnnouncementMode != null
-    follower.dataValues.normalAnnouncementMode != null
+    coordinator.dataValues.announcementCommandModes != null
+    follower.dataValues.announcementCommandModes != null
     appScript.appMemoryMap(appScript.PENDING_VOLUME_RECALC_MEMORY_KEY).isEmpty()
     appScript.scheduled.count { List job -> job[1] == 'drainGroupStateUpdates' } == 1
     appScript.logs.any { String line -> line.startsWith('DEBUG') && line.contains('Deferred startup summary') }
@@ -9339,9 +9411,265 @@ class SonosAdvancedAppSpec extends Specification {
     runScheduledCallbacks(['applyAvtCallback'])
     appScript.applyAvtCallback(heldReplay)
 
-    then: 'coordinator accepts the new epoch for itself while follower keeps New Coord Track'
+  then: 'coordinator accepts the new epoch for itself while follower keeps New Coord Track'
     coordinator.currentValue('currentTrackName') == 'Fresh Epoch Track'
     follower.currentValue('currentTrackName') == 'New Coord Track'
   }
 
+  def "player #command defers once during active group operation and replays once when finished"() {
+    given:
+    arrangeCoordinatorInOldGroup()
+    appScript.processGroupCommandRequest([request: request('on')])
+
+    when:
+    Boolean accepted = appScript.playerCommandRequest([
+      playerDni: follower.deviceNetworkId,
+      requestId: "defer-${command}",
+      command: command,
+      args: args
+    ])
+    runScheduledCallbacks(['processPlayerCommandRequest'])
+
+    then:
+    accepted
+    appScript.atomicState.deferredGroupPlayerCommands*.command == [command]
+    coordinator.commands.every { Map c -> !(c.name in [expectedCommand, 'devicePlayText', 'devicePlayTrackWithRestore']) }
+    follower.commands.every { Map c -> !(c.name in [expectedCommand, 'devicePlayText', 'devicePlayTrackWithRestore']) }
+
+    when:
+    makeCoordinatorSolo()
+    appScript.evaluatePendingGroupAssemblies()
+    String roster = creates()[0].playerIds.join(',')
+    [coordinator, follower].each { player ->
+      player.currentValues.groupPlayerIds = roster
+      player.currentValues.groupCoordinatorId = 'RINCON_COORD'
+      player.currentValues.groupId = 'GROUP-C'
+    }
+    appScript.evaluatePendingGroupAssemblies()
+    appScript.drainDeferredGroupPlayerCommands()
+
+    then:
+    !appScript.atomicState.deferredGroupPlayerCommands
+    follower.commands.count { Map c -> c.name == expectedCommand } == 1
+
+    where:
+    command               | args                                       | expectedCommand
+    'playText'            | ['Hello world', 20G, null]                 | 'devicePlayText'
+    'playTrackAndRestore' | ['http://example.test/chime.mp3', 35G]     | 'devicePlayTrackWithRestore'
+    'playTrackAndResume'  | ['http://example.test/chime.mp3', 35G]     | 'devicePlayTrackWithRestore'
+  }
+
+  def "high priority overlay falls back to coordinator stream for mixed-capability groups"() {
+    given:
+    makeAnnouncementRosterExact()
+    follower.dataValues.capabilities = followerCaps
+    appScript.settings.announcementMode_speak = 'alwaysCoordinatorStream'
+    appScript.settings.announcementMode_playHighPriorityTTS = 'alwaysNonInterrupting'
+    appScript.settings.announcementMode_playHighPriorityTrack = 'alwaysNonInterrupting'
+    appScript.settings.queueChimeSeparatelyFromTTS = separateChime
+
+    when: 'a regular group announcement is active and a high priority announcement arrives'
+    appScript.processGroupCommandRequest([request: request('speak', [text: 'First message'], 1)])
+    appScript.processGroupCommandRequest([request: request('playHighPriorityTrack', [uri: 'http://hub.local/urgent.mp3', volume: '40', isTts: isTts, sourceCommand: sourceCmd], 2)])
+
+    then: 'missing or non-AUDIO_CLIP followers prevent audioClip overlay and supersede into coordinator stream'
+    appScript.asyncCalls.findAll { Map call -> call.cb == 'audioClipPostCallback' }.isEmpty()
+    coordinator.commands.any { Map c -> c.name == 'restoreGroupAnnouncementPlayback' } == false
+    coordinator.commands.any { Map c -> c.name == 'playerPlayGroupAnnouncementStream' && c.uri == 'http://hub.local/urgent.mp3' }
+
+    where:
+    followerCaps | separateChime | isTts | sourceCmd
+    'PLAYBACK'   | false         | true  | 'playHighPriorityTTS'
+    'PLAYBACK'   | true          | true  | 'playHighPriorityTTS'
+    null         | false         | false | 'playHighPriorityTrack'
+    null         | true          | true  | 'playHighPriorityTTS'
+  }
+
+  def "playerSupportsAudioClip returns false when capabilities metadata is missing"() {
+    given:
+    SonosAppPlayerDouble unknownPlayer = new SonosAppPlayerDouble(deviceNetworkId: 'DNI-UNKNOWN', displayName: 'Unknown')
+
+    expect:
+    !appScript.playerSupportsAudioClip(unknownPlayer)
+    !appScript.playerSupportsAudioClip(null)
+  }
+
+  def "track audioClip requests do not receive ttsBoostAmount while TTS requests do"() {
+    given:
+    coordinator.currentValues.volume = 22
+    appScript.playerPreferencesUpdated([deviceDni: coordinator.deviceNetworkId, preferences: [ttsBoostAmount: 10]])
+
+    when: 'a track audioClip is queued with explicit, omitted, or -1 zero volume'
+    appScript.playerAppRequestHandler([channel: 'playerAppRequest', action: 'enqueueAudioClip',
+      sourceDni: coordinator.deviceNetworkId, requestId: 'trk-1',
+      args: [uri: 'http://example.test/chime.mp3', volume: reqVolume, duration: 0,
+        correlationId: "corr-${reqVolume}", priority: 'REGULAR', applyTtsBoost: applyBoost]])
+    Map post = appScript.asyncCalls.findAll { Map call -> call.cb == 'audioClipPostCallback' }.last()
+    Map body = new groovy.json.JsonSlurper().parseText(post.params.body as String) as Map
+
+    then:
+    body.volume == expectedVolume
+
+    where:
+    reqVolume | applyBoost | expectedVolume
+    35        | false      | 35
+    null      | false      | 22
+    -1        | false      | 0
+    35        | true       | 45
+    null      | true       | 32
+  }
+
+  def "group track commands do not receive ttsBoostAmount in audioClip or coordinator-stream mode"() {
+    given:
+    makeAnnouncementRosterExact()
+    coordinator.currentValues.volume = 20
+    follower.currentValues.volume = 20
+    appScript.playerPreferencesUpdated([deviceDni: coordinator.deviceNetworkId, preferences: [ttsBoostAmount: 10]])
+    appScript.playerPreferencesUpdated([deviceDni: follower.deviceNetworkId, preferences: [ttsBoostAmount: 10]])
+    appScript.settings."announcementMode_${sourceCmd}" = mode
+
+    when:
+    appScript.processGroupCommandRequest([request: request(groupCmd, [uri: 'http://hub.local/sound.mp3', volume: '35', sourceCommand: sourceCmd])])
+    runScheduledCallbacks(['dispatchNextPlayerAudioClipsCallback'])
+
+    then:
+    if(mode == 'alwaysNonInterrupting') {
+      List<Map> posts = appScript.asyncCalls.findAll { Map call -> call.cb == 'audioClipPostCallback' }
+      assert posts.size() == 2
+      assert posts.every { Map p -> (new groovy.json.JsonSlurper().parseText(p.params.body as String) as Map).volume == 35 }
+    } else {
+      Map streamCmd = coordinator.commands.find { Map c -> c.name == 'playerPlayGroupAnnouncementStream' }
+      assert streamCmd != null
+      assert streamCmd.volume == 35G
+      assert streamCmd.applyTtsBoost == false
+    }
+
+    where:
+    groupCmd                  | sourceCmd                 | mode
+    'playTrack'               | 'playTrack'               | 'alwaysNonInterrupting'
+    'playAudioClip'           | 'playTrackAndRestore'     | 'alwaysNonInterrupting'
+    'playHighPriorityTrack'   | 'playHighPriorityTrack'   | 'alwaysNonInterrupting'
+    'enqueueLowPriorityTrack' | 'enqueueLowPriorityTrack' | 'alwaysNonInterrupting'
+    'playAudioClip'           | 'playTrackAndRestore'     | 'alwaysCoordinatorStream'
+    'playHighPriorityTrack'   | 'playHighPriorityTrack'   | 'alwaysCoordinatorStream'
+    'enqueueLowPriorityTrack' | 'enqueueLowPriorityTrack' | 'alwaysCoordinatorStream'
+  }
+
+  def "player track audioClip requests never insert TTS chimes even when chime preferences are enabled"() {
+    given:
+    coordinator.currentValues.volume = 20
+    appScript.playerPreferencesUpdated([
+      deviceDni: coordinator.deviceNetworkId,
+      preferences: [
+        ttsBoostAmount: 10,
+        chimeBeforeStandardPriorityTTS: true,
+        chimeBeforeHighPriorityTTS: true
+      ]
+    ])
+
+    when: 'a regular or high-priority track audioClip is queued'
+    appScript.playerAppRequestHandler([channel: 'playerAppRequest', action: 'enqueueAudioClip',
+      sourceDni: coordinator.deviceNetworkId, requestId: "req-${priority}",
+      args: [uri: 'http://example.test/track.mp3', volume: 35, duration: 0,
+        correlationId: "corr-${priority}", priority: priority,
+        chimeBeforeTTS: false, applyTtsBoost: false, isTts: false]])
+    List<Map> trackPosts = appScript.asyncCalls.findAll { Map call -> call.cb == 'audioClipPostCallback' }
+
+    then: 'only one unboosted audioClip POST is sent and no chime is queued'
+    trackPosts.size() == 1
+    (new groovy.json.JsonSlurper().parseText(trackPosts[0].params.body as String) as Map).volume == 35
+    (new groovy.json.JsonSlurper().parseText(trackPosts[0].params.body as String) as Map).clipType == null
+
+    when: 'a corresponding TTS audioClip is queued after the track completes'
+    appScript.completePlayerAudioClip('RINCON_COORD', appScript.appMemoryMap('audioClipQueuesByPlayer').RINCON_COORD.active as Map, 'DONE')
+    appScript.asyncCalls.clear()
+    appScript.playerAppRequestHandler([channel: 'playerAppRequest', action: 'enqueueAudioClip',
+      sourceDni: coordinator.deviceNetworkId, requestId: "req-tts-${priority}",
+      args: [uri: 'http://example.test/tts.mp3', volume: 35, duration: 2,
+        correlationId: "corr-tts-${priority}", priority: priority,
+        chimeBeforeTTS: true, applyTtsBoost: true, isTts: true]])
+    List<Map> ttsPosts = appScript.asyncCalls.findAll { Map call -> call.cb == 'audioClipPostCallback' }
+
+    then: 'the chime POST is sent at boosted volume followed by the TTS clip in queue'
+    ttsPosts.size() == 1
+    (new groovy.json.JsonSlurper().parseText(ttsPosts[0].params.body as String) as Map).clipType == 'CHIME'
+    (new groovy.json.JsonSlurper().parseText(ttsPosts[0].params.body as String) as Map).volume == 45
+    appScript.appMemoryMap('audioClipQueuesByPlayer').RINCON_COORD[priority == 'HIGH' ? 'high' : 'regular'].size() == 1
+
+    where:
+    priority << ['REGULAR', 'HIGH']
+  }
+
+  def "queued group playTrack dispatches directly without playback restore when source becomes idle"() {
+    given:
+    makeAnnouncementRosterExact()
+    coordinator.currentValues.status = 'playing'
+    coordinator.currentValues.transportStatus = 'playing'
+    appScript.settings.announcementMode_speak = 'alwaysCoordinatorStream'
+    appScript.settings.announcementMode_playTrack = 'automatic'
+
+    when: 'a regular announcement holds the group queue and a group playTrack is queued behind it'
+    appScript.processGroupCommandRequest([request: request('playAudioClip', [uri: 'http://hub.local/first.mp3', isTts: true, sourceCommand: 'speak'], 1)])
+    appScript.processGroupCommandRequest([request: request('playTrack', [uri: 'http://hub.local/song.mp3', volume: '40', sourceCommand: 'playTrack'], 2)])
+    String firstId = appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'].active.correlationId as String
+    coordinator.currentValues.status = 'stopped'
+    coordinator.currentValues.transportStatus = 'stopped'
+    appScript.finishGroupAnnouncement('GROUP-DNI', firstId, 'DONE')
+    appScript.completeGroupAnnouncementPlaybackRestore('GROUP-DNI', firstId, [restored: true])
+    appScript.startNextGroupAnnouncement('GROUP-DNI')
+
+    then: 'playTrack calls devicePlayTrack rather than playerPlayGroupAnnouncementStream and releases the queue'
+    coordinator.commands.any { Map c -> c.name == 'devicePlayTrack' && c.uri == 'http://hub.local/song.mp3' }
+    !coordinator.commands.any { Map c -> c.name == 'playerPlayGroupAnnouncementStream' && c.uri == 'http://hub.local/song.mp3' }
+    appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI']?.active == null
+  }
+
+  def "group playTrack loads on the coordinator until a method is chosen for it"() {
+    given:
+    makeAnnouncementRosterExact()
+    if(chosen) { appScript.settings.announcementMode_playTrack = chosen }
+
+    when:
+    appScript.processGroupCommandRequest([request: request('playTrack', [uri: 'x-rincon-mp3radio://station', volume: '20'])])
+    runScheduledCallbacks(['dispatchNextPlayerAudioClipsCallback'])
+
+    then:
+    coordinator.commands.any { Map c -> c.name == 'devicePlayTrack' } == !clips
+    appScript.asyncCalls.any { Map call -> call.cb == 'audioClipPostCallback' } == clips
+
+    where:
+    chosen                  | clips
+    null                    | false
+    'alwaysNonInterrupting' | true
+  }
+
+  def "unset restore and resume commands keep their earlier methods"() {
+    given:
+    appScript.settings.groupAnnouncementMode = 'alwaysCoordinatorStream'
+
+    expect:
+    Map modes = appScript.buildAnnouncementCommandModesMap()
+    ['playTextAndRestore', 'playTextAndResume', 'playTrackAndRestore', 'playTrackAndResume'].every {
+      modes[it] == 'alwaysNonInterrupting'
+    }
+    modes.speak == 'alwaysCoordinatorStream'
+    appScript.getGroupAnnouncementModeForCommand('playTextAndRestore') == 'alwaysNonInterrupting'
+    appScript.getGroupAnnouncementModeForCommand('playTrackAndRestore') == 'alwaysCoordinatorStream'
+  }
+
+  def "an ungrouped mixed-capability roster sends clips to every capable player"() {
+    given:
+    coordinator.currentValues.groupPlayerIds = 'RINCON_COORD'
+    follower.currentValues.groupPlayerIds = 'RINCON_FOLLOW'
+    coordinator.dataValues.capabilities = 'PLAYBACK'
+
+    when:
+    appScript.processGroupCommandRequest([request: request('playAudioClip', [uri: 'http://hub.local/tts.mp3', isTts: true, sourceCommand: 'speak'])])
+    runScheduledCallbacks(['dispatchNextPlayerAudioClipsCallback'])
+
+    then:
+    appScript.asyncCalls.count { Map call -> call.cb == 'audioClipPostCallback' } == 1
+    !coordinator.commands.any { Map c -> c.name == 'playerPlayGroupAnnouncementStream' }
+    appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'].active.playerIds == ['RINCON_FOLLOW']
+  }
 }

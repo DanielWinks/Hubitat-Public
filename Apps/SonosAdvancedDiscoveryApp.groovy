@@ -122,21 +122,37 @@ void initializeAfterInstall() {
 void migrateParentManagedSettings() {
   try {
     Map legacy = parent.getChildManagedSettingsForMigration() as Map ?: [:]
+    List<String> announcementModeKeys = [
+      'announcementMode_speak', 'announcementMode_playText', 'announcementMode_playTextAndRestore',
+      'announcementMode_playTextAndResume', 'announcementMode_playHighPriorityTTS',
+      'announcementMode_playTrack', 'announcementMode_playTrackAndRestore', 'announcementMode_playTrackAndResume',
+      'announcementMode_playHighPriorityTrack', 'announcementMode_enqueueLowPriorityTrack'
+    ]
     List<String> keys = ['maximumTtsRetention', 'groupAnnouncementMode', 'highPriorityAnnouncementMode',
       'queueChimeSeparatelyFromTTS', 'suppressChimeOnSuccessiveTTS', 'enableAlarmManagement',
       'enableAlarmSwitches', 'autoCheckUpdates', 'autoInstallUpdates', 'updateCheckFrequency',
       'autoInstallTime', 'autoInstallNextOccurrence', 'autoInstallDayOfWeek', 'hubSecurityUsername',
-      'hubSecurityPassword']
+      'hubSecurityPassword'] + announcementModeKeys
+    String fallbackNormal = (settings['groupAnnouncementMode'] ?: legacy['groupAnnouncementMode'] ?: 'alwaysNonInterrupting').toString()
+    String fallbackHigh = (settings['highPriorityAnnouncementMode'] ?: legacy['highPriorityAnnouncementMode'] ?: 'alwaysNonInterrupting').toString()
     Map<String, Object> defaults = [maximumTtsRetention: '60', groupAnnouncementMode: 'alwaysNonInterrupting',
       highPriorityAnnouncementMode: 'alwaysNonInterrupting', queueChimeSeparatelyFromTTS: false,
       suppressChimeOnSuccessiveTTS: false, enableAlarmManagement: false, enableAlarmSwitches: false,
       autoCheckUpdates: false, autoInstallUpdates: false, updateCheckFrequency: 'Daily',
       autoInstallNextOccurrence: false, autoInstallDayOfWeek: 'Sunday']
+    announcementModeKeys.each { String modeKey ->
+      defaults[modeKey] = modeKey in ['announcementMode_playHighPriorityTTS', 'announcementMode_playHighPriorityTrack']
+          ? fallbackHigh : fallbackNormal
+    }
+    // These always overlaid playback before they had their own setting.
+    ['playTextAndRestore', 'playTextAndResume'].each { String cmd -> defaults["announcementMode_${cmd}".toString()] = 'alwaysNonInterrupting' }
+    // Players and groups handled these differently, so they stay unset and the parent app applies each default.
+    ['playTrack', 'playTrackAndRestore', 'playTrackAndResume'].each { String cmd -> defaults.remove("announcementMode_${cmd}".toString()) }
     keys.each { String key ->
       Object initialValue = legacy[key] != null ? legacy[key] : defaults[key]
       if(settings[key] == null && initialValue != null) {
         String type = key in ['enableAlarmManagement', 'enableAlarmSwitches', 'autoCheckUpdates', 'autoInstallUpdates', 'autoInstallNextOccurrence'] ? 'bool' :
-            (key in ['maximumTtsRetention', 'groupAnnouncementMode', 'highPriorityAnnouncementMode', 'updateCheckFrequency', 'autoInstallDayOfWeek'] ? 'enum' : 'text')
+            (key in (['maximumTtsRetention', 'groupAnnouncementMode', 'highPriorityAnnouncementMode', 'updateCheckFrequency', 'autoInstallDayOfWeek'] + announcementModeKeys) ? 'enum' : 'text')
         app.updateSetting(key, [type: type, value: initialValue])
       }
     }
@@ -156,6 +172,10 @@ void migrateParentManagedSettings() {
 void syncManagedSettingsToParent() {
   Map values = [:]
   ['maximumTtsRetention', 'groupAnnouncementMode', 'highPriorityAnnouncementMode',
+    'announcementMode_speak', 'announcementMode_playText', 'announcementMode_playTextAndRestore',
+    'announcementMode_playTextAndResume', 'announcementMode_playHighPriorityTTS',
+    'announcementMode_playTrack', 'announcementMode_playTrackAndRestore', 'announcementMode_playTrackAndResume',
+    'announcementMode_playHighPriorityTrack', 'announcementMode_enqueueLowPriorityTrack',
     'queueChimeSeparatelyFromTTS', 'suppressChimeOnSuccessiveTTS', 'enableAlarmManagement',
     'enableAlarmSwitches', 'autoCheckUpdates', 'autoInstallUpdates', 'updateCheckFrequency',
     'autoInstallTime', 'autoInstallNextOccurrence', 'autoInstallDayOfWeek', 'hubSecurityUsername',
@@ -441,12 +461,29 @@ String managedGroupEditorStyle() {
 String displayAnnouncementSettingsMarkup() {
   Map<String, String> retentionOptions = ['1':'1 minute','3':'3 minutes','5':'5 minutes','10':'10 minutes','15':'15 minutes','30':'30 minutes','60':'1 hour','120':'2 hours','180':'3 hours','240':'4 hours','360':'6 hours','720':'12 hours','1440':'24 hours','unlimited':'Unlimited']
   Map<String, String> announcementOptions = [automatic:'Automatic',alwaysNonInterrupting:'Always non-interrupting',alwaysCoordinatorStream:'Always standard stream']
+  String normalDefault = (settings['groupAnnouncementMode']?.toString() in ['automatic','alwaysNonInterrupting','alwaysCoordinatorStream'])
+      ? settings['groupAnnouncementMode'].toString() : 'alwaysNonInterrupting'
+  String highDefault = (settings['highPriorityAnnouncementMode']?.toString() in ['automatic','alwaysNonInterrupting','alwaysCoordinatorStream'])
+      ? settings['highPriorityAnnouncementMode'].toString() : 'alwaysNonInterrupting'
+  List<Map<String, String>> commandCards = [
+    [key: 'announcementMode_speak', title: 'speak', desc: 'Method used by speak() on player and group devices.', defaultVal: normalDefault],
+    [key: 'announcementMode_playText', title: 'playText', desc: 'Method used by playText() on player and group devices.', defaultVal: normalDefault],
+    [key: 'announcementMode_playTextAndRestore', title: 'playTextAndRestore', desc: 'Method used by playTextAndRestore() on player and group devices.', defaultVal: 'alwaysNonInterrupting'],
+    [key: 'announcementMode_playTextAndResume', title: 'playTextAndResume', desc: 'Method used by playTextAndResume() on player and group devices.', defaultVal: 'alwaysNonInterrupting'],
+    [key: 'announcementMode_playHighPriorityTTS', title: 'playHighPriorityTTS', desc: 'Method used by playHighPriorityTTS() on player and group devices.', defaultVal: highDefault],
+    [key: 'announcementMode_playTrack', title: 'playTrack', desc: 'Method used by playTrack() on player and group devices. Until you choose one, groups load the track on the coordinator.', defaultVal: normalDefault],
+    [key: 'announcementMode_playTrackAndRestore', title: 'playTrackAndRestore', desc: 'Method used by playTrackAndRestore() on player and group devices. Until you choose one, groups keep the earlier normal priority method.', defaultVal: 'alwaysNonInterrupting'],
+    [key: 'announcementMode_playTrackAndResume', title: 'playTrackAndResume', desc: 'Method used by playTrackAndResume() on player and group devices. Until you choose one, groups keep the earlier normal priority method.', defaultVal: 'alwaysNonInterrupting'],
+    [key: 'announcementMode_playHighPriorityTrack', title: 'playHighPriorityTrack', desc: 'Method used by playHighPriorityTrack() on player and group devices.', defaultVal: highDefault],
+    [key: 'announcementMode_enqueueLowPriorityTrack', title: 'enqueueLowPriorityTrack', desc: 'Method used by enqueueLowPriorityTrack() on group devices.', defaultVal: normalDefault]
+  ]
   StringBuilder html = new StringBuilder("<style>${managedSettingsStyle()}</style>")
   html.append("<details class='sonos-managed-disclosure sonos-announcement-disclosure' open><summary>Announcements</summary>")
   html.append("<div class='sonos-managed-settings'>")
   html.append(renderManagedSelect('maximumTtsRetention', 'Maximum TTS retention', 'Maximum time a queued TTS message can wait before it is sent.', retentionOptions, '60'))
-  html.append(renderManagedSelect('groupAnnouncementMode', 'Normal priority announcement method', 'Choose how regular announcements join Sonos groups.', announcementOptions, 'alwaysNonInterrupting'))
-  html.append(renderManagedSelect('highPriorityAnnouncementMode', 'High priority announcement method', 'Choose how high priority announcements join Sonos groups.', announcementOptions, 'alwaysNonInterrupting'))
+  commandCards.each { Map<String, String> card ->
+    html.append(renderManagedSelect(card.key, card.title, card.desc, announcementOptions, card.defaultVal))
+  }
   html.append(renderManagedToggle('queueChimeSeparatelyFromTTS', 'Queue chime separately from TTS for better sync', 'Coordinate chime release before preparing the spoken audio.'))
   html.append(renderManagedToggle('suppressChimeOnSuccessiveTTS', 'Suppress chime on successive TTS messages', 'Skip a chime when another TTS announcement is active or waiting.'))
   html.append('</div></details>')
@@ -759,6 +796,16 @@ void appButtonHandler(String buttonName) {
       maximumTtsRetention: ['1','3','5','10','15','30','60','120','180','240','360','720','1440','unlimited'],
       groupAnnouncementMode: ['automatic','alwaysNonInterrupting','alwaysCoordinatorStream'],
       highPriorityAnnouncementMode: ['automatic','alwaysNonInterrupting','alwaysCoordinatorStream'],
+      announcementMode_speak: ['automatic','alwaysNonInterrupting','alwaysCoordinatorStream'],
+      announcementMode_playText: ['automatic','alwaysNonInterrupting','alwaysCoordinatorStream'],
+      announcementMode_playTextAndRestore: ['automatic','alwaysNonInterrupting','alwaysCoordinatorStream'],
+      announcementMode_playTextAndResume: ['automatic','alwaysNonInterrupting','alwaysCoordinatorStream'],
+      announcementMode_playHighPriorityTTS: ['automatic','alwaysNonInterrupting','alwaysCoordinatorStream'],
+      announcementMode_playTrack: ['automatic','alwaysNonInterrupting','alwaysCoordinatorStream'],
+      announcementMode_playTrackAndRestore: ['automatic','alwaysNonInterrupting','alwaysCoordinatorStream'],
+      announcementMode_playTrackAndResume: ['automatic','alwaysNonInterrupting','alwaysCoordinatorStream'],
+      announcementMode_playHighPriorityTrack: ['automatic','alwaysNonInterrupting','alwaysCoordinatorStream'],
+      announcementMode_enqueueLowPriorityTrack: ['automatic','alwaysNonInterrupting','alwaysCoordinatorStream'],
       queueChimeSeparatelyFromTTS: ['true','false'], suppressChimeOnSuccessiveTTS: ['true','false'],
       enableAlarmManagement: ['true','false'], enableAlarmSwitches: ['true','false'],
       autoCheckUpdates: ['true','false'], autoInstallUpdates: ['true','false'],

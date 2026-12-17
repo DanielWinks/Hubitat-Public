@@ -705,19 +705,19 @@ void setState(String stateName, String stateValue) {
 }
 void clearState() { runtimeState.clear() }
 void playText(String text, Object volume = null) {
-  devicePlayText(text, normalizeLegacyOptionalPlaybackVolume(volume), null, false)
+  devicePlayText(text, normalizeLegacyOptionalPlaybackVolume(volume), null, 'playText')
 }
 
 void playTextAndRestore(String text, Object volume = null) {
-  devicePlayText(text, normalizeLegacyOptionalPlaybackVolume(volume), null, true)
+  devicePlayText(text, normalizeLegacyOptionalPlaybackVolume(volume), null, 'playTextAndRestore')
 }
 
 void playTextAndResume(String text, Object volume = null) {
-  devicePlayText(text, normalizeLegacyOptionalPlaybackVolume(volume), null, true)
+  devicePlayText(text, normalizeLegacyOptionalPlaybackVolume(volume), null, 'playTextAndResume')
 }
 
 void speak(String text, Object volume = null, String voice = null) {
-  devicePlayText(text, normalizeLegacyOptionalPlaybackVolume(volume), voice)
+  devicePlayText(text, normalizeLegacyOptionalPlaybackVolume(volume), voice, 'speak')
 }
 
 void speakNoRestore(String text, Object volume = null, String voice = null) {
@@ -750,7 +750,7 @@ BigDecimal normalizeLegacyOptionalPlaybackVolume(Object volume) {
   return normalized
 }
 
-void devicePlayText(String text, BigDecimal volume = null, String voice = null, Boolean forceAudioClip = false) {
+void devicePlayText(String text, BigDecimal volume = null, String voice = null, String sourceCommand = 'speak') {
   if(!text) {
     logWarn('No text provided to play')
     return
@@ -763,7 +763,8 @@ void devicePlayText(String text, BigDecimal volume = null, String voice = null, 
     }
     String correlationId = UUID.randomUUID().toString()
     requestGroupCommand('playAudioClip', [uri: ttsMap.uri as String, volume: volume?.toString(),
-      correlationId: correlationId, duration: ttsMap.duration, forceAudioClip: forceAudioClip == true,
+      correlationId: correlationId, duration: ttsMap.duration,
+      sourceCommand: sourceCommand ?: 'speak',
       isTts: true,
       chimeBeforeStandardPriorityTTS: getChimeBeforeStandardPriorityTTSSetting()])
   } catch (Exception e) {
@@ -774,7 +775,7 @@ void devicePlayText(String text, BigDecimal volume = null, String voice = null, 
 // Group announcements use the same synchronized clip path regardless of the
 // AudioNotification command variant, so every member starts together.
 void devicePlayTextNoRestore(String text, BigDecimal volume = null, String voice = null) {
-  devicePlayText(text, volume, voice)
+  devicePlayText(text, volume, voice, 'speak')
 }
 
 void playHighPriorityTTS(String text, Object volume = null, String voice = null) {
@@ -792,6 +793,7 @@ void playHighPriorityTTS(String text, Object volume = null, String voice = null)
     BigDecimal normalizedVolume = normalizeLegacyOptionalPlaybackVolume(volume)
     requestGroupCommand('playHighPriorityTrack', [uri: ttsMap.uri as String, volume: normalizedVolume?.toString(),
       correlationId: correlationId, duration: ttsMap.duration,
+      sourceCommand: 'playHighPriorityTTS',
       isTts: true,
       chimeBeforeHighPriorityTTS: getChimeBeforeHighPriorityTTSSetting()])
   } catch (Exception e) {
@@ -805,24 +807,25 @@ void playHighPriorityTrack(String uri, Object volume = null) {
     return
   }
   requestGroupCommand('playHighPriorityTrack', [uri: uri,
-    volume: normalizeLegacyOptionalPlaybackVolume(volume)?.toString()])
+    volume: normalizeLegacyOptionalPlaybackVolume(volume)?.toString(),
+    sourceCommand: 'playHighPriorityTrack'])
 }
 
 void playTrackAndRestore(String uri, Object volume = null) {
-  playTrackWithSynchronizedClip(uri, volume)
+  playTrackWithSynchronizedClip(uri, volume, 'playTrackAndRestore')
 }
 
 void playTrackAndResume(String uri, Object volume = null) {
-  playTrackWithSynchronizedClip(uri, volume)
+  playTrackWithSynchronizedClip(uri, volume, 'playTrackAndResume')
 }
 
-private void playTrackWithSynchronizedClip(String uri, Object volume) {
+private void playTrackWithSynchronizedClip(String uri, Object volume, String sourceCommand = 'playTrackAndRestore') {
   if(!uri) {
     logWarn('No URI provided to play')
     return
   }
   requestGroupCommand('playAudioClip', [uri: uri, volume: normalizeLegacyOptionalPlaybackVolume(volume)?.toString(),
-    correlationId: UUID.randomUUID().toString()])
+    correlationId: UUID.randomUUID().toString(), sourceCommand: sourceCommand])
 }
 
 void enqueueLowPriorityTrack(String uri, Object volume = null) {
@@ -831,7 +834,8 @@ void enqueueLowPriorityTrack(String uri, Object volume = null) {
     return
   }
   requestGroupCommand('enqueueLowPriorityTrack', [uri: uri,
-    volume: normalizeLegacyOptionalPlaybackVolume(volume)?.toString()])
+    volume: normalizeLegacyOptionalPlaybackVolume(volume)?.toString(),
+    sourceCommand: 'enqueueLowPriorityTrack'])
 }
 
 void joinPlayersToCoordinator() {
@@ -1169,7 +1173,8 @@ void playTrack(String uri, Object volume = null) {
     return
   }
   requestGroupCommand('playTrack', [uri: uri,
-    volume: normalizeLegacyOptionalPlaybackVolume(volume)?.toString()])
+    volume: normalizeLegacyOptionalPlaybackVolume(volume)?.toString(),
+    sourceCommand: 'playTrack'])
 }
 
 /**

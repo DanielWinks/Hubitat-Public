@@ -94,10 +94,48 @@ class SonosAdvancedDiscoveryAppSpec extends Specification {
 
     then:
     announcements.contains("<details class='sonos-managed-disclosure sonos-announcement-disclosure' open><summary>Announcements</summary>")
-    announcements.count("<details class='sonos-managed-select'>") == 3
+    announcements.count("<details class='sonos-managed-select'>") == 11
+    ['speak', 'playText', 'playTextAndRestore', 'playTextAndResume', 'playHighPriorityTTS',
+     'playTrack', 'playTrackAndRestore', 'playTrackAndResume', 'playHighPriorityTrack',
+     'enqueueLowPriorityTrack'].each { String cmd ->
+      assert announcements.contains("childSetting|announcementMode_${cmd}|alwaysCoordinatorStream")
+    }
     announcements.endsWith('</div></details>')
     alarms.contains("<details class='sonos-managed-disclosure' open><summary>Alarm management</summary>")
     alarms.endsWith('</div></details>')
+  }
+
+  def 'per-command announcement settings sync to parent and migrate from legacy modes'() {
+    given:
+    HubitatScriptHarness app = ScriptLoader.load(APP_FILE)
+    Map synced = [:]
+    app.parent = [
+      getChildManagedSettingsForMigration: { -> [groupAnnouncementMode: 'automatic', highPriorityAnnouncementMode: 'alwaysCoordinatorStream'] },
+      acknowledgeChildManagedSettings: { Map m -> },
+      updateChildManagedSettings: { Map values -> synced = new LinkedHashMap(values) }
+    ]
+
+    when:
+    app.migrateParentManagedSettings()
+
+    then:
+    app.app.updatedSettings['announcementMode_speak'] == 'automatic'
+    app.app.updatedSettings['announcementMode_playTextAndRestore'] == 'alwaysNonInterrupting'
+    app.app.updatedSettings['announcementMode_playTextAndResume'] == 'alwaysNonInterrupting'
+    app.app.updatedSettings['announcementMode_playHighPriorityTTS'] == 'alwaysCoordinatorStream'
+    app.app.updatedSettings['announcementMode_playHighPriorityTrack'] == 'alwaysCoordinatorStream'
+
+    and: 'commands whose player and group defaults differ stay unset so each keeps its earlier method'
+    ['playTrack', 'playTrackAndRestore', 'playTrackAndResume'].every { String cmd ->
+      !app.app.updatedSettings.containsKey("announcementMode_${cmd}".toString())
+    }
+
+    when:
+    app.appButtonHandler('childSetting|announcementMode_playTrackAndRestore|alwaysCoordinatorStream')
+
+    then:
+    app.settings['announcementMode_playTrackAndRestore'] == 'alwaysCoordinatorStream'
+    synced['announcementMode_playTrackAndRestore'] == 'alwaysCoordinatorStream'
   }
 
   def 'one topology request discovers every supported player and secondary with no per-speaker requests'() {

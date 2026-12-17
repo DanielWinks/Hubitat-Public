@@ -1039,6 +1039,7 @@ metadata {
 @Field static final String TRACK_POSITION_POLL_TOKEN_KEY = 'trackPositionPollToken'
 @Field static final Integer POSITION_WATCHDOG_SECONDS = 15
 @Field static final String ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY = 'announcementPlaybackSnapshot'
+@Field static final Integer DIRECT_STREAM_UNKNOWN_DURATION_TIMEOUT_SECONDS = 300
 @Field static final Integer TRANSPORT_WATCHDOG_SECONDS = 4
 @Field static final Integer TRANSPORT_MAX_ATTEMPTS = 3
 @Field static final Integer TRANSPORT_DEADLINE_SECONDS = 30
@@ -1239,8 +1240,7 @@ metadata {
   'rightChannelId',
   'rightChannelDeviceIp',
   'runtimeStateMigrationVersion', // literal value of RUNTIME_MIGRATION_MARKER_KEY: Hubitat rejects constant refs in static Set initializers
-  'normalAnnouncementMode',
-  'highPriorityAnnouncementMode',
+  'announcementCommandModes',
   // Subscription SIDs and lease expiries, mirrored from memory on every inbound NOTIFY.
   'avTransport',
   'avTransport-expires',
@@ -2222,7 +2222,9 @@ void clearPendingCommandsForInitialization() {
     TRANSPORT_QUEUE_KEY, TRANSPORT_ACTIVE_KEY, TRANSPORT_DRAIN_SCHEDULED_KEY,
    'groupAnnouncementStream', 'announcementPlaybackRestore', 'directStreamTtsRestore',
    ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY, 'streamTransportIntentGuid',
-   'announcementVolumeRestoreSent', 'announcementVolumeRestoreVerify'].each { String key ->
+   'announcementVolumeRestoreSent', 'announcementVolumeRestoreVerify',
+   'transportSnapshotVersion', 'transportSnapshotFieldVersions', 'pendingAnnouncementAvtEvents',
+   'consumedAnnouncementAvtSeqs'].each { String key ->
     if(!legacyCleanupDone) {
       state.remove(key)
       atomicState.remove(key)
@@ -2704,19 +2706,21 @@ void addPlayerToGroup(String playerIdentifier) {
 }
 
 void playText(String text, Object volume = null) {
-  devicePlayText(text, normalizePublicPlaybackVolume(volume))
+  devicePlayText(text, normalizePublicPlaybackVolume(volume), null, 'playText')
 }
 // Public speech entry points. Volume is typed as Object to tolerate callers
 // that pass Integer/Long/String (Rule Machine, webCoRE, user apps). Without
 // this the @CompileStatic signature throws ClassCastException on any caller
 // that doesn't hand us a literal BigDecimal.
 void playTextAndRestore(String text, Object volume = null) {
-  devicePlayTextWithAudioClip(text, normalizePublicPlaybackVolume(volume), null, 'playTextAndRestore')
+  devicePlayText(text, normalizePublicPlaybackVolume(volume), null, 'playTextAndRestore')
 }
 void playTextAndResume(String text, Object volume = null) {
-  devicePlayTextWithAudioClip(text, normalizePublicPlaybackVolume(volume), null, 'playTextAndResume')
+  devicePlayText(text, normalizePublicPlaybackVolume(volume), null, 'playTextAndResume')
 }
-void speak(String text, Object volume = null, String voice = null) { devicePlayText(text, normalizePublicPlaybackVolume(volume), voice) }
+void speak(String text, Object volume = null, String voice = null) {
+  devicePlayText(text, normalizePublicPlaybackVolume(volume), voice, 'speak')
+}
 
 @CompileStatic
 BigDecimal coerceVolume(Object volume) {
@@ -2755,33 +2759,58 @@ void playTrack(String uri, Object volume = null) {
   BigDecimal normalizedVolume = normalizePublicPlaybackVolume(volume)
   if(deferCommandToParentDuringGroupOperation('playTrack', [uri, normalizedVolume])) { return }
   if(routeGroupedPlaybackCommandToCoordinator('playTrack', [uri, normalizedVolume])) { return }
-  if(shouldUseAnnouncementAudioClip(false)) { playerLoadAudioClip(uri, normalizedVolume) }
-  else{ componentLoadStreamUrlLocal(uri, normalizedVolume) }
+  if(hasAudioClipCapability() == true && shouldUseAnnouncementAudioClip('playTrack')) {
+    playerLoadAudioClip(uri, normalizedVolume, 0, null, false, false)
+  } else {
+    componentLoadStreamUrlLocal(uri, normalizedVolume)
+  }
 }
-@CompileStatic
-void playTrackAndRestore(String uri, Object volume = null) { playerLoadAudioClip(uri, normalizePublicPlaybackVolume(volume)) }
-@CompileStatic
-void playTrackAndResume(String uri, Object volume = null) { playerLoadAudioClip(uri, normalizePublicPlaybackVolume(volume)) }
 
-void devicePlayText(String text, BigDecimal volume = null, String voice = null) {
-  logDebug("Speak request entered; hasText=${text != null && text.toString().trim() != ''}, requestedVolume=${volume}, voiceSpecified=${voice != null && voice != ''}, audioClipCapability=${hasAudioClipCapability()}")
-  if(deferCommandToParentDuringGroupOperation('speak', [text, volume, voice])) {
+@CompileStatic
+void playTrackAndRestore(String uri, Object volume = null) {
+  devicePlayTrackWithRestore(uri, normalizePublicPlaybackVolume(volume), 'playTrackAndRestore')
+}
+
+@CompileStatic
+void playTrackAndResume(String uri, Object volume = null) {
+  devicePlayTrackWithRestore(uri, normalizePublicPlaybackVolume(volume), 'playTrackAndResume')
+}
+
+void devicePlayTrackWithRestore(String uri, BigDecimal volume = null, String commandKey = 'playTrackAndRestore') {
+  if(!uri) {
+    logWarn('No URI provided to play')
+    return
+  }
+  if(deferCommandToParentDuringGroupOperation(commandKey, [uri, volume])) { return }
+  if(hasAudioClipCapability() == true && (isCurrentAirPlayAudioSource() || shouldUseAnnouncementAudioClip(commandKey))) {
+    playerLoadAudioClip(uri, volume, 0, null, false, false)
+  } else {
+    playAnnouncementStream(uri, 0, volume, false)
+  }
+}
+
+void devicePlayText(String text, BigDecimal volume = null, String voice = null, String commandKey = 'speak') {
+  logDebug("Speak request entered; command=${commandKey}, hasText=${text != null && text.toString().trim() != ''}, requestedVolume=${volume}, voiceSpecified=${voice != null && voice != ''}, audioClipCapability=${hasAudioClipCapability()}")
+  if(!text) {
+    logWarn('No text provided to play')
+    return
+  }
+  if(deferCommandToParentDuringGroupOperation(commandKey, [text, volume, voice])) {
     logDebug('Speak request deferred to the parent app during an active group operation')
     return
   }
   LinkedHashMap tts = textToSpeech(text, voice)
   String streamUrl = tts?.uri?.toString()
   Integer ttsDuration = coerceClipDuration(tts?.duration) ?: 30
-  Boolean airPlaySource = isCurrentAirPlayAudioSource()
-  Boolean useAudioClip = hasAudioClipCapability() == true && shouldUseAnnouncementAudioClip(false)
-  if(airPlaySource && hasAudioClipCapability() == true) { useAudioClip = true }
-  logDebug("Speak TTS generated; route=${useAudioClip ? 'local-audioClip' : 'stream-restore'}, hasUri=${streamUrl != null && streamUrl != ''}, duration=${ttsDuration}")
+  Boolean useAudioClip = hasAudioClipCapability() == true &&
+      (isCurrentAirPlayAudioSource() || shouldUseAnnouncementAudioClip(commandKey))
+  logDebug("Speak TTS generated; command=${commandKey}, route=${useAudioClip ? 'local-audioClip' : 'stream-restore'}, hasUri=${streamUrl != null && streamUrl != ''}, duration=${ttsDuration}")
   if(!streamUrl) {
     componentPlayTextWithRestoreLocal(text, volume, voice)
     return
   }
   if(useAudioClip) {
-    playerLoadAudioClip(streamUrl, volume, ttsDuration, UUID.randomUUID().toString(), getChimeBeforeStandardPriorityTTS())
+    playerLoadAudioClip(streamUrl, volume, ttsDuration, UUID.randomUUID().toString(), getChimeBeforeStandardPriorityTTS(), true)
   } else {
     playAnnouncementStream(streamUrl, ttsDuration, volume)
   }
@@ -2792,34 +2821,28 @@ Boolean isAirPlayAudioSource(String audioSource) {
   return normalized?.contains('airplay:') == true || normalized?.contains('linein.airplay') == true
 }
 
+/** A stream replaces an AirPlay session and UPnP cannot restore it, so announcements overlay AirPlay in every mode. */
 Boolean isCurrentAirPlayAudioSource() {
-  if(isAirPlayAudioSource(device.currentValue('audioSource')?.toString())) { return true }
-  return false
+  return isAirPlayAudioSource(device.currentValue('audioSource')?.toString())
 }
 
-/** Explicit Play Text And Restore/Resume commands always prefer Sonos audioClip,
- * independent of the app's automatic announcement policy. */
-void devicePlayTextWithAudioClip(String text, BigDecimal volume = null, String voice = null,
-    String deferredCommand = 'playTextAndRestore') {
-  if(!text) {
-    logWarn('No text provided to play')
-    return
+String getAnnouncementModeForCommand(String commandKey = 'speak') {
+  String raw = device?.getDataValue('announcementCommandModes')?.toString()
+  if(raw) {
+    try {
+      Object parsed = getSharedJsonSlurper().parseText(raw)
+      if(parsed instanceof Map) {
+        String mode = ((Map)parsed)[commandKey]?.toString()?.trim()
+        if(mode in ['automatic', 'alwaysNonInterrupting', 'alwaysCoordinatorStream']) { return mode }
+      }
+    } catch(Exception ignored) { }
   }
-  if(deferCommandToParentDuringGroupOperation(deferredCommand, [text, volume, voice])) { return }
-  if(hasAudioClipCapability() == true) {
-    LinkedHashMap tts = textToSpeech(text, voice)
-    Integer ttsDuration = coerceClipDuration(tts?.duration) ?: 0
-    playerLoadAudioClip(tts.uri as String, volume, ttsDuration, UUID.randomUUID().toString(), getChimeBeforeStandardPriorityTTS())
-  } else {
-    logDebug("${device} does not support audioClip; using the streaming TTS fallback")
-    componentPlayTextWithRestoreLocal(text, volume, voice)
-  }
+  return 'alwaysNonInterrupting'
 }
 
 /** Ask the controller app for the shared group/player announcement policy. */
-Boolean shouldUseAnnouncementAudioClip(Boolean highPriority = false) {
-  String key = highPriority ? 'highPriorityAnnouncementMode' : 'normalAnnouncementMode'
-  String mode = device.getDataValue(key)?.toString()
+Boolean shouldUseAnnouncementAudioClip(String commandKey = 'speak') {
+  String mode = getAnnouncementModeForCommand(commandKey)
   if(mode == 'alwaysNonInterrupting') { return true }
   if(mode == 'alwaysCoordinatorStream') { return false }
   String audioSource = device.currentValue('audioSource')?.toString()
@@ -3063,11 +3086,11 @@ void zgtElectionResultTimed(String result, Long revision) {
 void playHighPriorityTTS(String text, Object volume = null, String voice = null) {
   BigDecimal normalizedVolume = normalizePublicPlaybackVolume(volume)
   if(deferCommandToParentDuringGroupOperation('playHighPriorityTTS', [text, normalizedVolume, voice])) { return }
-  if(hasAudioClipCapability() == true && shouldUseAnnouncementAudioClip(true)) {
+  if(hasAudioClipCapability() == true && shouldUseAnnouncementAudioClip('playHighPriorityTTS')) {
     LinkedHashMap tts = textToSpeech(text, voice)
     Integer ttsDuration = coerceClipDuration(tts?.duration) ?: 0
     playerLoadAudioClipHighPriority(tts.uri as String, normalizedVolume, UUID.randomUUID().toString(),
-        ttsDuration, getChimeBeforeHighPriorityTTS())
+        ttsDuration, getChimeBeforeHighPriorityTTS(), true)
   } else {
     componentPlayTextWithRestoreLocal(text, normalizedVolume, voice)
   }
@@ -3076,13 +3099,13 @@ void playHighPriorityTTS(String text, Object volume = null, String voice = null)
 @CompileStatic
 void playHighPriorityTrack(String uri, Object volume = null) {
   BigDecimal normalizedVolume = normalizePublicPlaybackVolume(volume)
-  if(hasAudioClipCapability() == true && shouldUseAnnouncementAudioClip(true)) {
-    playerLoadAudioClipHighPriority(uri, normalizedVolume)
+  if(hasAudioClipCapability() == true && shouldUseAnnouncementAudioClip('playHighPriorityTrack')) {
+    playerLoadAudioClipHighPriority(uri, normalizedVolume, null, 0, false, false)
   } else {
     List args = [uri, normalizedVolume]
     if(deferCommandToParentDuringGroupOperation('playHighPriorityTrackStream', args) ||
         routeGroupedPlaybackCommandToCoordinator('playHighPriorityTrackStream', args)) { return }
-    componentLoadStreamUrlLocal(uri, normalizedVolume, true)
+    componentPlayHighPriorityTrackLocal(uri, normalizedVolume)
   }
 }
 
@@ -3216,10 +3239,81 @@ private Boolean announcementSnapshotUsable(Map snapshot) {
 }
 
 @CompileStatic
+private static Boolean isQueueAnnouncementSource(String uri) {
+  return uri != null && uri.startsWith('x-rincon-queue:')
+}
+
+@CompileStatic
+private static Boolean isHomeTheaterSource(String uri) {
+  return uri != null && uri.startsWith('x-sonos-htastream:')
+}
+
+@CompileStatic
+private static Boolean isLiveOrInputAnnouncementSource(String uri) {
+  if(uri == null) { return false }
+  return uri.startsWith('x-rincon-mp3radio:') || uri.startsWith('x-sonosapi-stream:') ||
+      uri.startsWith('x-sonosapi-radio:') || uri.startsWith('x-sonosapi-hls:') ||
+      uri.startsWith('hls-radio:') || uri.startsWith('aac:') ||
+      uri.startsWith('x-sonos-htastream:') || uri.startsWith('x-rincon-stream:')
+}
+
+private Boolean isUnrestorableAnnouncementSource(Map snapshot) {
+  String currentUri = snapshot?.currentUri?.toString()
+  String currentUriClass = snapshot?.currentUriClass?.toString()
+  if(isAirPlayAudioSource(currentUri)) { return true }
+  // AVTransport can retain an earlier input's metadata, so a media URI outranks the metadata class.
+  if(currentUri && MEDIA_SOURCE_URI_PREFIXES.any { String prefix -> currentUri.startsWith(prefix) }) { return false }
+  if(currentUriClass?.contains('linein.airplay') == true) { return true }
+  return currentUri?.startsWith('x-rincon:RINCON_') == true
+}
+
+@CompileStatic
 private static Boolean isSeekableAnnouncementSource(String uri) {
-  if(uri == null) { return true }
-  return !(uri.startsWith('x-rincon-mp3radio:') || uri.startsWith('x-sonosapi-stream:') ||
-      uri.startsWith('x-sonosapi-radio:'))
+  if(uri == null) { return false }
+  if(isLiveOrInputAnnouncementSource(uri) || uri.startsWith('x-rincon:RINCON_')) { return false }
+  String lower = uri.toLowerCase(Locale.ROOT)
+  if(lower.contains('airplay:') || lower.contains('linein.airplay')) { return false }
+  return true
+}
+
+@CompileStatic
+private static Boolean isDirectlyPlayableRestoreTrackUri(String uri) {
+  if(!uri) { return false }
+  return uri.startsWith('http:') || uri.startsWith('https:') || uri.startsWith('x-sonos-http:') ||
+      uri.startsWith('x-sonos-spotify:') || uri.startsWith('x-sonosapi-hls-static:') ||
+      uri.startsWith('x-file-cifs:') || uri.startsWith('x-rincon-mp3radio:') ||
+      uri.startsWith('x-sonosapi-stream:') || uri.startsWith('x-sonosapi-radio:') ||
+      uri.startsWith('x-sonosapi-hls:') || uri.startsWith('hls-radio:') || uri.startsWith('aac:')
+}
+
+private List<Map<String, String>> buildRestoreUriCandidates(Map snapshot) {
+  List<Map<String, String>> candidates = []
+  Set<String> seen = new LinkedHashSet<String>()
+  Closure addCandidate = { String candidateUri, String metaData, Boolean allowEmptyMetaFallback ->
+    String trimmed = candidateUri?.trim()
+    if(!trimmed || trimmed.startsWith('x-rincon:RINCON_') || isAirPlayAudioSource(trimmed)) { return }
+    String resolvedMeta = metaData ?: ''
+    String key = "${trimmed}|${resolvedMeta}".toString()
+    if(seen.add(key)) { candidates << [uri: trimmed, metaData: resolvedMeta] }
+    if(allowEmptyMetaFallback && resolvedMeta) {
+      String bareKey = "${trimmed}|".toString()
+      if(seen.add(bareKey)) { candidates << [uri: trimmed, metaData: ''] }
+    }
+  }
+  String currentUri = snapshot?.currentUri?.toString()
+  String currentMeta = snapshot?.currentUriMetaData?.toString()
+  String enqueuedUri = snapshot?.enqueuedUri?.toString()
+  String enqueuedMeta = snapshot?.enqueuedUriMetaData?.toString()
+  String trackUri = snapshot?.trackUri?.toString()
+  String trackMeta = snapshot?.trackMetaData?.toString()
+  addCandidate(currentUri, currentMeta ?: enqueuedMeta, true)
+  if(enqueuedUri && !enqueuedUri.startsWith('x-sonos-vli:')) {
+    addCandidate(enqueuedUri, enqueuedMeta ?: currentMeta, true)
+  }
+  if(isDirectlyPlayableRestoreTrackUri(trackUri)) {
+    addCandidate(trackUri, trackMeta, true)
+  }
+  return candidates
 }
 
 /**
@@ -3248,11 +3342,162 @@ private String reserveDeferredAnnouncement(Map request, Boolean scheduleRetry = 
   String token = UUID.randomUUID().toString()
   runtimeState.pendingAnnouncement = token
   runtimeState.pendingAnnouncementRequest = request + [token: token, intentGuid: intentGuid,
-      positionReady: false, positionAttempts: 0]
+      positionReady: false, positionAttempts: 0, retryGeneration: 1, snapshotRetryClaimed: false]
   if(scheduleRetry) {
-    runIn(3, 'retryAnnouncementStart', [overwrite: false, data: [token: token]])
+    runIn(3, 'retryAnnouncementStart', [overwrite: false, data: [token: token, retryGeneration: 1]])
   }
   return token
+}
+
+private Boolean announcementCaptureReadyToRetry(Map snapshot, Map stored, Long captureVersion,
+    Integer callbackGeneration = null) {
+  if(stored?.snapshotRetryClaimed == true) { return false }
+  if(((stored?.positionAttempts ?: 0) as Integer) > 0) { return false }
+  if(callbackGeneration != null && stored?.retryGeneration instanceof Number &&
+      callbackGeneration != ((Number)stored.retryGeneration).intValue()) {
+    return false
+  }
+  Boolean mediaReady = stored?.snapshotMediaReady == true || transportSnapshotFieldVersion('currentUri') > captureVersion
+  Boolean transportReady = stored?.snapshotTransportReady == true || transportSnapshotFieldVersion('transportState') > captureVersion
+  Boolean needsSettings = isQueueAnnouncementSource(snapshot?.currentUri?.toString())
+  Boolean settingsReady = !needsSettings || stored?.snapshotSettingsReady == true ||
+      transportSnapshotFieldVersion('playMode') > captureVersion
+  return announcementSnapshotUsable(snapshot) && mediaReady && transportReady && settingsReady
+}
+
+private Long transportSnapshotFieldVersion(String field) {
+  Map versions = runtimeState.transportSnapshotFieldVersions instanceof Map
+      ? (Map)runtimeState.transportSnapshotFieldVersions : null
+  Object raw = versions != null ? versions[field] : null
+  return raw instanceof Number ? ((Number)raw).longValue() : 0L
+}
+
+private void dispatchAnnouncementSnapshotCapture(String token) {
+  if(!token) { return }
+  String host = getLocalUpnpHostForGroupOperation()
+  if(!host) {
+    logDebug("Skipping announcement snapshot capture for ${token}; local UPnP host is unavailable")
+    return
+  }
+  Long captureVersion = 0L
+  Integer captureGeneration = 1
+  synchronized(runtimeState) {
+    captureVersion = runtimeState.transportSnapshotVersion instanceof Number
+        ? ((Number)runtimeState.transportSnapshotVersion).longValue() : 0L
+    captureGeneration = runtimeState.pendingAnnouncementRequest?.retryGeneration instanceof Number
+        ? ((Number)runtimeState.pendingAnnouncementRequest.retryGeneration).intValue() : 1
+  }
+  try {
+    postAsyncHttp('announcementMediaInfoCaptureCallback', getSoapActionParams(host, AVTransport, 'GetMediaInfo'),
+        [token: token, captureVersion: captureVersion, retryGeneration: captureGeneration])
+    postAsyncHttp('announcementTransportInfoCaptureCallback', getSoapActionParams(host, AVTransport, 'GetTransportInfo'),
+        [token: token, captureVersion: captureVersion, retryGeneration: captureGeneration])
+    postAsyncHttp('announcementTransportSettingsCaptureCallback', getSoapActionParams(host, AVTransport, 'GetTransportSettings'),
+        [token: token, captureVersion: captureVersion, retryGeneration: captureGeneration])
+  } catch(Exception e) {
+    logWarn("Could not dispatch announcement snapshot capture: ${e.message}")
+  }
+}
+
+void announcementMediaInfoCaptureCallback(AsyncResponse response, Map data) {
+  GPathResult reply = transportSoapReply(response, 'GetMediaInfo')
+  if(reply == null) { return }
+  String currentUri = normalizeAvtUri(findDirectXmlChild(reply, 'CurrentURI')?.text()?.trim()) ?: ''
+  String currentUriMetaData = findDirectXmlChild(reply, 'CurrentURIMetaData')?.text() ?: ''
+  Long captureVersion = data?.captureVersion instanceof Number ? ((Number)data.captureVersion).longValue() : 0L
+  Integer callbackGeneration = data?.retryGeneration instanceof Number ? ((Number)data.retryGeneration).intValue() : null
+  Boolean readyToRetry = false
+  synchronized(runtimeState) {
+    String token = data?.token?.toString()
+    if(!token || runtimeState.pendingAnnouncement != token) { return }
+    Map snapshot = runtimeState.lastTransportPlaybackSnapshot instanceof Map
+        ? new LinkedHashMap((Map)runtimeState.lastTransportPlaybackSnapshot) : [:]
+    Boolean newerUri = transportSnapshotFieldVersion('currentUri') > captureVersion
+    Boolean newerMeta = transportSnapshotFieldVersion('currentUriMetaData') > captureVersion
+    Map stored = runtimeState.pendingAnnouncementRequest instanceof Map
+        ? new LinkedHashMap((Map)runtimeState.pendingAnnouncementRequest) : [:]
+    if(!newerUri) {
+      String previousUri = snapshot.currentUri?.toString()
+      snapshot.currentUri = currentUri
+      if(previousUri != currentUri) {
+        ['trackUri', 'track', 'trackMetaData', 'enqueuedUri', 'enqueuedUriMetaData',
+         'currentUriClass', 'positionMillis', 'positionObservedAt', 'trackDuration'].each { String staleField ->
+          if(transportSnapshotFieldVersion(staleField) <= captureVersion) {
+            snapshot.remove(staleField)
+          }
+        }
+        if(stored.snapshotSettingsReady != true && transportSnapshotFieldVersion('playMode') <= captureVersion) {
+          snapshot.remove('playMode')
+        }
+      }
+      if(!newerMeta) { snapshot.currentUriMetaData = currentUriMetaData }
+    } else if(!newerMeta && !snapshot.currentUriMetaData && currentUriMetaData &&
+        snapshot.currentUri?.toString() == currentUri) {
+      snapshot.currentUriMetaData = currentUriMetaData
+    }
+    snapshot.observedAt = snapshot.observedAt ?: now()
+    runtimeState.lastTransportPlaybackSnapshot = snapshot
+    stored.snapshotMediaReady = true
+    readyToRetry = announcementCaptureReadyToRetry(snapshot, stored, captureVersion, callbackGeneration)
+    if(readyToRetry) { stored.snapshotRetryClaimed = true }
+    runtimeState.pendingAnnouncementRequest = stored
+  }
+  if(readyToRetry) { retryAnnouncementStart(data) }
+}
+
+void announcementTransportInfoCaptureCallback(AsyncResponse response, Map data) {
+  GPathResult reply = transportSoapReply(response, 'GetTransportInfo')
+  if(reply == null) { return }
+  String transportState = findDirectXmlChild(reply, 'CurrentTransportState')?.text()?.trim()
+  if(!transportState) { return }
+  Long captureVersion = data?.captureVersion instanceof Number ? ((Number)data.captureVersion).longValue() : 0L
+  Integer callbackGeneration = data?.retryGeneration instanceof Number ? ((Number)data.retryGeneration).intValue() : null
+  Boolean readyToRetry = false
+  synchronized(runtimeState) {
+    String token = data?.token?.toString()
+    if(!token || runtimeState.pendingAnnouncement != token) { return }
+    Map snapshot = runtimeState.lastTransportPlaybackSnapshot instanceof Map
+        ? new LinkedHashMap((Map)runtimeState.lastTransportPlaybackSnapshot) : [:]
+    if(transportSnapshotFieldVersion('transportState') <= captureVersion) {
+      snapshot.transportState = transportState
+    }
+    snapshot.observedAt = snapshot.observedAt ?: now()
+    runtimeState.lastTransportPlaybackSnapshot = snapshot
+    Map stored = runtimeState.pendingAnnouncementRequest instanceof Map
+        ? new LinkedHashMap((Map)runtimeState.pendingAnnouncementRequest) : [:]
+    stored.snapshotTransportReady = true
+    readyToRetry = announcementCaptureReadyToRetry(snapshot, stored, captureVersion, callbackGeneration)
+    if(readyToRetry) { stored.snapshotRetryClaimed = true }
+    runtimeState.pendingAnnouncementRequest = stored
+  }
+  if(readyToRetry) { retryAnnouncementStart(data) }
+}
+
+void announcementTransportSettingsCaptureCallback(AsyncResponse response, Map data) {
+  GPathResult reply = transportSoapReply(response, 'GetTransportSettings')
+  if(reply == null) { return }
+  String playMode = findDirectXmlChild(reply, 'PlayMode')?.text()?.trim()
+  Long captureVersion = data?.captureVersion instanceof Number ? ((Number)data.captureVersion).longValue() : 0L
+  Integer callbackGeneration = data?.retryGeneration instanceof Number ? ((Number)data.retryGeneration).intValue() : null
+  Boolean readyToRetry = false
+  synchronized(runtimeState) {
+    String token = data?.token?.toString()
+    if(!token || runtimeState.pendingAnnouncement != token) { return }
+    Map snapshot = runtimeState.lastTransportPlaybackSnapshot instanceof Map
+        ? new LinkedHashMap((Map)runtimeState.lastTransportPlaybackSnapshot) : [:]
+    if(playMode && transportSnapshotFieldVersion('playMode') <= captureVersion) {
+      snapshot.playMode = playMode
+      snapshot.observedAt = snapshot.observedAt ?: now()
+      runtimeState.lastTransportPlaybackSnapshot = snapshot
+    }
+    Map stored = runtimeState.pendingAnnouncementRequest instanceof Map
+        ? new LinkedHashMap((Map)runtimeState.pendingAnnouncementRequest) : [:]
+    stored.snapshotSettingsReady = true
+    readyToRetry = announcementCaptureReadyToRetry(snapshot, stored, captureVersion, callbackGeneration)
+    if(readyToRetry) { stored.snapshotRetryClaimed = true }
+    runtimeState.pendingAnnouncementRequest = stored
+  }
+  if(readyToRetry) { retryAnnouncementStart(data) }
 }
 
 /** One bounded GetPositionInfo capture for a deferred announcement; false when nothing was sent. */
@@ -3262,9 +3507,11 @@ private Boolean dispatchAnnouncementPositionCapture(String token, Map snapshot, 
     logDebug("Skipping announcement position capture for ${token}; local UPnP host is unavailable")
     return false
   }
+  Long captureVersion = runtimeState.transportSnapshotVersion instanceof Number
+      ? ((Number)runtimeState.transportSnapshotVersion).longValue() : 0L
   try {
     postAsyncHttp('announcementPositionCaptureCallback', getSoapActionParams(host, AVTransport, 'GetPositionInfo'),
-        [token: token, attempt: attempt, identity: positionIdentity(snapshot)])
+        [token: token, attempt: attempt, identity: positionIdentity(snapshot), captureVersion: captureVersion])
     return true
   } catch(Exception e) {
     logWarn("Could not dispatch announcement position capture: ${e.message}")
@@ -3280,11 +3527,13 @@ private void armAnnouncementPositionCapture(String token, Map snapshot) {
   Map stored = runtimeState.pendingAnnouncementRequest instanceof Map
       ? new LinkedHashMap((Map)runtimeState.pendingAnnouncementRequest) : [:]
   Integer attempt = ((stored.positionAttempts ?: 0) as Integer) + 1
+  Integer nextGen = ((stored.retryGeneration ?: 0) as Integer) + 1
   stored.positionAttempts = attempt
+  stored.retryGeneration = nextGen
   runtimeState.pendingAnnouncementRequest = stored
   runtimeState.pendingAnnouncement = token
   dispatchAnnouncementPositionCapture(token, snapshot, attempt)
-  runIn(3, 'retryAnnouncementStart', [overwrite: false, data: [token: token]])
+  runIn(3, 'retryAnnouncementStart', [overwrite: false, data: [token: token, retryGeneration: nextGen]])
 }
 
 /**
@@ -3302,6 +3551,8 @@ void announcementPositionCaptureCallback(AsyncResponse response, Map data) {
   if(positionable && millis == null) { return }
   String number = findDirectXmlChild(reply, 'Track')?.text()?.trim()
   String uri = normalizeAvtUri(findDirectXmlChild(reply, 'TrackURI')?.text()?.trim())
+  String trackMetaData = findDirectXmlChild(reply, 'TrackMetaData')?.text() ?: ''
+  Long captureVersion = data?.captureVersion instanceof Number ? ((Number)data.captureVersion).longValue() : Long.MAX_VALUE
   synchronized(runtimeState) {
     String token = data?.token?.toString()
     if(!token || runtimeState.pendingAnnouncement != token) { return }
@@ -3320,6 +3571,20 @@ void announcementPositionCaptureCallback(AsyncResponse response, Map data) {
       logDebug("Discarding announcement position for ${token}; it describes track ${number} (${uri}), not the captured transport")
       return
     }
+    Integer parsedTrack = null
+    if(number) {
+      try { parsedTrack = number.toInteger() } catch(Exception ignored) { parsedTrack = null }
+    }
+    if(!transport.track && parsedTrack != null && parsedTrack > 0 &&
+        transportSnapshotFieldVersion('track') <= captureVersion) {
+      transport.track = parsedTrack.toString()
+    }
+    if(!transport.trackUri && uri && transportSnapshotFieldVersion('trackUri') <= captureVersion) {
+      transport.trackUri = uri
+    }
+    if(!transport.trackMetaData && trackMetaData && transportSnapshotFieldVersion('trackMetaData') <= captureVersion) {
+      transport.trackMetaData = trackMetaData
+    }
     if(millis != null) {
       transport.positionMillis = millis
       transport.positionObservedAt = now()
@@ -3335,6 +3600,23 @@ void announcementPositionCaptureCallback(AsyncResponse response, Map data) {
     logDebug("Captured announcement restore position for ${token}: ${millis != null ? millis + 'ms' : 'none (source cannot be positioned)'}")
   }
   retryAnnouncementStart(data)
+}
+
+private Boolean consumePendingAnnouncementRetry(String retry, Map pending) {
+  if(!retry) { return true }
+  if(runtimeState.pendingAnnouncement != retry) { return false }
+  Map liveRequest = runtimeState.pendingAnnouncementRequest instanceof Map
+      ? (Map)runtimeState.pendingAnnouncementRequest : null
+  Integer expectedGen = pending?.requestedRetryGeneration instanceof Number
+      ? ((Number)pending.requestedRetryGeneration).intValue()
+      : (pending?.retryGeneration instanceof Number ? ((Number)pending.retryGeneration).intValue() : null)
+  Integer liveGen = liveRequest?.retryGeneration instanceof Number
+      ? ((Number)liveRequest.retryGeneration).intValue() : null
+  if(expectedGen != null && liveGen != null && expectedGen != liveGen) {
+    logDebug("Ignoring stale announcement retry execution for ${retry} (generation=${expectedGen}, current=${liveGen})")
+    return false
+  }
+  return runtimeState.remove('pendingAnnouncement', retry)
 }
 
 void retryAnnouncementStart(Map data) {
@@ -3354,72 +3636,95 @@ void retryAnnouncementStart(Map data) {
     publishGroupAnnouncementProgress(cancelledId, 'FAILED')
     return
   }
+  Integer validatedGen = null
   synchronized(runtimeState) {
     if(runtimeState.pendingAnnouncement != data.token) { return }
     request = runtimeState.pendingAnnouncementRequest instanceof Map
         ? new LinkedHashMap((Map)runtimeState.pendingAnnouncementRequest) : null
+    if(data?.retryGeneration instanceof Number && request?.retryGeneration instanceof Number &&
+        ((Number)data.retryGeneration).intValue() != ((Number)request.retryGeneration).intValue()) {
+      logDebug("Ignoring stale announcement retry timer for ${data.token} (generation=${data.retryGeneration}, current=${request.retryGeneration})")
+      return
+    }
+    validatedGen = data?.retryGeneration instanceof Number
+        ? ((Number)data.retryGeneration).intValue()
+        : (request?.retryGeneration instanceof Number ? ((Number)request.retryGeneration).intValue() : null)
   }
   if(request == null) { request = data }
   request.token = data.token
+  if(validatedGen != null) { request.requestedRetryGeneration = validatedGen }
   if(request.group == true) {
     playerPlayGroupAnnouncementStream(request.uri as String, request.volume as BigDecimal, request.id as String,
-        data.token as String, request)
+        request.applyTtsBoost != false, data.token as String, request)
   } else {
     componentPlayStreamWithRestoreLocal(request.uri as String, request.duration as Integer, request.volume as BigDecimal,
         data.token as String, request)
   }
 }
 
-void playerPlayGroupAnnouncementStream(String uri, BigDecimal volume, String correlationId, String retry = null, Map pending = null) {
+void playerPlayGroupAnnouncementStream(String uri, BigDecimal volume, String correlationId,
+    Boolean applyTtsBoost = true, String retry = null, Map pending = null) {
   if(!uri || !correlationId) {
     logWarn('Cannot start group announcement stream without a URI and correlation ID')
     return
   }
-  Integer targetVolume = getAnnouncementVolume(volume)
+  Integer targetVolume = null
+  if(applyTtsBoost != false) {
+    targetVolume = getAnnouncementVolume(volume)
+  } else {
+    BigDecimal explicitVolume = resolveExplicitVolumeSentinel(volume)
+    if(explicitVolume != null) {
+      targetVolume = Math.max(0, Math.min(explicitVolume.setScale(0, RoundingMode.HALF_UP).intValue(), 100))
+    }
+  }
   Integer previousGroupVolume = getGroupVolumeState()
   if(previousGroupVolume == null) { previousGroupVolume = getPlayerVolume() }
   Map captured = null
   Boolean deferred = false
+  String snapshotCaptureToken = null
   Long startSeq = null
   String abortReason = null
+  Boolean inheritedVolume = false
   synchronized(announcementLock()) {
     Map existingSnapshot = runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] instanceof Map
         ? (Map)runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] : null
     Map previousAnnouncement = runtimeState.groupAnnouncementStream instanceof Map
         ? (Map)runtimeState.groupAnnouncementStream : null
     Boolean reusedExistingSnapshot = existingSnapshot != null && previousAnnouncement != null
-    Map savedPlayback = reusedExistingSnapshot
-        ? new LinkedHashMap(existingSnapshot)
-        : getLastTransportPlaybackSnapshot()
     synchronized(runtimeState) {
-      if(retry && !runtimeState.remove('pendingAnnouncement', retry)) { return }
-      Boolean positionReady = pending?.positionReady == true
-      if(retry && pending?.intentGuid?.toString() &&
-          runtimeState.streamTransportIntentGuid?.toString() != pending.intentGuid.toString()) {
+      if(!consumePendingAnnouncementRetry(retry, pending)) { return }
+      Map savedPlayback = reusedExistingSnapshot
+          ? new LinkedHashMap(existingSnapshot)
+          : getLastTransportPlaybackSnapshot()
+      Map activePending = retry && runtimeState.pendingAnnouncementRequest instanceof Map
+          ? (Map)runtimeState.pendingAnnouncementRequest : pending
+      Boolean positionReady = activePending?.positionReady == true
+      if(retry && activePending?.intentGuid?.toString() &&
+          runtimeState.streamTransportIntentGuid?.toString() != activePending.intentGuid.toString()) {
         runtimeState.remove('pendingAnnouncementRequest')
         abortReason = 'superseded-by-newer-transport-intent'
       } else if(retry && savedPlayback == null) {
         runtimeState.remove('pendingAnnouncementRequest')
         abortReason = 'no-usable-transport-snapshot'
       } else if(savedPlayback == null) {
-        reserveDeferredAnnouncement([group: true, uri: uri, volume: volume, id: correlationId])
+        snapshotCaptureToken = reserveDeferredAnnouncement([group: true, uri: uri, volume: volume, id: correlationId, applyTtsBoost: applyTtsBoost != false])
         deferred = true
       } else if(!announcementSnapshotUsable(savedPlayback)) {
         if(retry) {
           runtimeState.remove('pendingAnnouncementRequest')
           abortReason = 'no-usable-transport-snapshot'
         } else {
-          reserveDeferredAnnouncement([group: true, uri: uri, volume: volume, id: correlationId])
+          snapshotCaptureToken = reserveDeferredAnnouncement([group: true, uri: uri, volume: volume, id: correlationId, applyTtsBoost: applyTtsBoost != false])
           deferred = true
         }
       } else if(!reusedExistingSnapshot && needsPositionCapture(savedPlayback) && !positionReady) {
-        Integer attempts = (pending?.positionAttempts ?: 0) as Integer
+        Integer attempts = (activePending?.positionAttempts ?: 0) as Integer
         if(retry && attempts >= ANNOUNCEMENT_POSITION_MAX_ATTEMPTS) {
           // Interrupting without a position would restart the track on restore; leave playback alone instead.
           runtimeState.remove('pendingAnnouncementRequest')
           abortReason = 'position-capture-failed'
         } else {
-          String token = retry ?: reserveDeferredAnnouncement([group: true, uri: uri, volume: volume, id: correlationId], false)
+          String token = retry ?: reserveDeferredAnnouncement([group: true, uri: uri, volume: volume, id: correlationId, applyTtsBoost: applyTtsBoost != false], false)
           armAnnouncementPositionCapture(token, savedPlayback)
           deferred = true
         }
@@ -3428,14 +3733,20 @@ void playerPlayGroupAnnouncementStream(String uri, BigDecimal volume, String cor
         if(reusedExistingSnapshot && existingSnapshot.previousGroupVolume != null) {
           previousGroupVolume = existingSnapshot.previousGroupVolume as Integer
         }
+        Integer effectiveAnnouncementVolume = targetVolume
+        if(reusedExistingSnapshot && effectiveAnnouncementVolume == null && existingSnapshot.announcementVolume != null) {
+          effectiveAnnouncementVolume = existingSnapshot.announcementVolume as Integer
+          inheritedVolume = true
+        }
         savedPlayback.correlationId = correlationId
         savedPlayback.captureAt = now()
         savedPlayback.announcementUri = uri
         savedPlayback.previousGroupVolume = previousGroupVolume
-        savedPlayback.announcementVolume = targetVolume
+        savedPlayback.announcementVolume = effectiveAnnouncementVolume
         savedPlayback.playModeSequence = currentPlayModeSequence()
         startSeq = currentTransportIntentSeq()
         Long startExternalSeq = currentExternalTransportIntentSeq()
+        Long startAvtSeq = stampParentPayload([:]).sequence as Long
         savedPlayback.startExternalIntentSeq = startExternalSeq
         runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] = savedPlayback
         captured = new LinkedHashMap(savedPlayback)
@@ -3444,7 +3755,9 @@ void playerPlayGroupAnnouncementStream(String uri, BigDecimal volume, String cor
         runtimeState.remove('announcementVolumeRestoreVerify')
         runtimeState.groupAnnouncementStream = [correlationId: correlationId, uri: uri,
             phase: 'LOADING', activeObserved: false, previousGroupVolume: previousGroupVolume,
-            announcementVolume: targetVolume, startExternalIntentSeq: startExternalSeq]
+            announcementVolume: effectiveAnnouncementVolume, startExternalIntentSeq: startExternalSeq,
+            startAvtSeq: startAvtSeq]
+        targetVolume = effectiveAnnouncementVolume
       }
     }
   }
@@ -3453,16 +3766,18 @@ void playerPlayGroupAnnouncementStream(String uri, BigDecimal volume, String cor
     publishGroupAnnouncementProgress(correlationId, 'FAILED')
     return
   }
+  if(snapshotCaptureToken != null) { dispatchAnnouncementSnapshotCapture(snapshotCaptureToken) }
   if(deferred) { return }
   logDebug("Captured pre-announcement transport for ${correlationId}: track=${captured.track}, positionMillis=${captured.positionMillis}, transportState=${captured.transportState}")
   logDebug("Starting group announcement stream ${correlationId} on coordinator ${getId()} at volume=${targetVolume}")
   if(currentTransportIntentSeq() != startSeq) {
-    abortSupersededAnnouncementStart(correlationId, true, false, previousGroupVolume, targetVolume)
+    abortSupersededAnnouncementStart(correlationId, true, false, previousGroupVolume, targetVolume, inheritedVolume)
     return
   }
-  componentSetGroupLevelLocal(new BigDecimal(targetVolume))
+  Boolean volumeWritten = !inheritedVolume && targetVolume != null
+  if(volumeWritten) { componentSetGroupLevelLocal(new BigDecimal(targetVolume)) }
   if(!setAVTransportURIAndPlay(uri, null, [groupAnnouncementCorrelationId: correlationId], startSeq)) {
-    abortSupersededAnnouncementStart(correlationId, true, true, previousGroupVolume, targetVolume)
+    abortSupersededAnnouncementStart(correlationId, true, volumeWritten, previousGroupVolume, targetVolume, inheritedVolume)
   }
 }
 
@@ -3484,7 +3799,7 @@ void restoreGroupAnnouncementPlayback(String correlationId) {
  * a takeover. An empty identity (transport cleared) is not a takeover; the
  * attribute-based check is a weaker fallback for actively playing sources only.
  */
-Boolean isExternalPlaybackActive(String ownedUri, Object original = null) {
+Boolean isExternalPlaybackActive(String ownedUri, Object original = null, Map observedSnapshot = null) {
   // The pre-announcement source is identified by both its transport URI and its track URI: a queued source
   // plays a track whose URI never equals the queue's transport URI.
   Set<String> originals = new LinkedHashSet<String>()
@@ -3495,14 +3810,15 @@ Boolean isExternalPlaybackActive(String ownedUri, Object original = null) {
   } else if(original) {
     originals << original.toString()
   }
-  Map snapshot = getLastTransportPlaybackSnapshot()
+  Map snapshot = observedSnapshot instanceof Map ? observedSnapshot : getLastTransportPlaybackSnapshot()
   String trackUri = snapshot?.trackUri?.toString()
   String currentUri = snapshot?.currentUri?.toString()
   String identity = trackUri ?: currentUri
   if(identity) {
     // A follower's x-rincon: transport carries no playable content of its own.
     if(identity.startsWith('x-rincon:RINCON_')) { return false }
-    if(ownedUri && identity == ownedUri) { return false }
+    // A playlist or redirect resolves to a different track URI while the transport still holds the owned URI.
+    if(ownedUri && (identity == ownedUri || currentUri == ownedUri)) { return false }
     if(originals.contains(identity)) { return false }
     return true
   }
@@ -3563,17 +3879,28 @@ void planGroupAnnouncementPlaybackRestore(Map plan, String correlationId) {
       : (matchingSnapshot ? snapshot.announcementVolume as Integer : null)
   plan.volumeRestore = [correlationId: correlationId, previousVolume: previousGroupVolume,
       announcementVolume: announcementVolume]
-  if(!uri) {
+  if(matchingSnapshot && isUnrestorableAnnouncementSource(snapshot)) {
+    planAnnouncementLog(plan, 'info', "Skipping playback restore for ${correlationId}; source ${snapshot.currentUri ?: snapshot.currentUriClass} cannot be restored via UPnP".toString())
+    runtimeState.remove(ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY)
+    runtimeState.remove('groupAnnouncementStream')
+    ((List)plan.progress) << [correlationId: correlationId, phase: 'PLAYBACK_RESTORED',
+        details: [restored: false, skipped: 'unrestorable-source']]
+    return
+  }
+  List<Map<String, String>> candidates = matchingSnapshot ? buildRestoreUriCandidates(snapshot) : []
+  if(candidates.isEmpty()) {
     planAnnouncementLog(plan, 'warn', "Captured transport for ${correlationId} has no URI; skipping playback restore".toString())
     runtimeState.remove(ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY)
     runtimeState.remove('groupAnnouncementStream')
     ((List)plan.progress) << [correlationId: correlationId, phase: 'PLAYBACK_RESTORED', details: [restored: false]]
     return
   }
+  Map<String, String> firstCandidate = candidates[0]
   runtimeState.announcementPlaybackRestore = [correlationId: correlationId, snapshot: snapshot, attempt: 1,
+      candidates: candidates, candidateIndex: 0, restoredUri: firstCandidate.uri,
       intentSeq: currentTransportIntentSeq()]
-  planAnnouncementLog(plan, 'info', "Restoring pre-announcement transport for ${correlationId}: ${uri}".toString())
-  planSetAnnouncementRestoreUri(plan, uri, snapshot.currentUriMetaData?.toString(), correlationId)
+  planAnnouncementLog(plan, 'info', "Restoring pre-announcement transport for ${correlationId}: ${firstCandidate.uri}".toString())
+  planSetAnnouncementRestoreUri(plan, firstCandidate.uri, firstCandidate.metaData, correlationId)
 }
 
 /** Restore the prior group level if the reading still matches the announcement or has yet to catch up. */
@@ -3676,11 +4003,17 @@ void retryAnnouncementPlaybackUri(Map data = null) {
       return
     }
     Map snapshot = active.snapshot as Map
+    List<Map<String, String>> candidates = active.candidates instanceof List
+        ? (List<Map<String, String>>)active.candidates : []
+    Integer candidateIndex = active.candidateIndex instanceof Number
+        ? ((Number)active.candidateIndex).intValue() : 0
+    Map<String, String> candidate = (candidateIndex >= 0 && candidateIndex < candidates.size())
+        ? candidates[candidateIndex]
+        : [uri: snapshot.currentUri?.toString(), metaData: snapshot.currentUriMetaData?.toString() ?: '']
     if(isExternalPlaybackActive(snapshot.announcementUri?.toString(), snapshot)) {
       planCompleteAnnouncementRestore(plan, correlationId, false, 'external-playback')
     } else {
-      planSetAnnouncementRestoreUri(plan, snapshot.currentUri?.toString(),
-          snapshot.currentUriMetaData?.toString(), correlationId)
+      planSetAnnouncementRestoreUri(plan, candidate.uri, candidate.metaData, correlationId)
     }
   }
   executeAnnouncementPlan(plan)
@@ -3733,22 +4066,34 @@ void announcementPlaybackUriRestored(AsyncResponse response, Map data = null) {
         runIn(ANNOUNCEMENT_RESTORE_RETRY_DELAYS[attempt - 1], 'retryAnnouncementPlaybackUri',
             [overwrite: false, data: [correlationId: correlationId, attempt: active.attempt]])
       } else {
-        planFinishAnnouncementRestore(plan, correlationId, false, "set-uri-failed-${status}".toString())
+        List<Map<String, String>> candidates = active.candidates instanceof List
+            ? (List<Map<String, String>>)active.candidates : []
+        Integer nextIndex = (active.candidateIndex instanceof Number
+            ? ((Number)active.candidateIndex).intValue() : 0) + 1
+        if(nextIndex < candidates.size()) {
+          Map<String, String> nextCandidate = candidates[nextIndex]
+          active.candidateIndex = nextIndex
+          active.attempt = 1
+          active.restoredUri = nextCandidate.uri
+          planAnnouncementLog(plan, 'debug', "Playback restore URI attempt failed (HTTP ${status}) for ${correlationId}; trying fallback candidate ${nextCandidate.uri}".toString())
+          planSetAnnouncementRestoreUri(plan, nextCandidate.uri, nextCandidate.metaData, correlationId)
+        } else {
+          planFinishAnnouncementRestore(plan, correlationId, false, "set-uri-failed-${status}".toString())
+        }
       }
     } else {
       active.remove('status')
       active.uriRestored = true
-      planAdvanceAnnouncementRestore(plan, correlationId, active.snapshot as Map)
+      planAdvanceAnnouncementRestore(plan, correlationId, active.snapshot as Map, active)
     }
   }
   executeAnnouncementPlan(plan)
 }
 
-void planAdvanceAnnouncementRestore(Map plan, String correlationId, Map snapshot) {
-  String uri = snapshot.currentUri?.toString()
-  // Live radio can report a track number and position, but Sonos cannot seek it.
-  if(uri?.startsWith('x-rincon-mp3radio:') || uri?.startsWith('x-sonosapi-stream:') ||
-      uri?.startsWith('x-sonosapi-radio:')) {
+void planAdvanceAnnouncementRestore(Map plan, String correlationId, Map snapshot, Map active = null) {
+  String uri = active?.restoredUri?.toString() ?: snapshot.currentUri?.toString()
+  // Live radio, HLS streams, TV/HDMI, and Line-In cannot be seeked or restored with track/playmode.
+  if(isLiveOrInputAnnouncementSource(uri)) {
     planFinishAnnouncementRestore(plan, correlationId, true, null)
     return
   }
@@ -3756,12 +4101,14 @@ void planAdvanceAnnouncementRestore(Map plan, String correlationId, Map snapshot
   try { track = snapshot.track?.toString()?.toInteger() } catch(Exception ignored) { track = null }
   Long positionMillis = null
   try { positionMillis = snapshot.positionMillis?.toString()?.toLong() } catch(Exception ignored) { positionMillis = null }
-  if(track != null && track > 0) {
+  if(isQueueAnnouncementSource(uri) && track != null && track > 0) {
     planAnnouncementRestoreSeek(plan, correlationId, 'TRACK_NR', track.toString(), 'track')
   } else if(positionMillis != null && positionMillis > 0L) {
     planAnnouncementRestoreSeek(plan, correlationId, 'REL_TIME', formatSonosTime(positionMillis), 'position')
-  } else {
+  } else if(isQueueAnnouncementSource(uri)) {
     planAnnouncementRestorePlayMode(plan, correlationId)
+  } else {
+    planFinishAnnouncementRestore(plan, correlationId, true, null)
   }
 }
 
@@ -3784,20 +4131,28 @@ void announcementPlaybackSeekRestored(AsyncResponse response, Map data = null) {
       logDebug("Ignoring announcement restore callback correlation=${correlationId}, stage=${data?.stage}, callbackAttempt=${data?.attempt}, activeAttempt=${active?.attempt}, restoreActive=${active != null}")
       return
     }
+    Map snapshot = active.snapshot instanceof Map ? (Map)active.snapshot : [:]
+    String restoredUri = active.restoredUri?.toString() ?: snapshot.currentUri?.toString()
     if(response?.status != 200 || response.hasError()) {
       active.stepFailure = [stage: data?.stage, status: response?.status, reason: "${data?.stage}-restore-failed-${response?.status}".toString()]
       planAnnouncementLog(plan, 'warn', "Could not restore ${data?.stage} for announcement ${correlationId}: status=${response?.status}".toString())
-      planAnnouncementRestorePlayMode(plan, correlationId)
+      // The saved position belongs to the saved track, so it is not applied after a failed track seek.
+      if(isQueueAnnouncementSource(restoredUri)) {
+        planAnnouncementRestorePlayMode(plan, correlationId)
+      } else {
+        planFinishAnnouncementRestore(plan, correlationId, true, null)
+      }
     } else {
-      Map snapshot = active.snapshot instanceof Map ? (Map)active.snapshot : [:]
       Long positionMillis = null
       if(data?.stage == 'track') {
         try { positionMillis = snapshot.positionMillis?.toString()?.toLong() } catch(Exception ignored) { positionMillis = null }
       }
       if(positionMillis != null && positionMillis > 0L) {
         planAnnouncementRestoreSeek(plan, correlationId, 'REL_TIME', formatSonosTime(positionMillis), 'position')
-      } else {
+      } else if(isQueueAnnouncementSource(restoredUri)) {
         planAnnouncementRestorePlayMode(plan, correlationId)
+      } else {
+        planFinishAnnouncementRestore(plan, correlationId, true, null)
       }
     }
   }
@@ -3850,10 +4205,16 @@ void planFinishAnnouncementRestore(Map plan, String correlationId, Boolean succe
   Map active = getCurrentAnnouncementRestore(correlationId)
   if(active?.correlationId?.toString() != correlationId) { return }
   Map snapshot = active.snapshot instanceof Map ? (Map)active.snapshot : [:]
-  if(success && snapshot.transportState?.toString() in ['PLAYING', 'TRANSITIONING', 'PAUSED_PLAYBACK']) {
+  String restoredUri = active.restoredUri?.toString() ?: snapshot.currentUri?.toString()
+  String transportState = snapshot.transportState?.toString()
+  Boolean shouldResumeTransport = isHomeTheaterSource(restoredUri)
+      ? transportState in ['PLAYING', 'TRANSITIONING']
+      : transportState in ['PLAYING', 'TRANSITIONING', 'PAUSED_PLAYBACK']
+  // Someone who paused the announcement wants silence, so its source is reloaded but not started.
+  if(success && shouldResumeTransport && snapshot.pausedByUser != true) {
     String ip = getLocalUpnpHostForGroupOperation()
     if(ip) {
-      String action = snapshot.transportState?.toString() == 'PAUSED_PLAYBACK' ? 'Pause' : 'Play'
+      String action = transportState == 'PAUSED_PLAYBACK' ? 'Pause' : 'Play'
       Map params = getSoapActionParams(ip, AVTransport, action)
       planAnnouncementRestoreDispatch(plan, correlationId, 'transport', 'announcementPlaybackTransportRestored', params)
       return
@@ -3876,10 +4237,12 @@ void announcementPlaybackTransportRestored(AsyncResponse response, Map data = nu
     }
     Boolean success = response?.status == 200 && response.hasError() == false
     // A reloaded source is STOPPED at its restored position, and Sonos rejects Pause from STOPPED (HTTP 500).
-    // The paused outcome is already in place, so only a rejection of Play is a failed restore.
+    // Soundbar TV inputs can also reject Play with HTTP 500 once SetAVTransportURI has restored TV input.
     Map restoredSnapshot = active.snapshot instanceof Map ? (Map)active.snapshot : [:]
-    if(!success && response?.status == 500 && restoredSnapshot.transportState?.toString() == 'PAUSED_PLAYBACK') {
-      logDebug("Pause was rejected for ${correlationId}; the restored transport is already not playing")
+    String restoredUri = active.restoredUri?.toString() ?: restoredSnapshot.currentUri?.toString()
+    if(!success && response?.status == 500 &&
+        (restoredSnapshot.transportState?.toString() == 'PAUSED_PLAYBACK' || isHomeTheaterSource(restoredUri))) {
+      logDebug("Transport command was rejected for ${correlationId}; the restored transport is already in place")
       success = true
     }
     if(!success) { active.status = response?.status }
@@ -5938,13 +6301,17 @@ Map<String, String> buildAvtMatchKeys(Map<String, String> attrs, Map<String, Map
 Map<String, Object> buildTransportSnapshotDelta(Map<String, String> attrs, Map<String, Map<String, Object>> metadataByField) {
   Map<String, Object> delta = [:]
   if(attrs.containsKey('AVTransportURI')) { delta.currentUri = normalizeAvtUri(attrs['AVTransportURI']) ?: '' }
+  if(attrs.containsKey('EnqueuedTransportURI')) { delta.enqueuedUri = normalizeAvtUri(attrs['EnqueuedTransportURI']) ?: '' }
   if(attrs.containsKey('CurrentTrackURI')) { delta.trackUri = normalizeAvtUri(attrs['CurrentTrackURI']) ?: '' }
   if(attrs.containsKey('AVTransportURIMetaData')) {
     delta.currentUriMetaData = attrs['AVTransportURIMetaData']
     delta.currentUriClass = metadataByField['AVTransportURIMetaData']?.class?.toString() ?: ''
   }
-  [CurrentTrackMetaData: 'trackMetaData', CurrentTrack: 'track', CurrentPlayMode: 'playMode',
-    TransportState: 'transportState'].each { String source, String target ->
+  if(attrs.containsKey('EnqueuedTransportURIMetaData')) {
+    delta.enqueuedUriMetaData = attrs['EnqueuedTransportURIMetaData']
+  }
+  [CurrentTrackMetaData: 'trackMetaData', CurrentTrack: 'track', CurrentTrackDuration: 'trackDuration',
+    CurrentPlayMode: 'playMode', TransportState: 'transportState'].each { String source, String target ->
     if(attrs.containsKey(source)) { delta[target] = attrs[source] }
   }
   return delta
@@ -5975,10 +6342,13 @@ Map<String, Object> recordTransportPlaybackSnapshot(Map<String, Object> delta) {
     if(!delta.isEmpty()) {
       readAt = now()
       List<String> previous = positionIdentity(merged)
-      // A new transport URI without its own track URI must not keep the old source's track identity.
-      if(delta.containsKey('currentUri') && !delta.containsKey('trackUri') &&
-          delta.currentUri?.toString() != merged.currentUri?.toString()) {
-        merged.remove('trackUri')
+      // A new transport URI without its own track/enqueued URI must not keep the old source's identity.
+      if(delta.containsKey('currentUri') && delta.currentUri?.toString() != merged.currentUri?.toString()) {
+        if(!delta.containsKey('trackUri')) { merged.remove('trackUri') }
+        if(!delta.containsKey('enqueuedUri')) {
+          merged.remove('enqueuedUri')
+          merged.remove('enqueuedUriMetaData')
+        }
       }
       merged.putAll(delta)
       if(previous != positionIdentity(merged)) {
@@ -5993,6 +6363,15 @@ Map<String, Object> recordTransportPlaybackSnapshot(Map<String, Object> delta) {
       }
       merged.observedAt = now()
       runtimeState.lastTransportPlaybackSnapshot = merged
+      Long version = (runtimeState.transportSnapshotVersion instanceof Number
+          ? ((Number)runtimeState.transportSnapshotVersion).longValue() : 0L) + 1L
+      runtimeState.transportSnapshotVersion = version
+      Map fieldVersions = runtimeState.transportSnapshotFieldVersions instanceof Map
+          ? new LinkedHashMap((Map)runtimeState.transportSnapshotFieldVersions) : [:]
+      delta.keySet().each { Object fieldKey ->
+        if(fieldKey != null) { fieldVersions[fieldKey.toString()] = version }
+      }
+      runtimeState.transportSnapshotFieldVersions = fieldVersions
       wroteAt = now()
     }
   }
@@ -6073,6 +6452,15 @@ void handleGrcNotification(String xmlBody, Map observedStamp = null) {
   if(!args.isEmpty()) { sendParentAppRequest('groupRendering', args, observedStamp) }
 }
 
+@CompileStatic
+private static String mapTransportStateToPlaybackState(String stateValue) {
+  if(stateValue == 'PLAYING') { return 'PLAYBACK_STATE_PLAYING' }
+  if(stateValue == 'PAUSED_PLAYBACK') { return 'PLAYBACK_STATE_PAUSED' }
+  if(stateValue in ['STOPPED', 'NO_MEDIA_PRESENT']) { return 'PLAYBACK_STATE_IDLE' }
+  if(stateValue == 'TRANSITIONING') { return 'PLAYBACK_STATE_BUFFERING' }
+  return null
+}
+
 void handleAvtNotification(String xmlBody, Map observedStamp = null) {
   // The sequence is stamped where the notification is first observed. Parsing and favorite matching take
   // different amounts of time per notification, so stamping at publication could give an older
@@ -6081,6 +6469,7 @@ void handleAvtNotification(String xmlBody, Map observedStamp = null) {
   Map<String, Object> avt = parseAvt(xmlBody)
   if(avt == null) { return }
   Long seq = stamp.sequence as Long
+  Boolean enqueuedAnnouncementAvt = false
   synchronized(runtimeState) {
     if(seq <= ((runtimeState.avtFloor ?: -1L) as Long)) { return }
     Long latest = (runtimeState.latestAvt ?: -1L) as Long
@@ -6092,6 +6481,8 @@ void handleAvtNotification(String xmlBody, Map observedStamp = null) {
       runtimeState.remove('latestMatchSeq')
       runtimeState.remove('avtFieldMarks')
       runtimeState.remove('lastTransportPlaybackSnapshot')
+      runtimeState.remove('transportSnapshotFieldVersions')
+      runtimeState.remove('pendingAnnouncementAvtEvents')
       runtimeState.remove(AVT_SENT_RUNTIME_KEY)
       runtimeState.remove(TRANSPORT_STATUS_SNAPSHOT_KEY)
       runtimeState.remove('observedModes')
@@ -6105,21 +6496,53 @@ void handleAvtNotification(String xmlBody, Map observedStamp = null) {
       Map delta = orderedAvtFields('transport', (Map)avt.transport, seq)
       if(!delta.isEmpty()) {
         Map snapshot = recordTransportPlaybackSnapshot(delta)
+        String observedTrackDuration = delta.trackDuration?.toString()
         if(delta.keySet().any { Object key -> key in ['currentUri', 'trackUri', 'currentUriClass'] }) {
           observeUpnpPlaybackSource(snapshot)
         }
         if(delta.playMode) { observePlayMode(delta.playMode.toString()) }
-        String stateValue = delta.transportState?.toString()
-        String playbackState = stateValue == 'PLAYING' ? 'PLAYBACK_STATE_PLAYING' :
-            (stateValue == 'PAUSED_PLAYBACK' ? 'PLAYBACK_STATE_PAUSED' :
-            (stateValue in ['STOPPED', 'NO_MEDIA_PRESENT'] ? 'PLAYBACK_STATE_IDLE' :
-            (stateValue == 'TRANSITIONING' ? 'PLAYBACK_STATE_BUFFERING' : null)))
-        if(playbackState) { observeTransportPlaybackStatus([playbackState: playbackState, sequence: seq]) }
+        String playbackState = mapTransportStateToPlaybackState(delta.transportState?.toString())
+        if(playbackState) {
+          observeTransportPlaybackStatus([playbackState: playbackState, sequence: seq])
+        }
         if(playbackState || delta.keySet().any { Object key -> key in ['currentUri', 'trackUri', 'track'] }) {
           scheduleTrackPositionQuery()
         }
+        Map marks = runtimeState.avtFieldMarks instanceof Map ? (Map)runtimeState.avtFieldMarks : [:]
+        Long stateSeq = marks['transport:transportState'] instanceof Number ? ((Number)marks['transport:transportState']).longValue() : -1L
+        Long curUriSeq = marks['transport:currentUri'] instanceof Number ? ((Number)marks['transport:currentUri']).longValue() : -1L
+        Long trkUriSeq = marks['transport:trackUri'] instanceof Number ? ((Number)marks['transport:trackUri']).longValue() : -1L
+        Long durationSeq = marks['transport:trackDuration'] instanceof Number ? ((Number)marks['transport:trackDuration']).longValue() : -1L
+        String groupOwnerId = runtimeState.groupAnnouncementStream instanceof Map
+            ? ((Map)runtimeState.groupAnnouncementStream).correlationId?.toString() : null
+        String directOwnerId = runtimeState.directStreamTtsRestore instanceof Map
+            ? ((Map)runtimeState.directStreamTtsRestore).correlationId?.toString() : null
+        Map observedAvtEvent = [
+          seq: seq,
+          snapshot: new LinkedHashMap(snapshot),
+          playbackState: playbackState,
+          trackDuration: observedTrackDuration,
+          stateSeq: stateSeq,
+          uriSeq: Math.max(curUriSeq, trkUriSeq),
+          durationSeq: durationSeq,
+          groupOwnerId: groupOwnerId,
+          directOwnerId: directOwnerId
+        ]
+        if(groupOwnerId != null || directOwnerId != null) {
+          List<Map> pendingEvents = runtimeState.pendingAnnouncementAvtEvents instanceof List
+              ? new ArrayList<Map>((List<Map>)runtimeState.pendingAnnouncementAvtEvents) : []
+          pendingEvents.add(observedAvtEvent)
+          if(pendingEvents.size() > 32) {
+            pendingEvents = new ArrayList<Map>(pendingEvents.subList(pendingEvents.size() - 32, pendingEvents.size()))
+          }
+          runtimeState.pendingAnnouncementAvtEvents = pendingEvents
+          enqueuedAnnouncementAvt = true
+        }
       }
     }
+  }
+  if(avt.kind != 'follower' && enqueuedAnnouncementAvt) {
+    observeAnnouncementStreamAvt()
   }
   Map<String, String> alarmRunning = avt.alarmRunning instanceof Map ? (Map<String, String>)avt.alarmRunning : [:]
   if(!alarmRunning.isEmpty()) {
@@ -10471,22 +10894,28 @@ Integer getAnnouncementVolume(BigDecimal requestedVolume, Boolean useGroupVolume
 
 @CompileStatic
 void playerLoadAudioClipHighPriority(String uri = null, BigDecimal volume = null, String correlationId = null,
-    Integer duration = 0, Boolean chimeBeforeTTS = false) {
-  if(deferCommandToParentDuringGroupOperation('loadHighPriorityAudioClip', [uri, volume, correlationId, duration])) { return }
+    Integer duration = 0, Boolean chimeBeforeTTS = false, Boolean applyTtsBoost = false) {
+  if(deferCommandToParentDuringGroupOperation('loadHighPriorityAudioClip',
+      [uri, volume, correlationId, duration, chimeBeforeTTS == true, applyTtsBoost == true])) { return }
   if(!uri || getIsMuted()) { return }
+  Boolean isTts = applyTtsBoost == true
   sendParentAppRequest('enqueueAudioClip', [uri: uri, volume: volume, duration: duration ?: 0,
     correlationId: correlationId ?: UUID.randomUUID().toString(), priority: 'HIGH',
-    chimeBeforeTTS: chimeBeforeTTS == true, origin: 'player-high-priority-tts'])
+    chimeBeforeTTS: isTts && chimeBeforeTTS == true, applyTtsBoost: isTts, isTts: isTts,
+    origin: isTts ? 'player-high-priority-tts' : 'player-high-priority-track'])
 }
 
 @CompileStatic
 void playerLoadAudioClip(String uri = null, BigDecimal volume = null, Integer duration = 0, String correlationId = null,
-    Boolean chimeBeforeTTS = false) {
-  if(deferCommandToParentDuringGroupOperation('loadAudioClip', [uri, volume, duration, correlationId])) { return }
+    Boolean chimeBeforeTTS = false, Boolean applyTtsBoost = false) {
+  if(deferCommandToParentDuringGroupOperation('loadAudioClip',
+      [uri, volume, duration, correlationId, chimeBeforeTTS == true, applyTtsBoost == true])) { return }
   if(!uri || getIsMuted()) { return }
+  Boolean isTts = applyTtsBoost == true
   sendParentAppRequest('enqueueAudioClip', [uri: uri, volume: volume, duration: duration ?: 0,
     correlationId: correlationId ?: UUID.randomUUID().toString(), priority: 'REGULAR',
-    chimeBeforeTTS: chimeBeforeTTS == true, origin: 'player-tts'])
+    chimeBeforeTTS: isTts && chimeBeforeTTS == true, applyTtsBoost: isTts, isTts: isTts,
+    origin: isTts ? 'player-tts' : 'player-track'])
 }
 
 void playerGetGroupsFull() {
@@ -10906,35 +11335,46 @@ void componentPlayTextWithRestoreLocal(String text, BigDecimal volume = null, St
   playAnnouncementStream(streamUrl, duration, volume)
 }
 
-void playAnnouncementStream(String streamUrl, Integer duration, BigDecimal volume) {
-  if(routeGroupedPlaybackCommandToCoordinator('playAnnouncementStream', [streamUrl, duration, volume])) { return }
-  componentPlayStreamWithRestoreLocal(streamUrl, duration, getAnnouncementVolume(volume, true) as BigDecimal)
+void playAnnouncementStream(String streamUrl, Integer duration, BigDecimal volume, Boolean applyTtsBoost = true) {
+  if(routeGroupedPlaybackCommandToCoordinator('playAnnouncementStream', [streamUrl, duration, volume, applyTtsBoost])) { return }
+  BigDecimal resolvedVolume = applyTtsBoost ? (getAnnouncementVolume(volume, true) as BigDecimal) : volume
+  componentPlayStreamWithRestoreLocal(streamUrl, duration, resolvedVolume)
+}
+
+/** Stream a high priority track. It plays even when the current source cannot be captured for a restore. */
+void componentPlayHighPriorityTrackLocal(String uri, BigDecimal volume = null) {
+  componentPlayStreamWithRestoreLocal(uri, 0, volume, null, [mustPlay: true])
 }
 
 void componentPlayStreamWithRestoreLocal(String streamUrl, Integer duration, BigDecimal volume = null, String retry = null, Map pending = null) {
   if(!streamUrl) { logWarn('TTS did not return a stream URI'); return }
+  Boolean mustPlay = pending?.mustPlay == true
   String correlationId = UUID.randomUUID().toString()
   Integer previousGroupVolume = getGroupVolumeState()
   if(previousGroupVolume == null) { previousGroupVolume = getPlayerVolume() }
   volume = resolveExplicitVolumeSentinel(volume)
   Integer announcementVolume = volume as Integer
   Boolean deferred = false
+  String snapshotCaptureToken = null
   Long startSeq = null
   String abortReason = null
+  Boolean inheritedVolume = false
   synchronized(announcementLock()) {
     Map existingSnapshot = runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] instanceof Map
         ? (Map)runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] : null
     Map previousDirect = runtimeState.directStreamTtsRestore instanceof Map
         ? (Map)runtimeState.directStreamTtsRestore : null
     Boolean reusedExistingSnapshot = existingSnapshot != null && previousDirect != null
-    Map snapshot = reusedExistingSnapshot
-        ? new LinkedHashMap(existingSnapshot)
-        : getLastTransportPlaybackSnapshot()
     synchronized(runtimeState) {
-      if(retry && !runtimeState.remove('pendingAnnouncement', retry)) { return }
-      Boolean positionReady = pending?.positionReady == true
-      if(retry && pending?.intentGuid?.toString() &&
-          runtimeState.streamTransportIntentGuid?.toString() != pending.intentGuid.toString()) {
+      if(!consumePendingAnnouncementRetry(retry, pending)) { return }
+      Map snapshot = reusedExistingSnapshot
+          ? new LinkedHashMap(existingSnapshot)
+          : getLastTransportPlaybackSnapshot()
+      Map activePending = retry && runtimeState.pendingAnnouncementRequest instanceof Map
+          ? (Map)runtimeState.pendingAnnouncementRequest : pending
+      Boolean positionReady = activePending?.positionReady == true
+      if(retry && activePending?.intentGuid?.toString() &&
+          runtimeState.streamTransportIntentGuid?.toString() != activePending.intentGuid.toString()) {
         runtimeState.remove('pendingAnnouncementRequest')
         abortReason = 'superseded-by-newer-transport-intent'
       } else if(isGroupedAndNotCoordinator()) {
@@ -10944,23 +11384,23 @@ void componentPlayStreamWithRestoreLocal(String streamUrl, Integer duration, Big
         runtimeState.remove('pendingAnnouncementRequest')
         abortReason = 'no-usable-transport-snapshot'
       } else if(snapshot == null) {
-        reserveDeferredAnnouncement([uri: streamUrl, duration: duration, volume: volume])
+        snapshotCaptureToken = reserveDeferredAnnouncement([uri: streamUrl, duration: duration, volume: volume, mustPlay: mustPlay])
         deferred = true
       } else if(!announcementSnapshotUsable(snapshot)) {
         if(retry) {
           runtimeState.remove('pendingAnnouncementRequest')
           abortReason = 'no-usable-transport-snapshot'
         } else {
-          reserveDeferredAnnouncement([uri: streamUrl, duration: duration, volume: volume])
+          snapshotCaptureToken = reserveDeferredAnnouncement([uri: streamUrl, duration: duration, volume: volume, mustPlay: mustPlay])
           deferred = true
         }
       } else if(!reusedExistingSnapshot && needsPositionCapture(snapshot) && !positionReady) {
-        Integer attempts = (pending?.positionAttempts ?: 0) as Integer
+        Integer attempts = (activePending?.positionAttempts ?: 0) as Integer
         if(retry && attempts >= ANNOUNCEMENT_POSITION_MAX_ATTEMPTS) {
           runtimeState.remove('pendingAnnouncementRequest')
           abortReason = 'position-capture-failed'
         } else {
-          String token = retry ?: reserveDeferredAnnouncement([uri: streamUrl, duration: duration, volume: volume], false)
+          String token = retry ?: reserveDeferredAnnouncement([uri: streamUrl, duration: duration, volume: volume, mustPlay: mustPlay], false)
           armAnnouncementPositionCapture(token, snapshot)
           deferred = true
         }
@@ -10968,6 +11408,10 @@ void componentPlayStreamWithRestoreLocal(String streamUrl, Integer duration, Big
       if(!deferred && abortReason == null) {
         if(reusedExistingSnapshot && existingSnapshot.previousGroupVolume != null) {
           previousGroupVolume = existingSnapshot.previousGroupVolume as Integer
+        }
+        if(reusedExistingSnapshot && announcementVolume == null && existingSnapshot.announcementVolume != null) {
+          announcementVolume = existingSnapshot.announcementVolume as Integer
+          inheritedVolume = true
         }
         runtimeState.remove('announcementPlaybackRestore')
         runtimeState.remove('pendingAnnouncementRequest')
@@ -10979,26 +11423,35 @@ void componentPlayStreamWithRestoreLocal(String streamUrl, Integer duration, Big
         snapshot.playModeSequence = currentPlayModeSequence()
         startSeq = currentTransportIntentSeq()
         Long startExternalSeq = currentExternalTransportIntentSeq()
+        Long startAvtSeq = stampParentPayload([:]).sequence as Long
         snapshot.startExternalIntentSeq = startExternalSeq
         runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] = snapshot
         runtimeState.directStreamTtsRestore = [correlationId: correlationId, streamUri: streamUrl,
-          duration: duration, previousGroupVolume: previousGroupVolume,
-          announcementVolume: announcementVolume, startExternalIntentSeq: startExternalSeq]
+          duration: duration ?: 0, activeObserved: false, previousGroupVolume: previousGroupVolume,
+          announcementVolume: announcementVolume, startExternalIntentSeq: startExternalSeq,
+          startAvtSeq: startAvtSeq, fallbackGeneration: 1]
       }
     }
   }
   if(abortReason != null) {
+    if(mustPlay && abortReason in ['no-usable-transport-snapshot', 'position-capture-failed']) {
+      logWarn("Playing high priority track without restoring the current source: ${abortReason}")
+      componentLoadStreamUrlLocal(streamUrl, volume, true)
+      return
+    }
     logWarn("Skipping direct stream TTS: ${abortReason}")
     return
   }
+  if(snapshotCaptureToken != null) { dispatchAnnouncementSnapshotCapture(snapshotCaptureToken) }
   if(deferred) { return }
   if(currentTransportIntentSeq() != startSeq) {
-    abortSupersededAnnouncementStart(correlationId, false, false, previousGroupVolume, announcementVolume)
+    abortSupersededAnnouncementStart(correlationId, false, false, previousGroupVolume, announcementVolume, inheritedVolume)
     return
   }
-  if(volume != null) { componentSetGroupLevelLocal(volume) }
+  Boolean volumeWritten = (volume != null)
+  if(volumeWritten) { componentSetGroupLevelLocal(volume) }
   if(!setAVTransportURIAndPlay(streamUrl, null, [directTtsCorrelationId: correlationId], startSeq)) {
-    abortSupersededAnnouncementStart(correlationId, false, volume != null, previousGroupVolume, announcementVolume)
+    abortSupersededAnnouncementStart(correlationId, false, volumeWritten, previousGroupVolume, announcementVolume, inheritedVolume)
     return
   }
   // Every start schedules its own timer (overwrite: false) carrying its correlation ID. A start that paused
@@ -11010,8 +11463,220 @@ void componentPlayStreamWithRestoreLocal(String streamUrl, Integer duration, Big
         ((Map)runtimeState.directStreamTtsRestore).correlationId?.toString() == correlationId
   }
   if(owner) {
-    runIn(Math.max(duration + 2, 5), 'restoreDirectStreamTts', [overwrite: false,
-      data: [correlationId: correlationId]])
+    Integer resolvedDuration = duration instanceof Number ? ((Number)duration).intValue() : 0
+    Integer fallbackSeconds = resolvedDuration > 0
+        ? Math.max(resolvedDuration + 10, 15)
+        : DIRECT_STREAM_UNKNOWN_DURATION_TIMEOUT_SECONDS
+    runIn(fallbackSeconds, 'restoreDirectStreamTts', [overwrite: false,
+      data: [correlationId: correlationId, fallbackGeneration: 1]])
+  }
+}
+
+private static Boolean snapshotMatchesAnnouncementUri(Map snapshot, String announcementUri) {
+  if(!announcementUri || !(snapshot instanceof Map)) { return false }
+  return snapshot.currentUri?.toString() == announcementUri || snapshot.trackUri?.toString() == announcementUri
+}
+
+/** Under announcementLock(): remember on the saved source that the announcement ended by a pause. */
+private static void markAnnouncementPaused(Map original, String playbackState) {
+  if(original != null && playbackState == 'PLAYBACK_STATE_PAUSED') { original.pausedByUser = true }
+}
+
+void observeAnnouncementStreamAvt(Map event = null) {
+  Map plan = newAnnouncementPlan()
+  List<String> triggerDirectRestoreIds = []
+  Map rescheduleDirectFallback = null
+  synchronized(announcementLock()) {
+    List<Map> drained = []
+    Map latestSnapshot = null
+    synchronized(runtimeState) {
+      Object rawPending = runtimeState.remove('pendingAnnouncementAvtEvents')
+      if(rawPending instanceof List) { drained.addAll((List<Map>)rawPending) }
+      if(runtimeState.lastTransportPlaybackSnapshot instanceof Map) {
+        latestSnapshot = new LinkedHashMap((Map)runtimeState.lastTransportPlaybackSnapshot)
+      }
+    }
+    if(event instanceof Map && !drained.any { Map e -> e.is(event) || (e.seq != null && e.seq == event.seq) }) {
+      drained.add(event)
+    }
+    drained.sort { Map a, Map b ->
+      Long seqA = a?.seq instanceof Number ? ((Number)a.seq).longValue() : Long.MAX_VALUE
+      Long seqB = b?.seq instanceof Number ? ((Number)b.seq).longValue() : Long.MAX_VALUE
+      return seqA <=> seqB
+    }
+    LinkedHashSet<Long> consumedSeqs = runtimeState.consumedAnnouncementAvtSeqs instanceof Set
+        ? new LinkedHashSet<Long>((Collection<Long>)runtimeState.consumedAnnouncementAvtSeqs) : new LinkedHashSet<Long>()
+    drained.each { Map obs ->
+      Map effectiveSnapshot = obs.snapshot instanceof Map ? (Map)obs.snapshot : latestSnapshot
+      Long obsSeq = obs.seq instanceof Number ? ((Number)obs.seq).longValue() : null
+      if(obsSeq != null) {
+        if(consumedSeqs.contains(obsSeq)) { return }
+        consumedSeqs.add(obsSeq)
+        if(consumedSeqs.size() > 64) {
+          List<Long> kept = new ArrayList<Long>(consumedSeqs)
+          consumedSeqs = new LinkedHashSet<Long>(kept.subList(kept.size() - 64, kept.size()))
+        }
+        runtimeState.consumedAnnouncementAvtSeqs = consumedSeqs
+      }
+      Long stateSeq = obs.stateSeq instanceof Number ? ((Number)obs.stateSeq).longValue() : (obs.playbackState != null ? obsSeq : -1L)
+      Long durationSeq = obs.durationSeq instanceof Number ? ((Number)obs.durationSeq).longValue() : (obs.trackDuration != null ? obsSeq : -1L)
+      Map storedOriginal = runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] instanceof Map
+          ? (Map)runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] : null
+
+      Map announcement = runtimeState.groupAnnouncementStream instanceof Map
+          ? (Map)runtimeState.groupAnnouncementStream : null
+      if(announcement != null) {
+        String correlationId = announcement.correlationId?.toString()
+        String ownedUri = announcement.uri?.toString()
+        Long startSeq = announcement.startAvtSeq instanceof Number ? ((Number)announcement.startAvtSeq).longValue() : -1L
+        Boolean ownedByEvent = (obsSeq == null || startSeq < 0L || obsSeq > startSeq) &&
+            (obs.groupOwnerId == null || obs.groupOwnerId.toString() == correlationId)
+        if(ownedByEvent) {
+          Map original = storedOriginal?.correlationId?.toString() == correlationId ? storedOriginal : null
+          String effectivePlaybackState = obs.playbackState?.toString() ?:
+              ((stateSeq != null && stateSeq > startSeq) ? mapTransportStateToPlaybackState(effectiveSnapshot?.transportState?.toString()) : null)
+          Long effectiveStateSeq = (obs.playbackState != null && obsSeq != null) ? obsSeq : (stateSeq != null ? stateSeq : -1L)
+          Boolean matches = snapshotMatchesAnnouncementUri(effectiveSnapshot, ownedUri)
+          if(announcement.activeObserved == true && isExternalPlaybackActive(ownedUri, original, effectiveSnapshot)) {
+            String replacement = effectiveSnapshot?.trackUri?.toString() ?: effectiveSnapshot?.currentUri?.toString()
+            runtimeState.remove('groupAnnouncementStream')
+            if(storedOriginal?.correlationId?.toString() == correlationId) {
+              runtimeState.remove(ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY)
+            }
+            ((List)plan.progress) << [correlationId: correlationId, phase: 'INTERRUPTED', details: [
+              externalPlayback: true,
+              replacementUri: replacement,
+              playbackState: effectivePlaybackState,
+              sourceUri: device.currentValue('audioSource')?.toString()
+            ]]
+          } else if(matches && effectivePlaybackState in ['PLAYBACK_STATE_PLAYING', 'PLAYBACK_STATE_BUFFERING']) {
+            if(announcement.activeObserved != true) {
+              announcement.activeObserved = true
+              announcement.phase = 'ACTIVE'
+              ((List)plan.progress) << [correlationId: correlationId, phase: 'ACTIVE', details: null]
+            }
+            Long pendingSeq = announcement.pendingTerminalSeq instanceof Number
+                ? ((Number)announcement.pendingTerminalSeq).longValue() : null
+            if(pendingSeq != null && pendingSeq > effectiveStateSeq) {
+              String terminalState = announcement.pendingTerminalState?.toString() ?: 'PLAYBACK_STATE_IDLE'
+              markAnnouncementPaused(original, terminalState)
+              announcement.phase = 'DONE'
+              runtimeState.remove('groupAnnouncementStream')
+              ((List)plan.progress) << [correlationId: correlationId, phase: 'DONE', details: [
+                playbackState: terminalState,
+                termination: terminalState == 'PLAYBACK_STATE_PAUSED' ? 'paused' : 'idle'
+              ]]
+            } else {
+              announcement.remove('pendingTerminalSeq')
+              announcement.remove('pendingTerminalState')
+            }
+          } else if(announcement.activeObserved == true &&
+              effectivePlaybackState in ['PLAYBACK_STATE_IDLE', 'PLAYBACK_STATE_PAUSED']) {
+            markAnnouncementPaused(original, effectivePlaybackState)
+            announcement.phase = 'DONE'
+            runtimeState.remove('groupAnnouncementStream')
+            ((List)plan.progress) << [correlationId: correlationId, phase: 'DONE', details: [
+              playbackState: effectivePlaybackState,
+              termination: effectivePlaybackState == 'PLAYBACK_STATE_PAUSED' ? 'paused' : 'idle'
+            ]]
+          } else if(announcement.activeObserved != true && matches &&
+              obs.playbackState in ['PLAYBACK_STATE_IDLE', 'PLAYBACK_STATE_PAUSED']) {
+            Long prevPending = announcement.pendingTerminalSeq instanceof Number
+                ? ((Number)announcement.pendingTerminalSeq).longValue() : -1L
+            if(effectiveStateSeq > prevPending) {
+              announcement.pendingTerminalSeq = effectiveStateSeq
+              announcement.pendingTerminalState = obs.playbackState.toString()
+            }
+          }
+        }
+      }
+
+      storedOriginal = runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] instanceof Map
+          ? (Map)runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] : null
+      Map direct = runtimeState.directStreamTtsRestore instanceof Map
+          ? (Map)runtimeState.directStreamTtsRestore : null
+      if(direct != null) {
+        String directId = direct.correlationId?.toString()
+        String directUri = direct.streamUri?.toString()
+        Long startSeq = direct.startAvtSeq instanceof Number ? ((Number)direct.startAvtSeq).longValue() : -1L
+        Boolean ownedByEvent = (obsSeq == null || startSeq < 0L || obsSeq > startSeq) &&
+            (obs.directOwnerId == null || obs.directOwnerId.toString() == directId)
+        if(ownedByEvent) {
+          Map original = storedOriginal?.correlationId?.toString() == directId ? storedOriginal : null
+          String effectivePlaybackState = obs.playbackState?.toString() ?:
+              ((stateSeq != null && stateSeq > startSeq) ? mapTransportStateToPlaybackState(effectiveSnapshot?.transportState?.toString()) : null)
+          Long effectiveStateSeq = (obs.playbackState != null && obsSeq != null) ? obsSeq : (stateSeq != null ? stateSeq : -1L)
+          String effectiveTrackDuration = obs.trackDuration?.toString() ?:
+              ((durationSeq != null && durationSeq > startSeq) ? effectiveSnapshot?.trackDuration?.toString() : null)
+          Boolean matchesDirect = snapshotMatchesAnnouncementUri(effectiveSnapshot, directUri)
+          if(direct.activeObserved == true && isExternalPlaybackActive(directUri, original, effectiveSnapshot)) {
+            runtimeState.remove('directStreamTtsRestore')
+            if(storedOriginal?.correlationId?.toString() == directId) {
+              runtimeState.remove(ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY)
+            }
+          } else if(matchesDirect && effectivePlaybackState in ['PLAYBACK_STATE_PLAYING', 'PLAYBACK_STATE_BUFFERING']) {
+            direct.activeObserved = true
+            Integer existingDuration = direct.duration instanceof Number ? ((Number)direct.duration).intValue() : 0
+            if(existingDuration <= 0 && effectiveTrackDuration) {
+              Integer parsedSeconds = parseSonosDurationSeconds(effectiveTrackDuration)
+              if(parsedSeconds != null && parsedSeconds > 0) {
+                direct.duration = parsedSeconds
+                Integer nextGeneration = (direct.fallbackGeneration instanceof Number
+                    ? ((Number)direct.fallbackGeneration).intValue() : 1) + 1
+                direct.fallbackGeneration = nextGeneration
+                rescheduleDirectFallback = [correlationId: directId, fallbackGeneration: nextGeneration,
+                    seconds: Math.max(parsedSeconds + 10, 15)]
+              }
+            }
+            Long pendingSeq = direct.pendingTerminalSeq instanceof Number
+                ? ((Number)direct.pendingTerminalSeq).longValue() : null
+            if(pendingSeq != null && pendingSeq > effectiveStateSeq) {
+              markAnnouncementPaused(original, direct.pendingTerminalState?.toString())
+              direct.remove('pendingTerminalSeq')
+              direct.remove('pendingTerminalState')
+              if(!(directId in triggerDirectRestoreIds)) { triggerDirectRestoreIds << directId }
+            } else {
+              direct.remove('pendingTerminalSeq')
+              direct.remove('pendingTerminalState')
+            }
+          } else if(direct.activeObserved == true &&
+              effectivePlaybackState in ['PLAYBACK_STATE_IDLE', 'PLAYBACK_STATE_PAUSED']) {
+            markAnnouncementPaused(original, effectivePlaybackState)
+            if(!(directId in triggerDirectRestoreIds)) { triggerDirectRestoreIds << directId }
+          } else if(direct.activeObserved == true && matchesDirect && effectiveTrackDuration) {
+            Integer existingDuration = direct.duration instanceof Number ? ((Number)direct.duration).intValue() : 0
+            if(existingDuration <= 0) {
+              Integer parsedSeconds = parseSonosDurationSeconds(effectiveTrackDuration)
+              if(parsedSeconds != null && parsedSeconds > 0) {
+                direct.duration = parsedSeconds
+                Integer nextGeneration = (direct.fallbackGeneration instanceof Number
+                    ? ((Number)direct.fallbackGeneration).intValue() : 1) + 1
+                direct.fallbackGeneration = nextGeneration
+                rescheduleDirectFallback = [correlationId: directId, fallbackGeneration: nextGeneration,
+                    seconds: Math.max(parsedSeconds + 10, 15)]
+              }
+            }
+          } else if(direct.activeObserved != true && matchesDirect &&
+              obs.playbackState in ['PLAYBACK_STATE_IDLE', 'PLAYBACK_STATE_PAUSED']) {
+            Long prevPending = direct.pendingTerminalSeq instanceof Number
+                ? ((Number)direct.pendingTerminalSeq).longValue() : -1L
+            if(effectiveStateSeq > prevPending) {
+              direct.pendingTerminalSeq = effectiveStateSeq
+              direct.pendingTerminalState = obs.playbackState.toString()
+            }
+          }
+        }
+      }
+    }
+  }
+  executeAnnouncementPlan(plan)
+  if(rescheduleDirectFallback != null && !(rescheduleDirectFallback.correlationId in triggerDirectRestoreIds)) {
+    runIn(rescheduleDirectFallback.seconds as Integer, 'restoreDirectStreamTts',
+        [overwrite: false, data: [correlationId: rescheduleDirectFallback.correlationId,
+            fallbackGeneration: rescheduleDirectFallback.fallbackGeneration]])
+  }
+  triggerDirectRestoreIds.each { String id ->
+    restoreDirectStreamTts([correlationId: id])
   }
 }
 
@@ -11025,11 +11690,25 @@ void restoreDirectStreamTts(Map data = null) {
     Map active = runtimeState.directStreamTtsRestore instanceof Map
         ? (Map)runtimeState.directStreamTtsRestore : null
     if(!correlationId || active?.correlationId?.toString() != correlationId) { return }
+    Integer expectedGen = data?.fallbackGeneration instanceof Number ? ((Number)data.fallbackGeneration).intValue() : null
+    Integer currentGen = active.fallbackGeneration instanceof Number ? ((Number)active.fallbackGeneration).intValue() : null
+    if(expectedGen != null && currentGen != null && expectedGen != currentGen) {
+      logDebug("Ignoring obsolete direct stream restore timer ${correlationId} (generation=${expectedGen}, current=${currentGen})")
+      return
+    }
     Map snapshot = runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] instanceof Map
         ? (Map)runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY] : null
     Map original = snapshot?.correlationId?.toString() == correlationId ? snapshot : null
     Boolean otherSourcePlaying = isExternalPlaybackActive(active.streamUri?.toString(), original)
     Boolean supersededByIntent = !otherSourcePlaying && isAnnouncementSupersededByExternalIntent(original ?: active)
+    Boolean unknownDuration = !(active.duration instanceof Number) || ((Number)active.duration).intValue() <= 0
+    Map transport = getLastTransportPlaybackSnapshot()
+    if(expectedGen != null && unknownDuration && !otherSourcePlaying && !supersededByIntent &&
+        transport?.transportState == 'PLAYING' && snapshotMatchesAnnouncementUri(transport, active.streamUri?.toString())) {
+      logDebug("Direct stream ${correlationId} has no known duration and is still playing; checking again later")
+      runIn(DIRECT_STREAM_UNKNOWN_DURATION_TIMEOUT_SECONDS, 'restoreDirectStreamTts', [overwrite: false, data: data])
+      return
+    }
     runtimeState.remove('directStreamTtsRestore')
     if(otherSourcePlaying) {
       tookOver = true
@@ -11119,7 +11798,8 @@ private Boolean isExternalTakeoverDuringRestore(Map active, Map snapshot) {
   String currentUri = current?.currentUri?.toString()
   if(!currentUri || currentUri.startsWith('x-rincon:RINCON_')) { return false }
   String originalUri = snapshot?.currentUri?.toString()
-  return currentUri != originalUri && currentUri != announcementUri
+  String restoredUri = active?.restoredUri?.toString()
+  return currentUri != originalUri && currentUri != restoredUri && currentUri != announcementUri
 }
 
 private void stashCancelledGroupAnnouncement(Map cancelled) {
@@ -11199,8 +11879,8 @@ Boolean setAVTransportURIAndPlay(String currentURI, String currentURIMetaData = 
 }
 
 /** Undo an announcement start that a newer transport command pre-empted before anything was loaded. */
-private void abortSupersededAnnouncementStart(String correlationId, Boolean group, Boolean volumeChanged,
-    Integer previousVolume, Integer announcementVolume) {
+private void abortSupersededAnnouncementStart(String correlationId, Boolean group, Boolean volumeWrittenByThisStart,
+    Integer previousVolume, Integer announcementVolume, Boolean restoreInheritedVolume = false) {
   synchronized(announcementLock()) {
     if(runtimeState[ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY]?.correlationId?.toString() == correlationId) {
       runtimeState.remove(ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY)
@@ -11214,7 +11894,11 @@ private void abortSupersededAnnouncementStart(String correlationId, Boolean grou
     }
   }
   logWarn("Skipping announcement ${correlationId}: superseded-by-newer-transport-intent")
-  if(volumeChanged) { restoreTemporaryAnnouncementVolume(correlationId, previousVolume, announcementVolume, true) }
+  if(volumeWrittenByThisStart) {
+    restoreTemporaryAnnouncementVolume(correlationId, previousVolume, announcementVolume, true)
+  } else if(restoreInheritedVolume && announcementVolume != null) {
+    restoreTemporaryAnnouncementVolume(correlationId, previousVolume, announcementVolume, false)
+  }
   if(group) { publishGroupAnnouncementProgress(correlationId, 'FAILED') }
 }
 

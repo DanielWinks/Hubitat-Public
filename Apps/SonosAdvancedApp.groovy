@@ -373,14 +373,54 @@ preferences {
 @Field static final String GROUP_ANNOUNCEMENT_SUBMISSIONS_KEY = 'groupAnnouncementSubmissions'
 @Field static final Integer GROUP_ANNOUNCEMENT_GAP_SECONDS = 60
 @Field static final Long GROUP_ANNOUNCEMENT_APP_LOADED_AT = Instant.now().toEpochMilli()
+@Field static final List<String> ANNOUNCEMENT_MODE_VALUES = [
+  'automatic', 'alwaysNonInterrupting', 'alwaysCoordinatorStream'
+].asImmutable()
+@Field static final List<Map<String, String>> ANNOUNCEMENT_COMMAND_SPECS = [
+  [command: 'speak', setting: 'announcementMode_speak', label: 'speak', legacy: 'groupAnnouncementMode',
+    description: 'Method used by speak() on player and group devices.'],
+  [command: 'playText', setting: 'announcementMode_playText', label: 'playText', legacy: 'groupAnnouncementMode',
+    description: 'Method used by playText() on player and group devices.'],
+  [command: 'playTextAndRestore', setting: 'announcementMode_playTextAndRestore', label: 'playTextAndRestore', legacy: 'groupAnnouncementMode',
+    playerDefault: 'alwaysNonInterrupting', groupDefault: 'alwaysNonInterrupting',
+    description: 'Method used by playTextAndRestore() on player and group devices.'],
+  [command: 'playTextAndResume', setting: 'announcementMode_playTextAndResume', label: 'playTextAndResume', legacy: 'groupAnnouncementMode',
+    playerDefault: 'alwaysNonInterrupting', groupDefault: 'alwaysNonInterrupting',
+    description: 'Method used by playTextAndResume() on player and group devices.'],
+  [command: 'playHighPriorityTTS', setting: 'announcementMode_playHighPriorityTTS', label: 'playHighPriorityTTS', legacy: 'highPriorityAnnouncementMode',
+    description: 'Method used by playHighPriorityTTS() on player and group devices.'],
+  [command: 'playTrack', setting: 'announcementMode_playTrack', label: 'playTrack', legacy: 'groupAnnouncementMode',
+    groupDefault: 'alwaysCoordinatorStream',
+    description: 'Method used by playTrack() on player and group devices. Until you choose one, groups load the track on the coordinator.'],
+  [command: 'playTrackAndRestore', setting: 'announcementMode_playTrackAndRestore', label: 'playTrackAndRestore', legacy: 'groupAnnouncementMode',
+    playerDefault: 'alwaysNonInterrupting',
+    description: 'Method used by playTrackAndRestore() on player and group devices. Until you choose one, groups keep the earlier normal priority method.'],
+  [command: 'playTrackAndResume', setting: 'announcementMode_playTrackAndResume', label: 'playTrackAndResume', legacy: 'groupAnnouncementMode',
+    playerDefault: 'alwaysNonInterrupting',
+    description: 'Method used by playTrackAndResume() on player and group devices. Until you choose one, groups keep the earlier normal priority method.'],
+  [command: 'playHighPriorityTrack', setting: 'announcementMode_playHighPriorityTrack', label: 'playHighPriorityTrack', legacy: 'highPriorityAnnouncementMode',
+    description: 'Method used by playHighPriorityTrack() on player and group devices.'],
+  [command: 'enqueueLowPriorityTrack', setting: 'announcementMode_enqueueLowPriorityTrack', label: 'enqueueLowPriorityTrack', legacy: 'groupAnnouncementMode',
+    description: 'Method used by enqueueLowPriorityTrack() on group devices.']
+].asImmutable()
+@Field static final List<String> ANNOUNCEMENT_MODE_SETTING_NAMES = [
+  'announcementMode_speak', 'announcementMode_playText', 'announcementMode_playTextAndRestore',
+  'announcementMode_playTextAndResume', 'announcementMode_playHighPriorityTTS',
+  'announcementMode_playTrack', 'announcementMode_playTrackAndRestore', 'announcementMode_playTrackAndResume',
+  'announcementMode_playHighPriorityTrack', 'announcementMode_enqueueLowPriorityTrack'
+].asImmutable()
 @Field static final String CHILD_MANAGED_SETTINGS_STATE_KEY = 'childManagedSettings'
 @Field static final List<String> CHILD_MANAGED_SETTING_NAMES = [
   'maximumTtsRetention', 'groupAnnouncementMode', 'highPriorityAnnouncementMode',
+  'announcementMode_speak', 'announcementMode_playText', 'announcementMode_playTextAndRestore',
+  'announcementMode_playTextAndResume', 'announcementMode_playHighPriorityTTS',
+  'announcementMode_playTrack', 'announcementMode_playTrackAndRestore', 'announcementMode_playTrackAndResume',
+  'announcementMode_playHighPriorityTrack', 'announcementMode_enqueueLowPriorityTrack',
   'queueChimeSeparatelyFromTTS', 'suppressChimeOnSuccessiveTTS',
   'enableAlarmManagement', 'enableAlarmSwitches', 'autoCheckUpdates', 'autoInstallUpdates',
   'updateCheckFrequency', 'autoInstallTime', 'autoInstallNextOccurrence', 'autoInstallDayOfWeek',
   'hubSecurityUsername', 'hubSecurityPassword'
-]
+].asImmutable()
 
 @Field static final String LOCAL_CONTROL_RETRY_DATA_KEY = '_localControlRetryRequest'
 // Hub login sessions expire; re-login when the cached cookie is older than this.
@@ -396,7 +436,7 @@ preferences {
 // hubs (pruning, reinitialising children, rewriting stored data) and add a step to runCodeRevisionMigration().
 // updated() does not run when code is saved, so the first inbound child call after a code load notices the newer
 // revision (see checkCodeRevision) and schedules the migration once; the applied revision is kept in state.
-@Field static final Integer CODE_REVISION = 3
+@Field static final Integer CODE_REVISION = 4
 // Handlers of schedules registered by older versions; the methods no longer exist (see migrateCodeRevision2).
 @Field static final List<String> RETIRED_SCHEDULE_HANDLERS = [
   'refreshStaticDriverActivePlayerRoster',
@@ -708,6 +748,16 @@ preferences {
   'maximumTtsRetention',
   'groupAnnouncementMode',
   'highPriorityAnnouncementMode',
+  'announcementMode_speak',
+  'announcementMode_playText',
+  'announcementMode_playTextAndRestore',
+  'announcementMode_playTextAndResume',
+  'announcementMode_playHighPriorityTTS',
+  'announcementMode_playTrack',
+  'announcementMode_playTrackAndRestore',
+  'announcementMode_playTrackAndResume',
+  'announcementMode_playHighPriorityTrack',
+  'announcementMode_enqueueLowPriorityTrack',
   'queueChimeSeparatelyFromTTS',
   'suppressChimeOnSuccessiveTTS',
   'enableAlarmManagement',
@@ -989,6 +1039,18 @@ void migrateCodeRevision3() {
   checkPlayerDisabledChanges()
 }
 
+/** Revision 4: push per-command announcement modes to players and remove legacy two-key snapshots. */
+void migrateCodeRevision4() {
+  refreshPlayerAnnouncementPolicySnapshots(true)
+  getCurrentPlayerDevices().each { ChildDeviceWrapper player ->
+    ['normalAnnouncementMode', 'highPriorityAnnouncementMode'].each { String key ->
+      try {
+        if(player.getDataValue(key) != null) { player.removeDataValue(key) }
+      } catch(Exception ignored) { }
+    }
+  }
+}
+
 // =============================================================================
 // Code revision migration — runs once after a code save or hub start when CODE_REVISION is newer
 // =============================================================================
@@ -1017,6 +1079,7 @@ void runCodeRevisionMigration() {
   if(applied < 1) { migrateCodeRevision1() }
   if(applied < 2) { migrateCodeRevision2() }
   if(applied < 3) { migrateCodeRevision3() }
+  if(applied < 4) { migrateCodeRevision4() }
   state[CODE_REVISION_STATE_KEY] = CODE_REVISION
   logInfo("Code revision ${CODE_REVISION} migration complete")
 }
@@ -4287,31 +4350,28 @@ void subscribeToGroupCommandRequests() {
   logDebug("Child request subscriptions configured; players=${subscribedPlayers}")
 }
 
-/** Publish announcement mode preferences; drivers read playback attributes when each command runs. */
+/** Publish per-command announcement mode preferences; drivers read playback attributes when each command runs. */
 void refreshPlayerAnnouncementPolicySnapshots(Boolean force = false) {
   if(isPlayerStartupMode()) { return }
   List<ChildDeviceWrapper> players = getCurrentPlayerDevices()
-  Map<String, String> policySettings = [
-    normal: getAnnouncementMode(false),
-    highPriority: getAnnouncementMode(true)
-  ]
+  Map<String, String> policySettings = buildAnnouncementCommandModesMap()
+  String encodedModes = JsonOutput.toJson(policySettings)
   Map<String, String> previousSettings = state[ANNOUNCEMENT_POLICY_SETTINGS_STATE_KEY] instanceof Map
       ? (Map<String, String>)state[ANNOUNCEMENT_POLICY_SETTINGS_STATE_KEY] : null
   Boolean missingPolicy = players.any { ChildDeviceWrapper player ->
-    !player.getDataValue('normalAnnouncementMode') ||
-      !player.getDataValue('highPriorityAnnouncementMode')
+    player.getDataValue('announcementCommandModes')?.toString() != encodedModes
   }
   if(force || previousSettings != policySettings || missingPolicy) {
-    players.each { ChildDeviceWrapper player -> refreshPlayerAnnouncementPolicySnapshot(player) }
+    players.each { ChildDeviceWrapper player -> refreshPlayerAnnouncementPolicySnapshot(player, encodedModes) }
     state[ANNOUNCEMENT_POLICY_SETTINGS_STATE_KEY] = policySettings
   }
 }
 
-void refreshPlayerAnnouncementPolicySnapshot(ChildDeviceWrapper player) {
+void refreshPlayerAnnouncementPolicySnapshot(ChildDeviceWrapper player, String encodedModes = null) {
   if(isPlayerStartupMode()) { return }
   if(!player?.getDeviceNetworkId() || !player.getDataValue('id')) { return }
-  updatePlayerPolicySnapshotValue(player, 'normalAnnouncementMode', getAnnouncementMode(false))
-  updatePlayerPolicySnapshotValue(player, 'highPriorityAnnouncementMode', getAnnouncementMode(true))
+  String payload = encodedModes ?: JsonOutput.toJson(buildAnnouncementCommandModesMap())
+  updatePlayerPolicySnapshotValue(player, 'announcementCommandModes', payload)
 }
 
 
@@ -4964,8 +5024,10 @@ String renderCustomSettingsMarkup() {
     'alwaysCoordinatorStream': 'Always standard stream'
   ]
   html.append(renderCustomSelectCard('maximumTtsRetention', 'Maximum TTS retention', 'Maximum time a queued TTS message can wait before it is sent.', retentionOptions, '60'))
-  html.append(renderCustomSelectCard('groupAnnouncementMode', 'Normal priority announcement method', 'Automatic uses synchronized clips when playback is active or the target players are not already grouped. Standard stream uses the current coordinator group without changing membership.', announcementOptions, 'alwaysNonInterrupting'))
-  html.append(renderCustomSelectCard('highPriorityAnnouncementMode', 'High priority announcement method', 'Automatic uses synchronized clips when playback is active or the target players are not already grouped. Standard stream uses the current coordinator group without changing membership.', announcementOptions, 'alwaysNonInterrupting'))
+  ANNOUNCEMENT_COMMAND_SPECS.each { Map<String, String> spec ->
+    String defaultMode = getAnnouncementModeForCommand(spec.command, spec.legacy == 'highPriorityAnnouncementMode')
+    html.append(renderCustomSelectCard(spec.setting, spec.label, spec.description, announcementOptions, defaultMode))
+  }
   html.append(renderCustomSettingCard('queueChimeSeparatelyFromTTS', 'Queue chime separately from TTS for better sync', 'Coordinate the chime release across group members, then prepare and release the TTS clips together.'))
   if(getAppPreference('queueChimeSeparatelyFromTTS', false) == true || getAppPreference('queueChimeSeparatelyFromTTS', false)?.toString() == 'true') {
     html.append("<div class='sonos-setting-warning'><b>Warning:</b> This may cause a slight delay between chime and TTS start.</div>")
@@ -5013,15 +5075,17 @@ void handleNewUiSettingChange(String buttonName) {
   List<String> allowedSettings = ['enableAlarmManagement', 'enableAlarmSwitches', 'autoCheckUpdates', 'autoInstallUpdates', 'queueChimeSeparatelyFromTTS', 'suppressChimeOnSuccessiveTTS']
   String settingName = parts[1]
   String value = parts[2]
-  List<String> enumSettings = ['maximumTtsRetention', 'groupAnnouncementMode', 'highPriorityAnnouncementMode', 'logLevel']
+  List<String> enumSettings = (['maximumTtsRetention', 'groupAnnouncementMode', 'highPriorityAnnouncementMode', 'logLevel'] +
+      ANNOUNCEMENT_MODE_SETTING_NAMES)
   if(settingName in enumSettings) {
     String requestedEnumValue = value
     Map<String, List<String>> allowedValues = [
       maximumTtsRetention: ['1', '3', '5', '10', '15', '30', '60', '120', '180', '240', '360', '720', '1440', 'unlimited'],
-      groupAnnouncementMode: ['automatic', 'alwaysNonInterrupting', 'alwaysCoordinatorStream'],
-      highPriorityAnnouncementMode: ['automatic', 'alwaysNonInterrupting', 'alwaysCoordinatorStream'],
+      groupAnnouncementMode: ANNOUNCEMENT_MODE_VALUES,
+      highPriorityAnnouncementMode: ANNOUNCEMENT_MODE_VALUES,
       logLevel: ['diagnostic', 'trace', 'debug', 'info', 'warn', 'error', 'off']
     ]
+    ANNOUNCEMENT_MODE_SETTING_NAMES.each { String key -> allowedValues[key] = ANNOUNCEMENT_MODE_VALUES }
     if(!(requestedEnumValue in allowedValues[settingName])) {
       logWarn("Ignored unsupported value '${requestedEnumValue}' for custom setting '${settingName}'")
       return
@@ -5034,7 +5098,7 @@ void handleNewUiSettingChange(String buttonName) {
     app.updateSetting(settingName, [type: 'enum', value: requestedEnumValue])
     settings[settingName] = requestedEnumValue
     if(settingName == 'logLevel') { applyLogLevelChange() }
-    if(settingName in ['groupAnnouncementMode', 'highPriorityAnnouncementMode']) {
+    if(settingName in ['groupAnnouncementMode', 'highPriorityAnnouncementMode'] || settingName in ANNOUNCEMENT_MODE_SETTING_NAMES) {
       refreshPlayerAnnouncementPolicySnapshots()
     }
     app.sendEvent(name: 'newUiSettings', value: 'updated')
@@ -6166,15 +6230,23 @@ void enqueuePlayerAudioClip(ChildDeviceWrapper player, Map args) {
     logWarn("Ignoring audioClip request from ${player?.deviceNetworkId ?: 'unknown'}: player ID or URI is missing")
     return
   }
+  Boolean isTts = args.containsKey('isTts')
+      ? (args.isTts == true || args.isTts?.toString() == 'true')
+      : (args.containsKey('applyTtsBoost')
+          ? (args.applyTtsBoost == true || args.applyTtsBoost?.toString() == 'true')
+          : true)
   Map item = [correlationId: args.correlationId?.toString() ?: UUID.randomUUID().toString(),
     groupCorrelationId: args.groupCorrelationId?.toString(), playerId: playerId,
     uri: uri, volume: args.volume, duration: toBigDecimal(args.duration)?.intValue() ?: 0,
     priority: args.priority?.toString() == 'HIGH' ? 'HIGH' : 'REGULAR',
-    clipType: clipType, origin: args.origin?.toString() ?: 'player-request',
+    clipType: clipType,
+    isTts: isTts,
+    applyTtsBoost: isTts,
+    origin: args.origin?.toString() ?: 'player-request',
     submittedAt: now()]
   List<Map> items = []
-  Boolean chimeBeforeTTS = args.chimeBeforeTTS == true
-  if(args.containsKey('chimeBeforeTTS')) {
+  Boolean chimeBeforeTTS = isTts && args.chimeBeforeTTS == true
+  if(isTts && args.containsKey('chimeBeforeTTS')) {
     String preferenceKey = item.priority == 'HIGH'
         ? 'chimeBeforeHighPriorityTTS' : 'chimeBeforeStandardPriorityTTS'
     chimeBeforeTTS = getPlayerPreference(player, preferenceKey, chimeBeforeTTS) == true
@@ -6182,7 +6254,7 @@ void enqueuePlayerAudioClip(ChildDeviceWrapper player, Map args) {
   if(chimeBeforeTTS) {
     items.add([correlationId: UUID.randomUUID().toString(), playerId: playerId,
       volume: item.volume, duration: 8, priority: item.priority, clipType: 'CHIME',
-      origin: 'player-chime', submittedAt: now()])
+      applyTtsBoost: true, origin: 'player-chime', submittedAt: now()])
   }
   items.add(item)
   enqueuePlayerAudioClipItems(items)
@@ -6394,7 +6466,12 @@ Map prepareNextPlayerAudioClipPost(String playerId, Map<String, ChildDeviceWrapp
   String priority = next.priority == 'HIGH' ? 'HIGH' : null
   BigDecimal requestedVolume = toBigDecimal(next.volume)
   Integer currentVolume = toBigDecimal(player.currentValue('volume')?.toString())?.intValue() ?: 0
-  Integer boost = toBigDecimal(getPlayerPreference(player, 'ttsBoostAmount', 10)?.toString())?.intValue() ?: 10
+  Boolean applyTtsBoost = next.containsKey('applyTtsBoost') ? (next.applyTtsBoost == true) : true
+  Integer boost = 0
+  if(applyTtsBoost) {
+    Integer parsedBoost = toBigDecimal(getPlayerPreference(player, 'ttsBoostAmount', 10)?.toString())?.intValue()
+    boost = parsedBoost != null ? parsedBoost : 10
+  }
   BigDecimal baseVolume = requestedVolume != null ? requestedVolume : new BigDecimal(currentVolume)
   Integer resolvedVolume = requestedVolume != null && (requestedVolume.compareTo(BigDecimal.ZERO) == 0 ||
       requestedVolume.compareTo(BigDecimal.valueOf(-1L)) == 0)
@@ -6608,12 +6685,13 @@ void enqueueGroupAnnouncement(ChildDeviceWrapper groupDevice, ChildDeviceWrapper
     }
     String groupDni = groupDevice.deviceNetworkId
     String correlationId = args.correlationId?.toString() ?: requestId ?: UUID.randomUUID().toString()
+    String sourceCommand = args.sourceCommand?.toString() ?: defaultGroupSourceCommand(command, args.isTts == true)
     Map item = [correlationId: correlationId, requestId: requestId, command: command,
+      sourceCommand: sourceCommand,
       submittedAt: now(),
       uri: args.uri?.toString(), volume: args.volume?.toString(),
       duration: (toBigDecimal(args.duration)?.intValue() ?: 0),
       isTts: args.isTts == true,
-      forceAudioClip: args.forceAudioClip == true,
       coordinatorId: coordinator.getDataValue('id')?.toString(),
       playerIds: players.collect { ChildDeviceWrapper p -> p.getDataValue('id')?.toString() }.findAll { it }]
     if(args.containsKey('chimeBeforeStandardPriorityTTS')) {
@@ -6651,8 +6729,11 @@ void enqueueGroupAnnouncement(ChildDeviceWrapper groupDevice, ChildDeviceWrapper
       return
     }
     if(command == 'playHighPriorityTrack' && queue.active instanceof Map) {
-      String highPriorityMode = getAnnouncementMode(true)
-      if(highPriorityMode != 'alwaysCoordinatorStream') {
+      String highPriorityMode = getGroupAnnouncementModeForCommand(sourceCommand, true)
+      Boolean canOverlayAudioClip = highPriorityMode != 'alwaysCoordinatorStream' &&
+          item.forceCoordinatorStream != true &&
+          allPlayersSupportAudioClip(players)
+      if(canOverlayAudioClip) {
         Boolean separateChime = getAppPreference('queueChimeSeparatelyFromTTS', false) == true ||
             getAppPreference('queueChimeSeparatelyFromTTS', false)?.toString() == 'true'
         Boolean highPriorityChime = item.containsKey('chimeBeforeHighPriorityTTS')
@@ -6760,21 +6841,14 @@ void startNextGroupAnnouncement(String groupDni) {
       finishGroupAnnouncement(groupDni, item.correlationId?.toString(), 'FAILED')
       return
     }
-    if(item.forceAudioClip == true) {
-      Boolean allPlayersSupportAudioClip = players.every { ChildDeviceWrapper player ->
-        player.hasAudioClipCapability() == true
-      }
-      if(allPlayersSupportAudioClip) {
-        logDebug("Play Text command ${item.correlationId} is forcing synchronized audioClip for all group members")
-        item.mode = 'AUDIO_CLIP'
-        dispatchGroupAnnouncementClip(item, players, false)
-        return
-      }
-      logDebug("Play Text command ${item.correlationId} includes a player without audioClip support; falling back to a coordinator stream")
-      item.forceCoordinatorStream = true
-    }
     dispatchGroupAnnouncementByPolicy(groupDni, queue, item, players, coordinator)
   }
+}
+
+String defaultGroupSourceCommand(String command, Boolean isTts) {
+  if(command == 'playHighPriorityTrack') { return isTts ? 'playHighPriorityTTS' : 'playHighPriorityTrack' }
+  if(command == 'enqueueLowPriorityTrack') { return 'enqueueLowPriorityTrack' }
+  return isTts ? 'speak' : 'playTrackAndRestore'
 }
 
 /** Return the configured queued-TTS age limit, or null when retention is unlimited. */
@@ -6789,49 +6863,117 @@ Long getMaximumTtsRetentionMs() {
 }
 
 
-void dispatchGroupAnnouncementByPolicy(String groupDni, Map queue, Map item,
-    List<ChildDeviceWrapper> players, ChildDeviceWrapper coordinator, Map snapshot = null) {
-  Map<String, Map> queues = appMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY)
-  Boolean highPriority = item.command == 'playHighPriorityTrack'
-  String announcementMode = getAnnouncementMode(highPriority)
+Boolean playerSupportsAudioClip(ChildDeviceWrapper player) {
+  if(player == null) { return false }
+  String caps = player.getDataValue('capabilities')?.toString()
+  return caps != null && caps.contains('AUDIO_CLIP')
+}
+
+Boolean allPlayersSupportAudioClip(List<ChildDeviceWrapper> players) {
+  return players != null && !players.isEmpty() && players.every { ChildDeviceWrapper player ->
+    playerSupportsAudioClip(player)
+  }
+}
+
+Map resolveGroupAnnouncementDelivery(String announcementMode, List<ChildDeviceWrapper> players,
+    ChildDeviceWrapper coordinator, Map queue = null, Boolean forceCoordinatorStream = false) {
   String transportStatus = coordinator.currentValue('transportStatus', true)?.toString()?.toLowerCase(Locale.ROOT)
   String currentAudioSource = coordinator.currentValue('audioSource', true)?.toString()
   Map playbackActivity = getPlayerPlaybackActivity(coordinator, currentAudioSource)
   String playbackState = playbackActivity.playbackState?.toString()
   Boolean playing = playbackActivity.active == true
   Boolean exactTopology = isTargetRosterCurrentlyGrouped(players, coordinator.getDataValue('id')?.toString())
-  Boolean playingPreviousAnnouncement = playing && queue.ownStreamUri?.toString() &&
-      currentAudioSource == queue.ownStreamUri.toString()
-  if(playingPreviousAnnouncement && queue.externalTakeover != true) { playing = false }
-  Boolean useAudioClip = item.forceAudioClip == true || announcementMode == 'alwaysNonInterrupting' ||
-      (announcementMode == 'automatic' && (playing || !exactTopology)) ||
-      (isAirPlayAudioSource(currentAudioSource) && announcementMode == 'automatic')
-  if(item.forceCoordinatorStream == true) { useAudioClip = false }
-  if(useAudioClip) {
+  if(queue != null) {
+    Boolean playingPreviousAnnouncement = playing && queue.ownStreamUri?.toString() &&
+        currentAudioSource == queue.ownStreamUri.toString()
+    if(playingPreviousAnnouncement && queue.externalTakeover != true) { playing = false }
+  }
+  Boolean policyWantsClip = announcementMode == 'alwaysNonInterrupting' ||
+      (announcementMode == 'automatic' && (playing || !exactTopology || isAirPlayAudioSource(currentAudioSource)))
+  Boolean allSupportClip = allPlayersSupportAudioClip(players)
+  // A coordinator stream reaches every member only while the roster is grouped; otherwise clip each capable player.
+  List<ChildDeviceWrapper> clipPlayers = exactTopology ? (allSupportClip ? players : []) :
+      players.findAll { ChildDeviceWrapper player -> playerSupportsAudioClip(player) }
+  Boolean capabilityFallback = policyWantsClip && clipPlayers.isEmpty()
+  Boolean useAudioClip = policyWantsClip && !clipPlayers.isEmpty() && forceCoordinatorStream != true
+  return [
+    useAudioClip: useAudioClip,
+    policyWantsClip: policyWantsClip,
+    allSupportClip: allSupportClip,
+    clipPlayers: clipPlayers,
+    capabilityFallback: capabilityFallback,
+    exactTopology: exactTopology,
+    playing: playing,
+    playbackState: playbackState,
+    transportStatus: transportStatus,
+    currentAudioSource: currentAudioSource
+  ]
+}
+
+void dispatchGroupAnnouncementByPolicy(String groupDni, Map queue, Map item,
+    List<ChildDeviceWrapper> players, ChildDeviceWrapper coordinator, Map snapshot = null) {
+  Map<String, Map> queues = appMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY)
+  Boolean highPriority = item.command == 'playHighPriorityTrack'
+  String sourceCommand = item.sourceCommand?.toString() ?: defaultGroupSourceCommand(item.command?.toString(), item.isTts == true)
+  String announcementMode = getGroupAnnouncementModeForCommand(sourceCommand, highPriority)
+  Map delivery = resolveGroupAnnouncementDelivery(announcementMode, players, coordinator, queue, item.forceCoordinatorStream == true)
+  if(delivery.capabilityFallback == true) {
+    logDebug("Group announcement ${item.correlationId} includes a player without audioClip support; falling back to coordinator stream")
+  }
+  if(delivery.useAudioClip == true) {
     item.mode = 'AUDIO_CLIP'
     String routeReason = announcementMode == 'alwaysNonInterrupting' ? 'app policy alwaysNonInterrupting' :
-        (exactTopology ? "active source state=${playbackState ?: transportStatus}" : 'target players are not currently grouped together')
+        (delivery.exactTopology == true ? "active source state=${delivery.playbackState ?: delivery.transportStatus}" : 'target players are not currently grouped together')
     logDebug("Starting group announcement ${item.correlationId} as synchronized per-player audioClip; ${routeReason}")
-    dispatchGroupAnnouncementClip(item, players, highPriority)
+    List<ChildDeviceWrapper> clipPlayers = (List<ChildDeviceWrapper>)delivery.clipPlayers
+    // Completion and the separate chime release wait only for the players that receive a clip.
+    item.playerIds = clipPlayers.collect { ChildDeviceWrapper player -> player.getDataValue('id')?.toString() }.findAll { it }
+    dispatchGroupAnnouncementClip(item, clipPlayers, highPriority)
+  } else if(sourceCommand == 'playTrack') {
+    item.mode = 'DIRECT_TRACK'
+    String routeReason = announcementMode == 'alwaysCoordinatorStream' ? 'app policy alwaysCoordinatorStream' : 'playback is inactive and target topology is already grouped'
+    if(delivery.exactTopology != true) { logDebug("Standard-stream playTrack ${item.correlationId} targets only the current coordinator because the target roster is not grouped") }
+    logDebug("Starting group playTrack ${item.correlationId} as direct coordinator track; ${routeReason}")
+    queues[groupDni] = queue
+    saveAppMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY, queues)
+    coordinator.devicePlayTrack(item.uri as String, toBigDecimal(item.volume))
+    completeGroupAnnouncementPlaybackRestore(groupDni, item.correlationId?.toString(), [restored: false, skipped: 'direct-track'])
+    return
   } else {
     item.mode = 'COORDINATOR_STREAM'
     queue.ownStreamUri = item.uri
     String routeReason = announcementMode == 'alwaysCoordinatorStream' ? 'app policy alwaysCoordinatorStream' : 'playback is inactive and target topology is already grouped'
-    if(!exactTopology) { logDebug("Standard-stream announcement ${item.correlationId} targets only the current coordinator because the target roster is not grouped") }
+    if(delivery.exactTopology != true) { logDebug("Standard-stream announcement ${item.correlationId} targets only the current coordinator because the target roster is not grouped") }
     logDebug("Starting group announcement ${item.correlationId} as coordinator stream; ${routeReason}")
-    coordinator.playerPlayGroupAnnouncementStream(item.uri as String, toBigDecimal(item.volume), item.correlationId as String)
+    coordinator.playerPlayGroupAnnouncementStream(item.uri as String, toBigDecimal(item.volume), item.correlationId as String, item.isTts == true)
   }
   queues[groupDni] = queue
   saveAppMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY, queues)
 }
 
-String getAnnouncementMode(Boolean highPriority = false) {
-  String configured = highPriority
-      ? getAppPreference('highPriorityAnnouncementMode', 'alwaysNonInterrupting')?.toString()?.trim()
-      : getAppPreference('groupAnnouncementMode', 'alwaysNonInterrupting')?.toString()?.trim()
-  return configured in ['automatic', 'alwaysNonInterrupting', 'alwaysCoordinatorStream']
-      ? configured
-      : 'automatic'
+/** Mode for a group device; commands whose earlier group behavior differed from players have their own default. */
+String getGroupAnnouncementModeForCommand(String command, Boolean highPriority = false) {
+  return getAnnouncementModeForCommand(command, highPriority, 'groupDefault')
+}
+
+String getAnnouncementModeForCommand(String command, Boolean highPriority = false, String defaultKey = 'playerDefault') {
+  Map<String, String> spec = command ? ANNOUNCEMENT_COMMAND_SPECS.find { Map<String, String> entry -> entry.command == command } : null
+  if(spec != null) {
+    String configured = getAppPreference(spec.setting, null)?.toString()?.trim()
+    if(configured in ANNOUNCEMENT_MODE_VALUES) { return configured }
+    if(spec[defaultKey]) { return spec[defaultKey] }
+  }
+  String legacyKey = spec?.legacy ?: (highPriority ? 'highPriorityAnnouncementMode' : 'groupAnnouncementMode')
+  String legacyConfigured = getAppPreference(legacyKey, 'alwaysNonInterrupting')?.toString()?.trim()
+  return legacyConfigured in ANNOUNCEMENT_MODE_VALUES ? legacyConfigured : 'alwaysNonInterrupting'
+}
+
+Map<String, String> buildAnnouncementCommandModesMap() {
+  Map<String, String> modes = [:]
+  ANNOUNCEMENT_COMMAND_SPECS.each { Map<String, String> spec ->
+    modes[spec.command] = getAnnouncementModeForCommand(spec.command, spec.legacy == 'highPriorityAnnouncementMode')
+  }
+  return modes
 }
 
 
@@ -6924,13 +7066,14 @@ void dispatchGroupAnnouncementClip(Map item, List<ChildDeviceWrapper> players, B
         groupCorrelationId: separateChime ? correlationId : null, groupCleanupId: correlationId, playerId: playerId,
         uri: null, volume: toBigDecimal(item.volume), duration: 8,
         priority: highPriority ? 'HIGH' : 'REGULAR', clipType: 'CHIME',
-        origin: 'group-chime', submittedAt: now()])
+        applyTtsBoost: true, origin: 'group-chime', submittedAt: now()])
     }
     if(!separateChime) {
       queuedItems.add([correlationId: UUID.randomUUID().toString(),
         groupCorrelationId: correlationId, playerId: playerId, uri: item.uri?.toString(),
         volume: toBigDecimal(item.volume), duration: duration,
-        priority: highPriority ? 'HIGH' : 'REGULAR', origin: 'group-tts', submittedAt: now()])
+        priority: highPriority ? 'HIGH' : 'REGULAR', applyTtsBoost: item.isTts == true,
+        origin: item.isTts == true ? 'group-tts' : 'group-track', submittedAt: now()])
     }
   }
   enqueuePlayerAudioClipItems(queuedItems, true)
@@ -7103,7 +7246,8 @@ void releaseGroupAnnouncementTTSAfterChime(Map data = null) {
       [correlationId: UUID.randomUUID().toString(), groupCorrelationId: correlationId,
         playerId: player.getDataValue('id')?.toString(), uri: item.uri?.toString(),
         volume: toBigDecimal(item.volume), duration: item.duration,
-        priority: prioritySidecar ? 'HIGH' : 'REGULAR', origin: 'group-tts', submittedAt: now()]
+        priority: prioritySidecar ? 'HIGH' : 'REGULAR', applyTtsBoost: item.isTts == true,
+        origin: item.isTts == true ? 'group-tts' : 'group-track', submittedAt: now()]
     }
     enqueuePlayerAudioClipItems(queuedItems, true)
     queues[groupDni] = queue
@@ -7121,7 +7265,7 @@ void finishGroupAnnouncement(String groupDni, String correlationId, String reaso
     if(queue?.active?.correlationId?.toString() != correlationId) { return }
     Map active = queue.active instanceof Map ? (Map)queue.active : null
     logDebug("Group announcement ${correlationId} finished (${reason}) for ${groupDni}")
-    if(active.mode?.toString() != 'AUDIO_CLIP' && reason != 'INTERRUPTED_BY_EXTERNAL_PLAYBACK' &&
+    if(!(active.mode?.toString() in ['AUDIO_CLIP', 'DIRECT_TRACK']) && reason != 'INTERRUPTED_BY_EXTERNAL_PLAYBACK' &&
         reason != 'SUPERSEDED_BY_HIGH_PRIORITY_ANNOUNCEMENT') {
       ChildDeviceWrapper coordinator = buildRinconMap()[active.coordinatorId?.toString()]
       if(coordinator != null) {
@@ -7727,7 +7871,16 @@ void executeGroupCommandRequest(Map request) {
           break
         case 'playTrack':
           cancelActiveGroupOperation(groupDni, 'PLAY_TRACK_REQUESTED')
-          if(coordinator) { coordinator.devicePlayTrack(args.uri as String, toBigDecimal(args.volume)) }
+          if(coordinator) {
+            String trackMode = getGroupAnnouncementModeForCommand('playTrack')
+            Map delivery = resolveGroupAnnouncementDelivery(trackMode, playerDevices, coordinator)
+            if(delivery.useAudioClip == true) {
+              enqueueGroupAnnouncement(groupDevice, coordinator, playerDevices, 'playAudioClip',
+                  args + [sourceCommand: 'playTrack', correlationId: args.correlationId ?: UUID.randomUUID().toString()], requestId)
+            } else {
+              coordinator.devicePlayTrack(args.uri as String, toBigDecimal(args.volume))
+            }
+          }
           break
         case 'setTrack':
           cancelActiveGroupOperation(groupDni, 'SET_TRACK_REQUESTED')
@@ -7853,7 +8006,8 @@ Boolean isPlayerPlaybackCommandThatWaitsForGroupOperation(String command) {
   return command in [
     'play', 'pause', 'stop', 'nextTrack', 'previousTrack', 'setTrack', 'selectLineIn', 'selectTV', 'playTrack',
     'playHighPriorityTrack', 'loadAudioClip', 'loadHighPriorityAudioClip',
-    'speak', 'speakNoRestore', 'playHighPriorityTTS', 'playTextAndRestore', 'playTextAndResume',
+    'speak', 'playText', 'speakNoRestore', 'playHighPriorityTTS',
+    'playTextAndRestore', 'playTextAndResume', 'playTrackAndRestore', 'playTrackAndResume',
     'playAnnouncementStream', 'playAnnouncementTextNoRestore', 'playHighPriorityTrackStream',
     'setRepeatMode', 'repeatOne', 'repeatAll', 'repeatNone',
     'setShuffle', 'shuffleOn', 'shuffleOff', 'setCrossfade', 'enableCrossfade', 'disableCrossfade'
@@ -11507,7 +11661,9 @@ void processPlayerCommandRequest(Map data) {
             args.size() > 0 ? args[0] as String : null,
             toBigDecimal(args.size() > 1 ? args[1] : null),
             args.size() > 2 ? (args[2] as Integer) : 0,
-            args.size() > 3 ? args[3] as String : null
+            args.size() > 3 ? args[3] as String : null,
+            args.size() > 4 && (args[4] == true || args[4]?.toString() == 'true'),
+            args.size() > 5 && (args[5] == true || args[5]?.toString() == 'true')
           )
           break
         case 'loadHighPriorityAudioClip':
@@ -11515,7 +11671,9 @@ void processPlayerCommandRequest(Map data) {
             args.size() > 0 ? args[0] as String : null,
             toBigDecimal(args.size() > 1 ? args[1] : null),
             args.size() > 2 ? args[2] as String : null,
-            args.size() > 3 ? (args[3] as Integer) : 0
+            args.size() > 3 ? (args[3] as Integer) : 0,
+            args.size() > 4 && (args[4] == true || args[4]?.toString() == 'true'),
+            args.size() > 5 && (args[5] == true || args[5]?.toString() == 'true')
           )
           break
         case 'playAnnouncementStream':
@@ -11523,8 +11681,13 @@ void processPlayerCommandRequest(Map data) {
           if(!streamUri) { break }
           Integer duration = args.size() > 1 && args[1] != null ? args[1] as Integer : 30
           BigDecimal requestedStreamVolume = toBigDecimal(args.size() > 2 ? args[2] : null)
-          coordinator.componentPlayStreamWithRestoreLocal(
-              streamUri, duration, coordinator.getAnnouncementVolume(requestedStreamVolume, true) as BigDecimal)
+          Boolean applyTtsBoost = args.size() > 3 && args[3] != null
+              ? (args[3] == true || args[3].toString() == 'true')
+              : true
+          BigDecimal resolvedStreamVolume = applyTtsBoost
+              ? (coordinator.getAnnouncementVolume(requestedStreamVolume, true) as BigDecimal)
+              : requestedStreamVolume
+          coordinator.componentPlayStreamWithRestoreLocal(streamUri, duration, resolvedStreamVolume)
           break
         case 'playAnnouncementTextNoRestore':
           String announcementText = args.size() > 0 ? args[0] as String : null
@@ -11537,22 +11700,39 @@ void processPlayerCommandRequest(Map data) {
         case 'playHighPriorityTrackStream':
           String trackUri = args.size() > 0 ? args[0] as String : null
           if(trackUri) {
-            coordinator.componentLoadStreamUrlLocal(trackUri, toBigDecimal(args.size() > 1 ? args[1] : null), true)
+            coordinator.componentPlayHighPriorityTrackLocal(trackUri, toBigDecimal(args.size() > 1 ? args[1] : null))
           }
           break
         case 'speak':
           source.devicePlayText(
             args.size() > 0 ? args[0] as String : null,
             toBigDecimal(args.size() > 1 ? args[1] : null),
-            args.size() > 2 ? args[2] as String : null
+            args.size() > 2 ? args[2] as String : null,
+            'speak'
+          )
+          break
+        case 'playText':
+          source.devicePlayText(
+            args.size() > 0 ? args[0] as String : null,
+            toBigDecimal(args.size() > 1 ? args[1] : null),
+            args.size() > 2 ? args[2] as String : null,
+            'playText'
           )
           break
         case 'playTextAndRestore':
         case 'playTextAndResume':
-          source.devicePlayTextWithAudioClip(
+          source.devicePlayText(
             args.size() > 0 ? args[0] as String : null,
             toBigDecimal(args.size() > 1 ? args[1] : null),
             args.size() > 2 ? args[2] as String : null,
+            command
+          )
+          break
+        case 'playTrackAndRestore':
+        case 'playTrackAndResume':
+          source.devicePlayTrackWithRestore(
+            args.size() > 0 ? args[0] as String : null,
+            toBigDecimal(args.size() > 1 ? args[1] : null),
             command
           )
           break

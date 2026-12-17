@@ -9,11 +9,38 @@ to player and group commands such as `playTrack`, `playHighPriorityTrack`,
 `playText`, `playTextAndRestore`, `playTextAndResume`, `speak`,
 `speakNoRestore`, `playHighPriorityTTS`, and `enqueueLowPriorityTrack`.
 
-Non-audioClip TTS announcements temporarily set the Sonos group volume and
-restore the prior level when the message finishes, provided the volume has not
-been changed independently during playback. AudioClip announcements set the
-clip volume without changing the group volume. Regular `playTrack` playback
-keeps its requested volume as the listening level.
+Each announcement and playback command (`speak`, `playText`, `playTextAndRestore`,
+`playTextAndResume`, `playHighPriorityTTS`, `playTrack`, `playTrackAndRestore`,
+`playTrackAndResume`, `playHighPriorityTrack`, and `enqueueLowPriorityTrack`) has its
+own announcement method setting (`Automatic`, `Always non-interrupting`, or
+`Always standard stream`). When upgrading from an earlier version, commands inherit
+the prior `groupAnnouncementMode` or `highPriorityAnnouncementMode` preference
+(defaulting to `Always non-interrupting` when unset), with these exceptions that keep
+their earlier behavior until you choose a method:
+
+- `playTextAndRestore` and `playTextAndResume` are non-interrupting.
+- `playTrackAndRestore` and `playTrackAndResume` are non-interrupting on players; groups
+  inherit `groupAnnouncementMode`.
+- `playTrack` on a group loads the track on the coordinator.
+
+On a player using AirPlay, `speak` and the text and track commands with restore or resume
+always overlay the session, because an AirPlay session cannot be restored. When a group's
+speakers are not currently grouped and some do not support `audioClip`, non-interrupting
+announcements play on the speakers that do. Pausing a standard-stream announcement reloads
+the previous source without starting it.
+
+- **Non-interrupting (`audioClip`):** Plays through the Sonos `audioClip` API at the
+  clip volume without altering the group's listening volume. TTS commands add the
+  configured `ttsBoostAmount` (default `+10%`); track commands do not apply TTS boost.
+- **Standard stream with restore:** Temporarily sets the Sonos group volume (adding
+  `ttsBoostAmount` for TTS commands, and using the requested volume as-is for track
+  commands) and restores both the prior listening volume and previous playback source
+  when finished, provided nothing independent took over.
+- **Standard stream `playTrack`:** Sets the group volume to its requested level (when
+  provided) and keeps that level as the listening volume without restoring. On
+  `audioClip`-capable speakers or groups where `playTrack` is set to
+  `Always non-interrupting` (or `Automatic` while active), `playTrack` uses
+  `audioClip` volume behavior instead.
 
 Direct volume commands such as `setLevel(0)` and `setGroupVolume(0)` continue to
 set the volume to zero.

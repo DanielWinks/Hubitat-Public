@@ -543,4 +543,30 @@ class SonosAdvGroupSpec extends Specification {
     then:
     driver.logs.any { String entry -> entry.contains('DEBUG') && entry.contains('TTS voice cache updated: 2 voices') }
   }
+
+  def "group speech and track commands forward their exact sourceCommand without forceAudioClip"() {
+    given:
+    driver.metaClass.textToSpeech = { String text, String voice ->
+      [uri: 'http://example.test/tts.mp3', duration: 2] as LinkedHashMap
+    }
+
+    when:
+    driver.speak('hi', 25)
+    driver.playText('hi', 25)
+    driver.playTextAndRestore('hi', 25)
+    driver.playTextAndResume('hi', 25)
+    driver.playHighPriorityTTS('hi', 25)
+    driver.playTrack('http://example.test/t.mp3', 25)
+    driver.playTrackAndRestore('http://example.test/t.mp3', 25)
+    driver.playTrackAndResume('http://example.test/t.mp3', 25)
+    driver.playHighPriorityTrack('http://example.test/t.mp3', 25)
+    driver.enqueueLowPriorityTrack('http://example.test/t.mp3', 25)
+
+    then:
+    groupRequests()*.args*.sourceCommand == [
+      'speak', 'playText', 'playTextAndRestore', 'playTextAndResume', 'playHighPriorityTTS',
+      'playTrack', 'playTrackAndRestore', 'playTrackAndResume', 'playHighPriorityTrack', 'enqueueLowPriorityTrack'
+    ]
+    groupRequests().every { Map req -> !req.args.containsKey('forceAudioClip') }
+  }
 }

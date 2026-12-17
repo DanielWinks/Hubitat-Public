@@ -222,7 +222,12 @@ class WhitelistMigrationSpec extends Specification {
   def "app whitelist retains all active settings"() {
     given:
     ['logLevel', 'useOldUi', 'maximumTtsRetention', 'groupAnnouncementMode',
-     'highPriorityAnnouncementMode', 'queueChimeSeparatelyFromTTS', 'suppressChimeOnSuccessiveTTS',
+     'highPriorityAnnouncementMode',
+     'announcementMode_speak', 'announcementMode_playText', 'announcementMode_playTextAndRestore',
+     'announcementMode_playTextAndResume', 'announcementMode_playHighPriorityTTS',
+     'announcementMode_playTrack', 'announcementMode_playTrackAndRestore', 'announcementMode_playTrackAndResume',
+     'announcementMode_playHighPriorityTrack', 'announcementMode_enqueueLowPriorityTrack',
+     'queueChimeSeparatelyFromTTS', 'suppressChimeOnSuccessiveTTS',
      'enableAlarmManagement',
      'enableAlarmSwitches', 'autoCheckUpdates', 'autoInstallUpdates', 'updateCheckFrequency',
      'autoInstallTime', 'autoInstallNextOccurrence', 'autoInstallDayOfWeek',
@@ -236,7 +241,7 @@ class WhitelistMigrationSpec extends Specification {
     app.pruneOrphanedAppPersistence()
 
     then:
-    app.settings.size() == 23
+    app.settings.size() == 33
   }
 
   def "app prunes retired discovery state keys"() {
