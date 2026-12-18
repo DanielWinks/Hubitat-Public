@@ -3695,6 +3695,37 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.state.updateAvailable == false
   }
 
+  def "a manifest entry outside the project's releases voids the whole queue"() {
+    given:
+    Map manifest = updaterManifest()
+    manifest.apps[0].location = 'http://evil/App.groovy'
+
+    expect:
+    appScript.buildMaintenanceQueue(manifest).isEmpty()
+    !appScript.buildMaintenanceQueue(updaterManifest()).isEmpty()
+  }
+
+  def "a manifest with a foreign or path-climbing location installs nothing and keeps the update offered"() {
+    given:
+    appScript.state.updateAvailable = true
+    appScript.state.latestVersion = '9.9.9'
+    Map manifest = updaterManifest()
+    manifest.apps[0].location = locationValue
+    appScript.state.latestManifest = manifest
+
+    when:
+    appScript.installUpdate()
+
+    then:
+    appScript.atomicState.maintenanceWork == null
+    appScript.asyncCalls.isEmpty()
+    appScript.state.updateAvailable == true
+
+    where:
+    locationValue << ['http://evil/App.groovy',
+      'https://github.com/DanielWinks/Hubitat-Public/releases/download/../../../evil/App.groovy']
+  }
+
   def "form bodies are URL encoded strings that decode back exactly"() {
     given:
     String awkward = 'a+b&c=d%e\n"quote" caf\u00e9'

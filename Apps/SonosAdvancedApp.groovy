@@ -367,6 +367,8 @@ preferences {
 @Field static final String FAVORITES_CHILD_APP_NAME = 'Sonos Advanced Controller - Favorites'
 @Field static final String CATALOG_SNAPSHOTS_MEMORY_KEY = 'catalogSnapshots'
 @Field static final String UNMUTE_RESTORE_LEVELS_MEMORY_KEY = 'unmuteRestoreLevels'
+/** Latest play-mode values published to each player, so racing switch syncs always send the newest state. */
+@Field static final String PLAY_MODE_LATEST_MEMORY_KEY = 'playModeLatest'
 /** Latest battery fields by player RINCON from the household topology; kept out of the topology snapshot. */
 @Field static final String BATTERY_BY_RINCON_MEMORY_KEY = 'batteryByRincon'
 /** Play-mode attributes a player's Crossfade, Shuffle and Repeat component switches mirror. */
@@ -434,8 +436,10 @@ preferences {
 @Field static final Long MAINTENANCE_STEP_DEADLINE_MS = 420000L
 @Field static final String PRIMARY_APP_NAME = 'Sonos Advanced Controller'
 /** The updater installs only code served from this project's GitHub releases. */
-@Field static final String UPDATE_LOCATION_PREFIX = 'https://github.com/DanielWinks/Hubitat-Public/releases/download/'
-@Field static final String PACKAGE_MANIFEST_URL = 'https://raw.githubusercontent.com/DanielWinks/Hubitat-Public/main/PackageManifests/SonosAdvancedController/packageManifest.json'
+@Field static final String UPDATE_LOCATION_PREFIX = 'https://github.com/' + UPDATE_REPOSITORY + '/releases/download/'
+/** The GitHub repository the manifest and every installable file come from; a fork changes this one value. */
+@Field static final String UPDATE_REPOSITORY = 'DanielWinks/Hubitat-Public'
+@Field static final String PACKAGE_MANIFEST_URL = 'https://raw.githubusercontent.com/' + UPDATE_REPOSITORY + '/main/PackageManifests/SonosAdvancedController/packageManifest.json'
 @Field static final String ZGT_LAST_REPORT_STATE_KEY = 'zgtLastReport'
 @Field static final String ZGT_PAYLOAD_STATE_KEY = 'zgtPayload'
 @Field static final String PLAYER_PREFERENCES_BY_DNI_STATE_KEY = 'playerPreferencesByDni'
@@ -709,7 +713,7 @@ preferences {
   PLAYER_READINGS_STATE_KEY, GROUP_RENDERING_STATE_KEY, PENDING_GROUP_RENDERING_STATE_KEY,
   DEVICE_COMMAND_CLEAR_TIMES_STATE_KEY, PENDING_GROUP_STATE_QUEUE_KEY, CATALOG_SNAPSHOTS_MEMORY_KEY, GROUP_COMMAND_INBOX_MEMORY_KEY,
   GROUP_ANNOUNCEMENT_SUBMISSIONS_KEY,
-  UNMUTE_RESTORE_LEVELS_MEMORY_KEY, BATTERY_BY_RINCON_MEMORY_KEY, HUB_SESSION_MEMORY_KEY, ZGT_RELEASE_REQUESTS_MEMORY_KEY,
+  UNMUTE_RESTORE_LEVELS_MEMORY_KEY, PLAY_MODE_LATEST_MEMORY_KEY, BATTERY_BY_RINCON_MEMORY_KEY, HUB_SESSION_MEMORY_KEY, ZGT_RELEASE_REQUESTS_MEMORY_KEY,
   ZGT_ELECTION_SESSION_MEMORY_KEY, ZGT_GRANTED_MEMORY_KEY, ZGT_FAILED_CANDIDATES_MEMORY_KEY, ZGT_REELECTION_SWEEP_MEMORY_KEY,
   ZGT_HEALTH_PROBE_MEMORY_KEY, ZGT_LAST_UPDATE_AT_MEMORY_KEY, AVT_DEST_OWNER_MEMORY_KEY,
   PENDING_VOLUME_RECALC_MEMORY_KEY, ZGT_DROP_LOG_MEMORY_KEY, HUB_LOAD_WARNING_MEMORY_KEY,
@@ -10718,10 +10722,23 @@ void sendAvtEventsToDni(String dni, List<Map> events, Boolean groupDevice, Strin
         if(!sendChildEventByDni(dni, name, event.value)) { refusedNames << (event.sourceName ?: name).toString() }
         else if(PLAY_MODE_CONTROL_ATTRIBUTES.contains(name)) { playModeValues[name] = event.value }
       }
+      // Record the newest published values under the lock; the sync below sends this record, not the batch.
+      if(!playModeValues.isEmpty()) {
+        withMemoryMap(PLAY_MODE_LATEST_MEMORY_KEY) { Map<String, Map> latest ->
+          Map merged = latest[dni] instanceof Map ? new LinkedHashMap((Map)latest[dni]) : new LinkedHashMap()
+          merged.putAll(playModeValues)
+          latest[dni] = merged
+        }
+      }
     }
     // The player mirrors these onto its component switches, one call per batch, after the app lock is released
     // because it is a call into a child. A refused attribute is skipped so a switch never runs ahead of its player.
-    if(!playModeValues.isEmpty()) { syncPlayerControlChildren(dni, playModeValues) }
+    if(!playModeValues.isEmpty()) {
+      Map newest = (Map)withMemoryMap(PLAY_MODE_LATEST_MEMORY_KEY) { Map<String, Map> latest ->
+        latest[dni] instanceof Map ? new LinkedHashMap((Map)latest[dni]) : new LinkedHashMap(playModeValues)
+      }
+      syncPlayerControlChildren(dni, newest)
+    }
     if(!refusedNames.isEmpty()) {
       clearCoordinatorAvtSentValues(sourceDni, dni, refusedNames)
     }
@@ -12629,15 +12646,22 @@ Integer compareVersions(String version1, String version2) {
 // =============================================================================
 
 /** The apps and drivers to install: drivers, then the other apps, then the primary app last (it replaces this code). */
+/** A location is installable only on this project's releases and without path-climbing segments. */
+Boolean updateLocationAllowed(String location) {
+  return location.startsWith(UPDATE_LOCATION_PREFIX) && !location.contains('..')
+}
+
 List<Map> buildMaintenanceQueue(Map manifest) {
+  Boolean rejected = false
   List<Map> drivers = []
   List<Map> apps = []
   Map primary = null
   (manifest?.drivers instanceof Collection ? (Collection)manifest.drivers : []).each { Object value ->
     if(value instanceof Map && ((Map)value).location) {
       Map entry = (Map)value
-      if(!entry.location.toString().startsWith(UPDATE_LOCATION_PREFIX)) {
-        logWarn("Skipping ${entry.name} in the update manifest: its location is not on the project's GitHub releases")
+      if(!updateLocationAllowed(entry.location.toString())) {
+        logWarn("Rejecting ${entry.name} in the update manifest: its location is not on the project's GitHub releases")
+        rejected = true
         return
       }
       drivers << [kind: 'driver', name: entry.name?.toString(), namespace: (entry.namespace ?: 'dwinks').toString(), location: entry.location.toString(), primary: false]
@@ -12646,8 +12670,9 @@ List<Map> buildMaintenanceQueue(Map manifest) {
   (manifest?.apps instanceof Collection ? (Collection)manifest.apps : []).each { Object value ->
     if(value instanceof Map && ((Map)value).location) {
       Map entry = (Map)value
-      if(!entry.location.toString().startsWith(UPDATE_LOCATION_PREFIX)) {
-        logWarn("Skipping ${entry.name} in the update manifest: its location is not on the project's GitHub releases")
+      if(!updateLocationAllowed(entry.location.toString())) {
+        logWarn("Rejecting ${entry.name} in the update manifest: its location is not on the project's GitHub releases")
+        rejected = true
         return
       }
       Map item = [kind: 'app', name: entry.name?.toString(), namespace: (entry.namespace ?: 'dwinks').toString(), location: entry.location.toString(),
@@ -12655,6 +12680,8 @@ List<Map> buildMaintenanceQueue(Map manifest) {
       if(item.primary == true && primary == null) { primary = item } else { item.primary = false; apps << item }
     }
   }
+  // One untrusted entry voids the whole manifest, so a partial update is never installed or reported as a success.
+  if(rejected) { return [] }
   List<Map> queue = []
   queue.addAll(drivers)
   queue.addAll(apps)
@@ -12676,7 +12703,7 @@ void installUpdate() {
     return
   }
   List<Map> queue = buildMaintenanceQueue((Map)state.latestManifest)
-  if(queue.isEmpty()) { logWarn('The update manifest lists no apps or drivers to install'); return }
+  if(queue.isEmpty()) { logWarn('The update manifest lists no installable apps or drivers; nothing was installed'); return }
   Map job = [id: UUID.randomUUID().toString(), op: 'installUpdate', version: state.latestVersion?.toString(), queue: queue, index: 0,
     verifyIndex: 0, phase: 'prepare', errors: [], updated: false, stage: 'start', deadline: now() + MAINTENANCE_STEP_DEADLINE_MS]
   Boolean started = false
