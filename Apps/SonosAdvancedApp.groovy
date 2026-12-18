@@ -436,10 +436,10 @@ preferences {
 @Field static final Long MAINTENANCE_STEP_DEADLINE_MS = 420000L
 @Field static final String PRIMARY_APP_NAME = 'Sonos Advanced Controller'
 /** The updater installs only code served from this project's GitHub releases. */
-@Field static final String UPDATE_LOCATION_PREFIX = 'https://github.com/' + UPDATE_REPOSITORY + '/releases/download/'
-/** The GitHub repository the manifest and every installable file come from; a fork changes this one value. */
-@Field static final String UPDATE_REPOSITORY = 'DanielWinks/Hubitat-Public'
-@Field static final String PACKAGE_MANIFEST_URL = 'https://raw.githubusercontent.com/' + UPDATE_REPOSITORY + '/main/PackageManifests/SonosAdvancedController/packageManifest.json'
+@Field static final String UPDATE_LOCATION_PREFIX = 'https://github.com/DanielWinks/Hubitat-Public/releases/download/'
+// A fork changes the repository in PACKAGE_MANIFEST_URL and UPDATE_LOCATION_PREFIX together. The hub compiler rejects one
+// @Field static initializer that refers to another, so each is a literal.
+@Field static final String PACKAGE_MANIFEST_URL = 'https://raw.githubusercontent.com/DanielWinks/Hubitat-Public/main/PackageManifests/SonosAdvancedController/packageManifest.json'
 @Field static final String ZGT_LAST_REPORT_STATE_KEY = 'zgtLastReport'
 @Field static final String ZGT_PAYLOAD_STATE_KEY = 'zgtPayload'
 @Field static final String PLAYER_PREFERENCES_BY_DNI_STATE_KEY = 'playerPreferencesByDni'
