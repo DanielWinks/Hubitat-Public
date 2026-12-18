@@ -1317,6 +1317,7 @@ Map mainPage() {
     if(state.updateAvailable == true) {
       section('Update Available') {
         paragraph displayNewUiUpdateNotice()
+        if(state.updateError) { paragraph "<b>${state.updateError}</b>" }
       }
     }
   }
@@ -1991,6 +1992,7 @@ void drainPlayerProvisioningRequests() {
         ChildDeviceWrapper player = dni ? app.getChildDevice(dni) : null
         if(player && player.getDataValue('id')) {
           app.deleteChildDevice(dni)
+          withMemoryMap(PLAY_MODE_LATEST_MEMORY_KEY) { Map<String, Map> latest -> latest.remove(dni) }
           evictZgtSubscriber(dni, 'player deleted')
         }
       }
@@ -12645,12 +12647,14 @@ Integer compareVersions(String version1, String version2) {
 // receives it posts it in the same execution.
 // =============================================================================
 
-/** The apps and drivers to install: drivers, then the other apps, then the primary app last (it replaces this code). */
-/** A location is installable only on this project's releases and without path-climbing segments. */
+/** A location is installable only on this project's releases and without path-climbing segments, encoded or not. */
 Boolean updateLocationAllowed(String location) {
-  return location.startsWith(UPDATE_LOCATION_PREFIX) && !location.contains('..')
+  String lower = location.toLowerCase()
+  return location.startsWith(UPDATE_LOCATION_PREFIX) && !lower.contains('..') && !lower.contains('%2e') &&
+    !lower.contains('%2f') && !lower.contains('%5c') && !location.contains('\\')
 }
 
+/** The apps and drivers to install: drivers, then the other apps, then the primary app last (it replaces this code). */
 List<Map> buildMaintenanceQueue(Map manifest) {
   Boolean rejected = false
   List<Map> drivers = []
@@ -12703,7 +12707,12 @@ void installUpdate() {
     return
   }
   List<Map> queue = buildMaintenanceQueue((Map)state.latestManifest)
-  if(queue.isEmpty()) { logWarn('The update manifest lists no installable apps or drivers; nothing was installed'); return }
+  if(queue.isEmpty()) {
+    state.updateError = 'The update was not installed: its manifest lists a file outside this project\'s releases, or no files.'
+    logWarn('The update manifest lists no installable apps or drivers; nothing was installed')
+    return
+  }
+  state.remove('updateError')
   Map job = [id: UUID.randomUUID().toString(), op: 'installUpdate', version: state.latestVersion?.toString(), queue: queue, index: 0,
     verifyIndex: 0, phase: 'prepare', errors: [], updated: false, stage: 'start', deadline: now() + MAINTENANCE_STEP_DEADLINE_MS]
   Boolean started = false

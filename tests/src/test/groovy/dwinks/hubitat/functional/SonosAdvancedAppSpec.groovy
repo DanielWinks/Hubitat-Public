@@ -3720,9 +3720,11 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.atomicState.maintenanceWork == null
     appScript.asyncCalls.isEmpty()
     appScript.state.updateAvailable == true
+    appScript.state.updateError
 
     where:
     locationValue << ['http://evil/App.groovy',
+      'https://github.com/DanielWinks/Hubitat-Public/releases/download/%2e%2e/%2E%2e/x/App.groovy',
       'https://github.com/DanielWinks/Hubitat-Public/releases/download/../../../evil/App.groovy']
   }
 
@@ -9274,6 +9276,20 @@ class SonosAdvancedAppSpec extends Specification {
 
     then:
     coordinator.controlSyncs.isEmpty()
+  }
+
+  def "play-mode switch syncs always carry the newest recorded values"() {
+    given:
+    seedAvtRegistry()
+    coordinator.controlSyncs.clear()
+
+    when:
+    appScript.applyAvtEvents('DNI-RINCON_COORD', [[name: 'currentShuffleMode', value: 'on']])
+    appScript.applyAvtEvents('DNI-RINCON_COORD', [[name: 'currentShuffleMode', value: 'off']])
+
+    then:
+    coordinator.controlSyncs.last().currentShuffleMode == 'off'
+    coordinator.controlSyncs.every { Map sync -> sync.currentShuffleMode in ['on', 'off'] }
   }
 
   def "AVT artwork is rendered and group preference controls only group size attributes"() {
