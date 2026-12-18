@@ -433,6 +433,8 @@ preferences {
 @Field static final String MAINTENANCE_WORK_KEY = 'maintenanceWork'
 @Field static final Long MAINTENANCE_STEP_DEADLINE_MS = 420000L
 @Field static final String PRIMARY_APP_NAME = 'Sonos Advanced Controller'
+/** The updater installs only code served from this project's GitHub releases. */
+@Field static final String UPDATE_LOCATION_PREFIX = 'https://github.com/DanielWinks/Hubitat-Public/releases/download/'
 @Field static final String PACKAGE_MANIFEST_URL = 'https://raw.githubusercontent.com/DanielWinks/Hubitat-Public/main/PackageManifests/SonosAdvancedController/packageManifest.json'
 @Field static final String ZGT_LAST_REPORT_STATE_KEY = 'zgtLastReport'
 @Field static final String ZGT_PAYLOAD_STATE_KEY = 'zgtPayload'
@@ -10684,6 +10686,7 @@ void sendAvtEventsToDni(String dni, List<Map> events, Boolean groupDevice, Strin
     String sourceRincon = crossDeviceWrite ? resolvePlayerRinconByDni(sourceDni) : null
     String targetRincon = crossDeviceWrite ? resolvePlayerRinconByDni(dni) : null
     ConcurrentHashMap<String, Map> owners = avtDestOwnerMap()
+    Map playModeValues = [:]
     synchronized(appLock("avt:dest:${dni}".toString())) {
       Map owner = owners.get(dni)
       if(replayGeneration != null) {
@@ -10709,18 +10712,16 @@ void sendAvtEventsToDni(String dni, List<Map> events, Boolean groupDevice, Strin
           return
         }
       }
-      Map playModeValues = [:]
       formatUpnpEventsForDni(events, null, dni, false).each { Map event ->
         String name = event.name.toString()
         if(isPlayerAttributeDisabledByDni(dni, name)) { return }
         if(!sendChildEventByDni(dni, name, event.value)) { refusedNames << (event.sourceName ?: name).toString() }
         else if(PLAY_MODE_CONTROL_ATTRIBUTES.contains(name)) { playModeValues[name] = event.value }
       }
-      // The player mirrors these onto its component switches, one call per batch. That call only writes child
-      // events and never calls back into the app, so it stays inside the lock like the RC sync. A refused
-      // attribute is skipped so a switch never runs ahead of its player.
-      if(!playModeValues.isEmpty()) { syncPlayerControlChildren(dni, playModeValues) }
     }
+    // The player mirrors these onto its component switches, one call per batch, after the app lock is released
+    // because it is a call into a child. A refused attribute is skipped so a switch never runs ahead of its player.
+    if(!playModeValues.isEmpty()) { syncPlayerControlChildren(dni, playModeValues) }
     if(!refusedNames.isEmpty()) {
       clearCoordinatorAvtSentValues(sourceDni, dni, refusedNames)
     }
@@ -12635,12 +12636,20 @@ List<Map> buildMaintenanceQueue(Map manifest) {
   (manifest?.drivers instanceof Collection ? (Collection)manifest.drivers : []).each { Object value ->
     if(value instanceof Map && ((Map)value).location) {
       Map entry = (Map)value
+      if(!entry.location.toString().startsWith(UPDATE_LOCATION_PREFIX)) {
+        logWarn("Skipping ${entry.name} in the update manifest: its location is not on the project's GitHub releases")
+        return
+      }
       drivers << [kind: 'driver', name: entry.name?.toString(), namespace: (entry.namespace ?: 'dwinks').toString(), location: entry.location.toString(), primary: false]
     }
   }
   (manifest?.apps instanceof Collection ? (Collection)manifest.apps : []).each { Object value ->
     if(value instanceof Map && ((Map)value).location) {
       Map entry = (Map)value
+      if(!entry.location.toString().startsWith(UPDATE_LOCATION_PREFIX)) {
+        logWarn("Skipping ${entry.name} in the update manifest: its location is not on the project's GitHub releases")
+        return
+      }
       Map item = [kind: 'app', name: entry.name?.toString(), namespace: (entry.namespace ?: 'dwinks').toString(), location: entry.location.toString(),
         primary: entry.primary == true || entry.name?.toString() == PRIMARY_APP_NAME]
       if(item.primary == true && primary == null) { primary = item } else { item.primary = false; apps << item }
@@ -12766,7 +12775,9 @@ void maintenanceVerifyNext(Map job) {
 void maintenanceHttpCallback(AsyncResponse response, Map data) {
   Map job = claimMaintenanceStep(data)
   if(job == null) {
-    logDebug("Ignoring stale maintenance callback request=${data?.requestId ?: 'unknown'} stage=${data?.stage ?: 'unknown'}")
+    Object storedNow = atomicState[MAINTENANCE_WORK_KEY]
+    Map storedRecord = storedNow instanceof Map ? (Map)storedNow : null
+    logDebug("Ignoring stale maintenance callback request=${data?.requestId ?: 'unknown'} stage=${data?.stage ?: 'unknown'}; stored stage=${storedRecord?.stage ?: 'none'} request=${storedRecord?.activeRequestId ?: 'none'} index=${storedRecord?.index ?: 'none'}")
     return
   }
   String stage = data.stage?.toString()
@@ -12811,6 +12822,16 @@ void maintenanceHttpCallback(AsyncResponse response, Map data) {
       if(payload.version == null) { maintenanceItemFailed(job, 'could not read its installed code version'); return }
       job.codeVersion = payload.version
       maintenanceDownloadItem(job)
+      return
+    }
+    if(stage == 'recheck') {
+      Map payload = ok && response.getJson() instanceof Map ? (Map)response.getJson() : [:]
+      if(payload.version != null && payload.version != job.codeVersion) {
+        logInfo("Update of ${maintenanceCurrentItem(job)?.name} was applied although its confirmation was lost")
+        job.updated = true
+        job.index = (job.index as Integer) + 1
+        maintenanceInstallNext(job)
+      } else { maintenanceItemFailed(job, 'timed out and was not applied') }
       return
     }
     if(stage == 'download') {
@@ -12912,6 +12933,12 @@ void maintenanceWatchdog(Map data) {
     job.updated = true
     job.index = (job.index as Integer) + 1
     maintenanceFinish(job)
+    return
+  }
+  if(item != null && job.codeId != null && job.codeVersion != null && job.stage in ['download', 'install']) {
+    // The file may have been installed even though its callback was lost: re-read its code version before failing it.
+    String path = item.kind == 'app' ? '/app/ajax/code' : '/driver/ajax/code'
+    maintenanceRequest(job, 'recheck', [uri: 'http://127.0.0.1:8080', path: path, query: [id: job.codeId], headers: hubSessionHeaders(), timeout: 15, ignoreSSLIssues: true])
     return
   }
   logWarn("Maintenance stage ${job.stage} timed out")

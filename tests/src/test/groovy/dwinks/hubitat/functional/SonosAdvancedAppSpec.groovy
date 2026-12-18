@@ -3494,9 +3494,9 @@ class SonosAdvancedAppSpec extends Specification {
 
   private Map updaterManifest() {
     [version: '9.9.9',
-     drivers: [[name: 'Drv', namespace: 'dwinks', location: 'http://files/Drv.groovy']],
-     apps: [[name: 'Sonos Advanced Controller', namespace: 'dwinks', location: 'http://files/App.groovy', primary: true],
-            [name: 'Child App', namespace: 'dwinks', location: 'http://files/Child.groovy']]]
+     drivers: [[name: 'Drv', namespace: 'dwinks', location: 'https://github.com/DanielWinks/Hubitat-Public/releases/download/Drv.groovy']],
+     apps: [[name: 'Sonos Advanced Controller', namespace: 'dwinks', location: 'https://github.com/DanielWinks/Hubitat-Public/releases/download/App.groovy', primary: true],
+            [name: 'Child App', namespace: 'dwinks', location: 'https://github.com/DanielWinks/Hubitat-Public/releases/download/Child.groovy']]]
   }
 
   /** Answers every queued async request the way the hub and file host would, recording the order of the installs. */
@@ -3652,7 +3652,8 @@ class SonosAdvancedAppSpec extends Specification {
     given:
     appScript.atomicState.maintenanceWork = [id: 'job', phase: 'install', stage: 'download', activeRequestId: 'older', version: '9.9.9',
       errors: [], index: 1, updated: false, deadline: appScript.now() + 60000L,
-      queue: [[kind: 'driver', name: 'Drv', namespace: 'dwinks'], [kind: 'driver', name: 'Drv2', namespace: 'dwinks']]]
+      queue: [[kind: 'driver', name: 'Drv', namespace: 'dwinks'], [kind: 'driver', name: 'Drv2', namespace: 'dwinks'],
+        [kind: 'driver', name: 'Drv3', namespace: 'dwinks', location: 'https://github.com/DanielWinks/Hubitat-Public/releases/download/Drv3.groovy']]]
 
     when: 'the record is live and its request id differs'
     appScript.maintenanceWatchdog([jobId: 'job', requestId: 'newer'])
@@ -3665,8 +3666,33 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.atomicState.maintenanceWork = appScript.atomicState.maintenanceWork + [deadline: appScript.now() - 1L]
     appScript.maintenanceWatchdog([jobId: 'job', requestId: 'newer'])
 
-    then: 'the stuck step is failed and the job moves on'
-    appScript.atomicState.maintenanceWork == null || appScript.atomicState.maintenanceWork.activeRequestId != 'older'
+    then: 'the stuck step is failed and the job moves on to the next item'
+    appScript.atomicState.maintenanceWork.errors.size() == 1
+    appScript.atomicState.maintenanceWork.index == 2
+    appScript.asyncCalls.size() == 1
+    appScript.asyncCalls[0].params.uri.endsWith('Drv3.groovy')
+  }
+
+  def "a recovered stall re-reads the code version and does not fail a file that was installed"() {
+    given:
+    appScript.atomicState.maintenanceWork = [id: 'job', phase: 'install', stage: 'download', activeRequestId: 'req', version: '9.9.9',
+      errors: [], index: 0, updated: false, codeId: 7, codeVersion: 5, appIds: [:], driverIds: [:], deadline: appScript.now() + 1000L,
+      queue: [[kind: 'driver', name: 'Drv', namespace: 'dwinks']]]
+
+    when:
+    appScript.maintenanceWatchdog([jobId: 'job', requestId: 'req'])
+    Map call = appScript.asyncCalls.remove(0)
+
+    then:
+    call.params.path == '/driver/ajax/code'
+    appScript.atomicState.maintenanceWork.stage == 'recheck'
+
+    when: 'the installed version moved on'
+    appScript.maintenanceHttpCallback(new AsyncResponse(status: 200, data: '{"version":6}'), call.data)
+
+    then:
+    appScript.atomicState.maintenanceWork == null
+    appScript.state.updateAvailable == false
   }
 
   def "form bodies are URL encoded strings that decode back exactly"() {

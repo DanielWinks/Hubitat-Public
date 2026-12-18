@@ -9662,8 +9662,9 @@ void sendTransportCommandAttempt(Map active) {
 void transportCommandSoapCallback(AsyncResponse response, Map data = null) {
   String faultCode = response?.status == 500 ? upnpSoapErrorCode(response) : null
   Boolean unsupportedTvStop = data?.tvStop == true && faultCode == '701'
-  // A UPnP fault on a skip means the speaker answered and refused it (for example no next track on a stream).
-  Boolean skipFault = faultCode != null && data?.command in ['skipToNextTrack', 'skipToPreviousTrack']
+  // A permanent UPnP fault on a skip (701 transition not available, 711) means the speaker answered and refused it,
+  // for example no next track on a stream. Other fault codes keep the normal retry path.
+  Boolean skipFault = faultCode in ['701', '711'] && data?.command in ['skipToNextTrack', 'skipToPreviousTrack']
   if(!unsupportedTvStop && !skipFault) { reportTransportEndpointFailure(response, data) }
   Boolean successStatus = response?.status == 200 && !response.hasError()
   Boolean confirmed = successStatus && transportSoapReply(response, data?.action?.toString()) != null
