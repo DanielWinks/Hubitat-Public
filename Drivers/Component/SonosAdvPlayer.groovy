@@ -2757,13 +2757,16 @@ void setTrack(String uri) {
 }
 void playTrack(String uri, Object volume = null) {
   BigDecimal normalizedVolume = normalizePublicPlaybackVolume(volume)
-  if(deferCommandToParentDuringGroupOperation('playTrack', [uri, normalizedVolume])) { return }
-  if(routeGroupedPlaybackCommandToCoordinator('playTrack', [uri, normalizedVolume])) { return }
+  // A clip plays on this speaker only, so it is decided here before any routing. Only the stream path follows the group
+  // coordinator; the app's playTrackStream case calls devicePlayTrack there, which never decides again.
   if(hasAudioClipCapability() == true && shouldUseAnnouncementAudioClip('playTrack')) {
     playerLoadAudioClip(uri, normalizedVolume, 0, null, false, false)
-  } else {
-    componentLoadStreamUrlLocal(uri, normalizedVolume)
+    return
   }
+  List args = [uri, normalizedVolume]
+  if(deferCommandToParentDuringGroupOperation('playTrackStream', args) ||
+      routeGroupedPlaybackCommandToCoordinator('playTrackStream', args)) { return }
+  componentLoadStreamUrlLocal(uri, normalizedVolume)
 }
 
 @CompileStatic
@@ -5077,12 +5080,16 @@ void componentRefresh(DeviceWrapper child) {
 }
 
 /**
- * Mirror the RC-driven mute, night-mode and speech-enhancement values onto their component switches.
- * The app calls this right after it publishes those attributes to this player, so the switches follow the
- * same ordered values. It only writes child events and never calls back into the parent.
+ * Mirror the app-published mute, night-mode, speech-enhancement and play-mode values onto their component
+ * switches. The app calls this right after it publishes those attributes to this player, so the switches follow
+ * the same ordered values. It only writes child events and never calls back into the parent.
  */
-void syncRcControlChildren(Map values) {
+void syncControlChildren(Map values) {
   if(values == null) { return }
+  if(values.currentCrossfadeMode != null) { sendChildEvent(getCrossfadeControlChild(), 'switch', values.currentCrossfadeMode) }
+  if(values.currentShuffleMode != null) { sendChildEvent(getShuffleControlChild(), 'switch', values.currentShuffleMode) }
+  if(values.currentRepeatOneMode != null) { sendChildEvent(getRepeatOneControlChild(), 'switch', values.currentRepeatOneMode) }
+  if(values.currentRepeatAllMode != null) { sendChildEvent(getRepeatAllControlChild(), 'switch', values.currentRepeatAllMode) }
   if(values.mute != null) { sendChildEvent(getMuteControlChild(), 'switch', values.mute == 'muted' ? 'on' : 'off') }
   if(values.nightMode != null) { sendChildEvent(getNightModeChild(), 'switch', values.nightMode) }
   if(values.speechEnhancement != null) { sendChildEvent(getSpeechEnhancementChild(), 'switch', values.speechEnhancement) }
@@ -5157,17 +5164,26 @@ void setNextArtistAlbumTrack(String nextArtistName, String nextAlbumName, String
   device.sendEvent(name: 'nextTrackName', value: nextTrackName ?: 'Not Available')
 }
 
-void updateChildBatteryStatus(Integer battery, String powerSource, BigDecimal temperature) {
-  if(getCreateBatteryStatusChildDevice()) {
-    ChildDeviceWrapper child = getBatteryStatusChild()
-    Map attributes = [
-      battery: [value: battery, unit: '%'],
-      powerSource: [value: powerSource],
-      temperature: [value: getTemperatureScale() == 'F' ? celsiusToFahrenheit(temperature) : temperature,
-        unit: getTemperatureScale()]
-    ]
-    child.applyStateBatch(JsonOutput.toJson(attributes))
+/**
+ * Apply battery fields reported in the household topology (BattPct, BattChg, BattTmp) to the Battery Status
+ * child. Only fields present are written, and a speaker that is not charging reads as on battery.
+ */
+void updateBatteryStatus(Map raw) {
+  if(raw == null || !getCreateBatteryStatusChildDevice()) { return }
+  ChildDeviceWrapper child = getBatteryStatusChild()
+  if(child == null) { return }
+  Map attributes = [:]
+  String pct = raw.BattPct?.toString()
+  if(pct?.isInteger()) { attributes.battery = [value: pct.toInteger(), unit: '%'] }
+  String charge = raw.BattChg?.toString()
+  if(charge) { attributes.powerSource = [value: charge == 'NOT_CHARGING' ? 'battery' : 'mains'] }
+  String temp = raw.BattTmp?.toString()
+  if(temp?.isNumber()) {
+    BigDecimal celsius = new BigDecimal(temp)
+    String scale = getTemperatureScale()
+    attributes.temperature = [value: scale == 'F' ? celsiusToFahrenheit(celsius) : celsius, unit: scale]
   }
+  if(!attributes.isEmpty()) { child.applyStateBatch(JsonOutput.toJson(attributes)) }
 }
 // =============================================================================
 // End Child device methods
@@ -5222,6 +5238,8 @@ void createRemoveCrossfadeChildDevice(Boolean create) {
           label: "Sonos Crossfade Control - ${(device.getDataValue('name') ?: device.displayName)}"]
       )
       child.updateDataValue('command', 'Crossfade')
+      // The driver forwards only changes, so a new switch starts from the speaker's current value.
+      sendChildEvent(child, 'switch', getDeviceCurrentStateValue('currentCrossfadeMode'))
     } catch (UnknownDeviceTypeException e) {
       logException('createRemoveCrossfadeChildDevice', e)
     }
@@ -5239,6 +5257,8 @@ void createRemoveShuffleChildDevice(Boolean create) {
           label: "Sonos Shuffle Control - ${(device.getDataValue('name') ?: device.displayName)}"]
       )
       child.updateDataValue('command', 'Shuffle')
+      // The driver forwards only changes, so a new switch starts from the speaker's current value.
+      sendChildEvent(child, 'switch', getDeviceCurrentStateValue('currentShuffleMode'))
     } catch (UnknownDeviceTypeException e) {
       logException('createRemoveShuffleChildDevice', e)
     }
@@ -5256,6 +5276,8 @@ void createRemoveRepeatOneChildDevice(Boolean create) {
           label: "Sonos RepeatOne Control - ${(device.getDataValue('name') ?: device.displayName)}"]
       )
       child.updateDataValue('command', 'RepeatOne')
+      // The driver forwards only changes, so a new switch starts from the speaker's current value.
+      sendChildEvent(child, 'switch', getDeviceCurrentStateValue('currentRepeatOneMode'))
       logDebug("ChildDNI = ${child.getDeviceNetworkId()}")
     } catch (UnknownDeviceTypeException e) {
       logException('createRemoveRepeatOneChildDevice', e)
@@ -5274,6 +5296,8 @@ void createRemoveRepeatAllChildDevice(Boolean create) {
           label: "Sonos RepeatAll Control - ${(device.getDataValue('name') ?: device.displayName)}"]
       )
       child.updateDataValue('command', 'RepeatAll')
+      // The driver forwards only changes, so a new switch starts from the speaker's current value.
+      sendChildEvent(child, 'switch', getDeviceCurrentStateValue('currentRepeatAllMode'))
     } catch (UnknownDeviceTypeException e) {
       logException('createRemoveRepeatAllChildDevice', e)
     }
@@ -5767,6 +5791,7 @@ Map<String, Object> zgtPayloadFromGroups(List<Map> groups) {
   // Sonos keeps a group's ID when its coordinator changes, so the ID need not start with the coordinator's RINCON.
   Map<String, String> groupIdsByCoordinator = [:]
   List<Map> endpoints = []
+  Map<String, Map<String, String>> batteryByRincon = [:]
   groups.each { Map group ->
     String coordinator = group?.coordinatorId?.toString()
     String groupId = group?.groupId?.toString()
@@ -5776,6 +5801,10 @@ Map<String, Object> zgtPayloadFromGroups(List<Map> groups) {
       ((List<Map>)group.members).each { Map member ->
         String rincon = member?.playerId?.toString()
         if(rincon && member.location) { endpoints << [id: rincon, location: member.location.toString()] }
+        if(rincon && member.moreInfo) {
+          Map<String, String> battery = parseBatteryMoreInfo(member.moreInfo.toString())
+          if(battery.containsKey('BattPct')) { batteryByRincon[rincon] = battery }
+        }
         member.secondaries?.each { Map satellite ->
           if(satellite.playerId && satellite.location) { endpoints << [id: satellite.playerId, location: satellite.location] }
         }
@@ -5789,7 +5818,7 @@ Map<String, Object> zgtPayloadFromGroups(List<Map> groups) {
     groupNamesById[groupId] = groupName
   }
   return [followersByCoordinator: followersByCoordinator, groupNamesById: groupNamesById,
-    groupIdsByCoordinator: groupIdsByCoordinator, endpoints: endpoints]
+    groupIdsByCoordinator: groupIdsByCoordinator, endpoints: endpoints, batteryByRincon: batteryByRincon]
 }
 
 /** Send the parsed ZGT snapshot straight to the parent app. */
@@ -6256,7 +6285,7 @@ List<Map> buildAvtEvents(Map<String, String> attrs, Map<String, Map<String, Obje
   return events
 }
 
-/** Play-mode reaches the app as its three device attributes, matching setPlayMode. */
+/** Play-mode reaches the app as its three device attributes. */
 @CompileStatic
 List<Map> buildPlayModeEvents(String playMode) {
   Map<String, List<String>> modes = [
@@ -6834,102 +6863,18 @@ Map parseRcFullSnapshot(String xmlString) {
   }
 }
 
+/** Battery fields from a ZoneGroupMember MoreInfo attribute ("BattTmp:23,BattPct:80,BattChg:NOT_CHARGING"). */
 @CompileStatic
-Map parseZoneGroupTopologySnapshot(String xmlString, String playerId) {
-  if(!playerId || !isPlausibleXmlPayload(xmlString)) { return null }
-  try {
-    XmlSlurper parser = new XmlSlurper()
-    GPathResult propertyset = parser.parseText(xmlString)
-    String stateXml = ((GPathResult)propertyset['property']['ZoneGroupState']).text()
-    if(!isPlausibleXmlPayload(stateXml)) { return null }
-    GPathResult stateXmlParsed = parser.parseText(stateXml)
-    GPathResult wrappedZoneGroups = (GPathResult)stateXmlParsed['ZoneGroups']
-    GPathResult zoneGroups = wrappedZoneGroups.size() > 0 ? wrappedZoneGroups : stateXmlParsed
-    String groupName = ((GPathResult)propertyset['property']['ZoneGroupName']).text().toString()
-    GPathResult playerGroup = null
-    GPathResult player = null
-    GPathResult groups = zoneGroups.children()
-    List<Map> householdGroups = []
-    for(GPathResult group : groups) {
-      String groupCoordinatorId = group['@Coordinator'].toString()
-      String groupId = group['@ID'].toString() ?: groupCoordinatorId
-      List<String> groupPlayerIds = []
-      List<String> groupPlayerNames = []
-      String coordinatorName = null
-      for(GPathResult member : group.children()) {
-        String memberId = member['@UUID'].toString()
-        String memberName = member['@ZoneName'].toString()
-        if(memberId == groupCoordinatorId) { coordinatorName = memberName }
-        if(member['@Invisible'].toString() != '1') {
-          groupPlayerIds.add(memberId)
-          groupPlayerNames.add(memberName)
-        }
-        if(memberId == playerId) {
-          playerGroup = group
-          player = member
-        }
-      }
-      String resolvedGroupName = group['@ZoneGroupName'].toString()
-      if(!resolvedGroupName && groupPlayerIds.contains(playerId)) { resolvedGroupName = groupName }
-      if(!resolvedGroupName) { resolvedGroupName = coordinatorName }
-      householdGroups.add([groupId: groupId, coordinatorId: groupCoordinatorId,
-        playerIds: groupPlayerIds, playerNames: groupPlayerNames, coordinatorName: coordinatorName,
-        groupName: resolvedGroupName])
+static Map<String, String> parseBatteryMoreInfo(String moreInfo) {
+  Map<String, String> battery = [:]
+  if(!moreInfo) { return battery }
+  moreInfo.split(',').each { String part ->
+    String[] entry = part.trim().split(':')
+    if(entry.length > 1 && (entry[0] == 'BattTmp' || entry[0] == 'BattPct' || entry[0] == 'BattChg')) {
+      battery[entry[0]] = entry[1].trim()
     }
-    if(playerGroup == null || player == null) {
-      List<String> observedMemberIds = []
-      for(GPathResult group : groups) {
-        for(GPathResult member : group.children()) {
-          observedMemberIds.add(member['@UUID'].toString())
-        }
-      }
-      logPayloadAtTrace("Player ${playerId} not found in parsed ZoneGroupTopology; observedMemberCount=${observedMemberIds.size()}; groups=${householdGroups.size()}",
-        "ZGT player lookup failed; requestedPlayerId=${playerId}; observedMemberIds=${observedMemberIds}; householdGroups=${householdGroups}")
-      return [playerFound: false, groupName: groupName, groups: householdGroups]
-    }
-
-    String coordinatorId = playerGroup['@Coordinator'].toString()
-    String coordinatorName = null
-    LinkedHashSet<String> visibleMemberIds = new LinkedHashSet<String>()
-    LinkedHashSet<String> memberNames = new LinkedHashSet<String>()
-    for(GPathResult member : playerGroup.children()) {
-      String memberId = member['@UUID'].toString()
-      if(memberId == coordinatorId) { coordinatorName = member['@ZoneName'].toString() }
-      if(member['@Invisible'].toString() == '1') { continue }
-      visibleMemberIds.add(memberId)
-      memberNames.add(member['@ZoneName'].toString())
-    }
-    List<String> visibleMemberIdList = new ArrayList<String>(visibleMemberIds)
-    List<String> sortedMemberIds = new ArrayList<String>(visibleMemberIds)
-    Collections.sort(sortedMemberIds)
-    Map<String, String> batteryData = [:]
-    String moreInfo = player['@MoreInfo'].toString()
-    if(moreInfo) {
-      for(String part : splitTokens(moreInfo, ',')) {
-        List<String> entry = splitTokens(part, ':')
-        if(entry.size() > 1 && (entry[0] == 'BattTmp' || entry[0] == 'BattPct' || entry[0] == 'BattChg')) {
-          batteryData[entry[0]] = entry[1]
-        }
-      }
-    }
-    String playerGroupId = playerGroup['@ID'].toString() ?: coordinatorId
-    Map playerGroupInfo = householdGroups.find { Map item -> item.groupId?.toString() == playerGroupId }
-    String playerGroupName = playerGroupInfo?.groupName?.toString()
-    return [playerFound: true, groupId: playerGroupId, coordinatorId: coordinatorId, coordinatorName: coordinatorName,
-      memberIds: sortedMemberIds, visibleMemberIds: visibleMemberIdList,
-      memberNames: new ArrayList<String>(memberNames),
-      groupName: playerGroupName, batteryData: batteryData, groups: householdGroups]
-  } catch(Exception e) {
-    logDebug("Could not inspect ZGT topology for ${playerId}: ${e.message}")
-    return null
   }
-}
-
-Map getZoneGroupTopologyForPlayer(String xmlString, String playerId) {
-  Map topology = parseZoneGroupTopologySnapshot(xmlString, playerId)
-  return topology?.playerFound == true
-      ? [coordinatorId: topology.coordinatorId, memberIds: topology.memberIds]
-      : null
+  return battery
 }
 
 LinkedHashMap getMapForRaw(String raw) {
@@ -7611,7 +7556,8 @@ void completeUpnpCurrent(Map entry, Map request, Map response, String error) {
     if(staleOwnerSid) { unsubscribeOrphanedSid(sidKey, staleOwnerSid) }
     completeStartupSubscription(request, startupSuccess, !retryScheduled)
     if(reportZgtLoss) { sendParentAppRequest('reportZgtSubscriptionLost') }
-    if(response?.status != 200) { reportSubscriptionEndpointFailure(request, "HTTP ${response?.status} ${error ?: ''}") }
+    // A 412 means the speaker answered and no longer knows the SID, so the endpoint is fine and needs no probe.
+    if(response?.status != 200 && response?.status != 412) { reportSubscriptionEndpointFailure(request, "HTTP ${response?.status} ${error ?: ''}") }
     Boolean released = false
     synchronized(entry.lock) {
       if(entry.active?.guid == request.guid && request.phase == 'complete') {
@@ -7976,6 +7922,39 @@ void repairMissingUpnpSubscriptions() {
   if(toRepair.isEmpty()) { return }
   logInfo("Recovering ${toRepair.size()} UPnP subscription(s): ${toRepair.join(', ')}")
   toRepair.each { String sidKey -> subscribeToUpnpSidKey(sidKey) }
+}
+
+/**
+ * After an unplanned WebSocket drop, renew every subscription this player should hold. A live lease is extended, a
+ * forgotten one is answered 412 and re-subscribed by the existing recovery path, and a missing one is subscribed.
+ */
+void verifyUpnpLeasesAfterReconnect() {
+  if(runtimeState[WS_SHUTDOWN_KEY] == true || !playerSetUpThisLoad() ||
+      !isWebsocketConnected() || runtimeState[ZGT_OFFLINE_REPORTED_RUNTIME_KEY] == true) {
+    return
+  }
+  ConcurrentHashMap<String, Boolean> retryPending = getUpnpRetryPending()
+  ConcurrentHashMap<String, Boolean> unsupported = getUpnpUnsupportedServices()
+  List<String> keys = expectedUpnpSidKeys().findAll { String sidKey ->
+    unsupported.get(sidKey) != Boolean.TRUE && retryPending.get(sidKey) != Boolean.TRUE && !hasUpnpWorkForSidKey(sidKey)
+  }
+  if(keys.isEmpty()) { return }
+  logInfo("Renewing ${keys.size()} UPnP subscription(s) after the WebSocket reconnected: ${keys.join(', ')}")
+  keys.each { String sidKey -> renewUpnpSidKey(sidKey) }
+}
+
+/** Renew one subscription through its own resubscribe method, which keeps that service's ownership and startup gates. */
+void renewUpnpSidKey(String sidKey) {
+  switch(sidKey) {
+    case 'avTransport': resubscribeToAVTransport(); break
+    case 'renderingControl': resubscribeToMrRcEvents(); break
+    case 'groupRenderingControl': resubscribeToMrGrcEvents(); break
+    case 'htControl': resubscribeToHtControlEvents(); break
+    case 'zgt': resubscribeToZgtEvents(); break
+    case 'alarmClock': resubscribeToAlarmClockEvents(); break
+    case CONTENT_DIRECTORY_SUBSCRIPTION_KEY: resubscribeToContentDirectory(); break
+    default: break
+  }
 }
 
 // Retained legacy schedule/callback names. Old HubAction responses carry no GUID
@@ -8753,46 +8732,9 @@ String getMuteState() {
 }
 
 
-@CompileStatic
-void setPlayMode(String playMode){
-  String oldRepeatOne = getCurrentRepeatOneMode()
-  String oldRepeatAll = getCurrentRepeatAllMode()
-  String oldShuffle = getCurrentShuffleMode()
-  String newRepeatOne, newRepeatAll, newShuffle
-  switch(playMode) {
-    case 'NORMAL':             newRepeatOne = 'off'; newRepeatAll = 'off'; newShuffle = 'off'; break
-    case 'REPEAT_ALL':         newRepeatOne = 'off'; newRepeatAll = 'on';  newShuffle = 'off'; break
-    case 'REPEAT_ONE':         newRepeatOne = 'on';  newRepeatAll = 'off'; newShuffle = 'off'; break
-    case 'SHUFFLE_NOREPEAT':   newRepeatOne = 'off'; newRepeatAll = 'off'; newShuffle = 'on';  break
-    case 'SHUFFLE':            newRepeatOne = 'off'; newRepeatAll = 'on';  newShuffle = 'on';  break
-    case 'SHUFFLE_REPEAT_ONE': newRepeatOne = 'on';  newRepeatAll = 'off'; newShuffle = 'on';  break
-    default: return
-  }
-  if(newRepeatOne == oldRepeatOne && newRepeatAll == oldRepeatAll && newShuffle == oldShuffle &&
-      !(newRepeatOne != oldRepeatOne) &&
-      !(newRepeatAll != oldRepeatAll) &&
-      !(newShuffle != oldShuffle)) { return }
-  if(newRepeatOne != null) { device.sendEvent(name: 'currentRepeatOneMode', value: newRepeatOne) }
-  if(newRepeatAll != null) { device.sendEvent(name: 'currentRepeatAllMode', value: newRepeatAll) }
-  if(newShuffle != null) { device.sendEvent(name: 'currentShuffleMode', value: newShuffle) }
-  sendChildEvent(getRepeatOneControlChild(), 'switch', newRepeatOne)
-  sendChildEvent(getRepeatAllControlChild(), 'switch', newRepeatAll)
-  sendChildEvent(getShuffleControlChild(), 'switch', newShuffle)
-  // Queue for batched group device update
-}
-
 String getCurrentRepeatOneMode() { return this.device.currentValue('currentRepeatOneMode') }
 String getCurrentRepeatAllMode() { return this.device.currentValue('currentRepeatAllMode') }
 String getCurrentShuffleMode() { return this.device.currentValue('currentShuffleMode') }
-
-@CompileStatic
-void setCrossfadeMode(String currentCrossfadeMode) {
-  if(!(currentCrossfadeMode != getCrossfadeMode())) { return }
-  if(currentCrossfadeMode != null) { device.sendEvent(name: 'currentCrossfadeMode', value: currentCrossfadeMode) }
-  sendChildEvent(getCrossfadeControlChild(), 'switch', currentCrossfadeMode)
-  // Queue for batched group device update
-}
-String getCrossfadeMode() { return this.device.currentValue('currentCrossfadeMode') }
 
 @CompileStatic
 void setCurrentTrackDuration(String currentTrackDuration){
@@ -9265,13 +9207,19 @@ void webSocketStatus(String message) {
     unschedule('websocketConnectWatchdog')
     unschedule('retryWebSocketConnection')
     runtimeState.websocketOpenedAt = (now() / 1000L) as Long
-    runtimeState.remove(WS_DISCONNECTED_SINCE_KEY)
+    // Only an unplanned drop sets this marker; startup and deliberate closes never do.
+    Object droppedAt = runtimeState.remove(WS_DISCONNECTED_SINCE_KEY)
     runtimeState.remove(WS_RETRY_SCHEDULED_KEY)
     runtimeState.wsRetryCount = 0 // Reset retry counter on successful connection
     setWebSocketStatus('open')
     if(playerSetUpThisLoad()) {
       if(runtimeState.remove(ZGT_OFFLINE_REPORTED_RUNTIME_KEY) != null) { reevaluateZgtElection() }
-      if(!recoverableUpnpSidKeys().isEmpty()) {
+      if(droppedAt != null) {
+        // The speaker may have restarted while the socket was down and forgotten every subscription, so a held lease
+        // that still looks valid proves nothing. Renew each one; the speaker answers 412 for a forgotten SID. The
+        // delay is spread per device so six players reconnecting together do not renew in the same second.
+        runIn(2 + Math.abs(device.deviceNetworkId.hashCode() % 8), 'verifyUpnpLeasesAfterReconnect', [overwrite: true])
+      } else if(!recoverableUpnpSidKeys().isEmpty()) {
         runIn(2, 'repairMissingUpnpSubscriptions', [overwrite: true])
       }
     }
@@ -9712,8 +9660,11 @@ void sendTransportCommandAttempt(Map active) {
 }
 
 void transportCommandSoapCallback(AsyncResponse response, Map data = null) {
-  Boolean unsupportedTvStop = data?.tvStop == true && response?.status == 500 && upnpSoapErrorCode(response) == '701'
-  if(!unsupportedTvStop) { reportTransportEndpointFailure(response, data) }
+  String faultCode = response?.status == 500 ? upnpSoapErrorCode(response) : null
+  Boolean unsupportedTvStop = data?.tvStop == true && faultCode == '701'
+  // A UPnP fault on a skip means the speaker answered and refused it (for example no next track on a stream).
+  Boolean skipFault = faultCode != null && data?.command in ['skipToNextTrack', 'skipToPreviousTrack']
+  if(!unsupportedTvStop && !skipFault) { reportTransportEndpointFailure(response, data) }
   Boolean successStatus = response?.status == 200 && !response.hasError()
   Boolean confirmed = successStatus && transportSoapReply(response, data?.action?.toString()) != null
   if(successStatus && !confirmed) {
@@ -9732,11 +9683,17 @@ void transportCommandSoapCallback(AsyncResponse response, Map data = null) {
       finishTransportCommand(active, false, 'Sonos rejected Stop on TV input (UPnP 701); no retry')
       return
     }
+    if(skipFault) {
+      // A fault proves the skip did not happen, so there is nothing to wait for or resend; free the slot so a
+      // queued Pause/Stop is not held until the transport deadline.
+      finishTransportCommand(active, false, "Sonos rejected ${data?.action} (UPnP ${faultCode}); no retry")
+      return
+    }
     Integer responseStatus = response?.status as Integer
     Boolean definiteRejection = responseStatus != null && responseStatus >= 400 &&
         responseStatus < 500 && !(responseStatus in [408, 425, 429])
     active.lastFailureReason = successStatus ? "UPnP ${data?.action} returned an invalid SOAP reply" :
-        "UPnP ${data?.action} failed (HTTP ${responseStatus}): ${response?.getErrorMessage()}"
+        "UPnP ${data?.action} failed (${describeSoapFailure(response)})"
     // A skip may have taken effect even when its response failed. Only retry when a
     // permanent client-error status proves the speaker rejected the request.
     active.rejected = definiteRejection

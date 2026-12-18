@@ -78,7 +78,9 @@ class SonosAppPlayerDouble extends ChildDeviceWrapper {
   List<Map> controlSyncs = []
   Integer preferenceRefreshes = 0
   void sendPlayerPreferencesToParent() { preferenceRefreshes++ }
-  void syncRcControlChildren(Map values) { controlSyncs << new LinkedHashMap(values) }
+  void syncControlChildren(Map values) { controlSyncs << new LinkedHashMap(values) }
+  List<Map> batteryUpdates = []
+  void updateBatteryStatus(Map values) { batteryUpdates << new LinkedHashMap(values) }
 
   Map favoritesMap = [:]
   Map playlistsMap = [:]
@@ -927,6 +929,33 @@ class SonosAdvancedAppSpec extends Specification {
 
     then: 'the stale night-mode report was dropped and bass is not a control switch'
     coordinator.controlSyncs == [[mute: 'muted', nightMode: 'on', speechEnhancement: 'off']]
+  }
+
+  def "a ZGT report with battery data stores it outside the topology and delivers it only to battery players"() {
+    given:
+    coordinator.dataValues.hasBattery = 'false'
+    follower.dataValues.hasBattery = 'true'
+    Map base = [sourceDni: coordinator.deviceNetworkId, followersByCoordinator: ['RINCON_COORD': ['RINCON_FOLLOW']],
+      groupNamesById: ['RINCON_COORD:1': 'Group']]
+
+    when:
+    appScript.setZgtPayload(new LinkedHashMap(base))
+    Object plain = appScript.atomicState.zgtPayload
+
+    appScript.setZgtPayload(base + [epoch: 1L, sequence: 2L,
+      batteryByRincon: ['RINCON_FOLLOW': [BattPct: '55', BattChg: 'NOT_CHARGING', BattTmp: '23'],
+        'RINCON_COORD': [BattPct: '90']]])
+
+    then: 'the stored topology is unchanged by battery data, and one delivery is pending'
+    appScript.atomicState.zgtPayload == plain
+    appScript.scheduled.count { List job -> job[1] == 'deliverBatteryStatus' } == 1
+
+    when:
+    runScheduledCallbacks(['deliverBatteryStatus'])
+
+    then: 'only the player flagged as battery powered is updated'
+    follower.batteryUpdates == [[BattPct: '55', BattChg: 'NOT_CHARGING', BattTmp: '23']]
+    coordinator.batteryUpdates.isEmpty()
   }
 
   def "RC bass, treble, loudness and mode events are published without becoming readings"() {
@@ -1892,6 +1921,64 @@ class SonosAdvancedAppSpec extends Specification {
     [coordinator, follower, extra].every { it.commands.every { command -> command.name != 'play' } }
   }
 
+  def "on() assembles without a speaker Sonos no longer lists and still releases the waiting playback"() {
+    given:
+    group.dataValues.playerIds = 'RINCON_FOLLOW,RINCON_SECOND'
+    makeCoordinatorSolo()
+    makeFollowerSolo()
+    reportZgt(['RINCON_COORD': 'RINCON_COORD', 'RINCON_FOLLOW': 'RINCON_FOLLOW', 'RINCON_EXTRA': 'RINCON_EXTRA'], false)
+
+    when:
+    appScript.processGroupCommandRequest([request: request('on')])
+    appScript.processGroupCommandRequest([request: request('play', [:], 2)])
+
+    then: 'the missing speaker is left out of the group that is created'
+    creates()*.playerIds == [['RINCON_COORD', 'RINCON_FOLLOW']]
+    appScript.pendingGroupAssembly('GROUP-DNI').absentPlayerIds == ['RINCON_SECOND']
+    appScript.logs.any { it.toString().contains('RINCON_SECOND') && it.toString().contains('not listed') }
+
+    when: 'the present follower joins'
+    coordinator.currentValues.groupPlayerIds = 'RINCON_COORD,RINCON_FOLLOW'
+    follower.currentValues.groupCoordinatorId = 'RINCON_COORD'
+    follower.currentValues.groupId = 'GROUP-C'
+    follower.currentValues.groupPlayerIds = 'RINCON_COORD,RINCON_FOLLOW'
+    appScript.evaluatePendingGroupAssemblies()
+    appScript.drainDeferredGroupOperationCommands()
+
+    then: 'the assembly is confirmed and the playback is not discarded'
+    appScript.pendingGroupAssembly('GROUP-DNI') == null
+    coordinator.commands.any { it.name == 'play' }
+  }
+
+  def "a speaker missing from the topology is not treated as absent before this load has seen a topology report"() {
+    expect:
+    appScript.absentGroupMembers(['RINCON_COORD', 'RINCON_FOLLOW'], 'RINCON_COORD', [followersByCoordinator: ['RINCON_COORD': []]]) == []
+
+    when:
+    appScript.appMemory().put('zgtLastUpdateAt', appScript.now())
+
+    then:
+    appScript.absentGroupMembers(['RINCON_COORD', 'RINCON_FOLLOW'], 'RINCON_COORD', [followersByCoordinator: ['RINCON_COORD': []]]) == ['RINCON_FOLLOW']
+    appScript.absentGroupMembers(['RINCON_COORD', 'RINCON_FOLLOW'], 'RINCON_COORD', [followersByCoordinator: ['RINCON_COORD': ['RINCON_FOLLOW']]]) == []
+    appScript.absentGroupMembers(['RINCON_COORD', 'RINCON_FOLLOW'], 'RINCON_COORD', null) == []
+  }
+
+  def "off() detaches only the preset members that follow this group's coordinator"() {
+    given:
+    reportZgt(topology)
+
+    when:
+    appScript.processGroupCommandRequest([request: request('off')])
+
+    then:
+    [coordinator, follower, extra].collectMany { it.commands.findAll { c -> c.name == 'playerModifyGroupMembers' } }.size() == detaches
+
+    where:
+    topology                                                                       || detaches
+    ['RINCON_EXTRA': 'RINCON_COORD,RINCON_EXTRA', 'RINCON_FOLLOW': 'RINCON_FOLLOW']  || 0
+    ['RINCON_COORD': 'RINCON_COORD,RINCON_FOLLOW']                                  || 1
+  }
+
   def "a code reload cannot replay playback from an assembly that was never confirmed"() {
     given:
     arrangeCoordinatorInOldGroup()
@@ -2701,6 +2788,8 @@ class SonosAdvancedAppSpec extends Specification {
     'playHighPriorityTrackStream'   | ['http://example.test/track.mp3', 10G]              | [[name: 'highPriorityTrack', args: ['http://example.test/track.mp3', 10G]]]
     'playHighPriorityTrackStream'   | ['http://example.test/track.mp3']                   | [[name: 'highPriorityTrack', args: ['http://example.test/track.mp3', null]]]
     'playHighPriorityTrackStream'   | ['http://example.test/track.mp3', -1G]              | [[name: 'highPriorityTrack', args: ['http://example.test/track.mp3', -1G]]]
+    'playTrackStream'               | ['http://example.test/track.mp3', 10G]              | [[name: 'devicePlayTrack', uri: 'http://example.test/track.mp3']]
+    'playTrackStream'               | []                                                  | []
   }
 
   def "player parent requests are acknowledged by the return value and processed from a new execution"() {
@@ -3400,6 +3489,236 @@ class SonosAdvancedAppSpec extends Specification {
     !appScript.state.containsKey('lastSentChildState')
   }
 
+  // ---- Updater -----------------------------------------------------------------------------------------------
+  private static final String UPDATER_SOURCE = 'definition(name: "x") // ' + ('padding ' * 30)
+
+  private Map updaterManifest() {
+    [version: '9.9.9',
+     drivers: [[name: 'Drv', namespace: 'dwinks', location: 'http://files/Drv.groovy']],
+     apps: [[name: 'Sonos Advanced Controller', namespace: 'dwinks', location: 'http://files/App.groovy', primary: true],
+            [name: 'Child App', namespace: 'dwinks', location: 'http://files/Child.groovy']]]
+  }
+
+  /** Answers every queued async request the way the hub and file host would, recording the order of the installs. */
+  private List<Map> pumpUpdater(Closure override = null) {
+    List<Map> installs = []
+    Integer guard = 0
+    while(!appScript.asyncCalls.isEmpty() && guard++ < 200) {
+      Map call = appScript.asyncCalls.remove(0)
+      Map work = appScript.atomicState.maintenanceWork as Map
+      // The record must already name this request before it leaves, or a fast response would be discarded as stale.
+      assert work?.activeRequestId == call.data.requestId
+      assert !appScript.state.containsKey('maintenanceJob')
+      AsyncResponse response = override?.call(call) ?: updaterResponse(call, installs)
+      appScript."${call.cb}"(response, call.data)
+    }
+    return installs
+  }
+
+  private AsyncResponse updaterResponse(Map call, List<Map> installs) {
+    String stage = call.data.stage
+    switch(stage) {
+      case 'login': return new AsyncResponse(status: 200, headers: ['Set-Cookie': 'session=abc; Path=/'], data: '')
+      case 'verify':
+      case 'download': return new AsyncResponse(status: 200, data: UPDATER_SOURCE)
+      case 'appList': return new AsyncResponse(status: 200, data: JsonOutput.toJson([[id: 5, name: 'Sonos Advanced Controller', namespace: 'dwinks']]))
+      case 'driverList': return new AsyncResponse(status: 200, data: JsonOutput.toJson([drivers: [[id: 7, type: 'usr', name: 'Drv', namespace: 'dwinks']]]))
+      case 'codeVersion': return new AsyncResponse(status: 200, data: JsonOutput.toJson([version: 3]))
+      case 'install':
+        installs << [path: call.params.path, body: call.params.body]
+        return call.params.path.endsWith('/save') ? new AsyncResponse(status: 302, headers: [Location: '/app/editor/1'], data: '') :
+          new AsyncResponse(status: 200, data: JsonOutput.toJson([status: 'success']))
+    }
+    return new AsyncResponse(status: 500, data: '')
+  }
+
+  def "update installs every driver and app, creates missing code and updates the primary app last"() {
+    given:
+    appScript.state.updateAvailable = true
+    appScript.state.latestVersion = '9.9.9'
+    appScript.state.latestManifest = updaterManifest()
+    appScript.clearHubCookie()
+
+    when:
+    appScript.installUpdate()
+    List<Map> installs = pumpUpdater()
+
+    then:
+    installs*.path == ['/driver/ajax/update', '/app/save', '/app/ajax/update']
+    installs.every { it.body instanceof String }
+    installs[2].body.startsWith('id=5&version=3&source=')
+    java.net.URLDecoder.decode(installs[2].body.substring(installs[2].body.indexOf('source=') + 7), 'UTF-8') == UPDATER_SOURCE
+    appScript.atomicState.maintenanceWork == null
+    appScript.state.updateAvailable == false
+  }
+
+  def "update downloads every file before installing anything and installs nothing when one is missing"() {
+    given:
+    appScript.state.updateAvailable = true
+    appScript.state.latestVersion = '9.9.9'
+    appScript.state.latestManifest = updaterManifest()
+    appScript.clearHubCookie()
+
+    when:
+    appScript.installUpdate()
+    List<Map> installs = pumpUpdater { Map call ->
+      call.data.stage == 'verify' && call.params.uri.contains('Child') ? new AsyncResponse(status: 404, data: 'Not Found') : null
+    }
+
+    then:
+    installs.isEmpty()
+    appScript.atomicState.maintenanceWork == null
+    appScript.state.updateAvailable == true
+  }
+
+  def "a failed primary update keeps the update offered and clears the work record"() {
+    given:
+    appScript.state.updateAvailable = true
+    appScript.state.latestVersion = '9.9.9'
+    appScript.state.latestManifest = updaterManifest()
+    appScript.clearHubCookie()
+
+    when:
+    appScript.installUpdate()
+    List<Map> installs = pumpUpdater { Map call ->
+      call.data.stage == 'install' && call.params.path == '/app/ajax/update' ? new AsyncResponse(status: 200, data: JsonOutput.toJson([status: 'error'])) : null
+    }
+
+    then:
+    installs.size() == 2
+    appScript.atomicState.maintenanceWork == null
+    appScript.state.updateAvailable == true
+  }
+
+  def "a stale or duplicate maintenance callback is ignored"() {
+    given:
+    appScript.state.updateAvailable = true
+    appScript.state.latestVersion = '9.9.9'
+    appScript.state.latestManifest = updaterManifest()
+    appScript.clearHubCookie()
+    appScript.installUpdate()
+    Map call = appScript.asyncCalls.remove(0)
+
+    when:
+    appScript.maintenanceHttpCallback(new AsyncResponse(status: 200, headers: ['Set-Cookie': 'a=b'], data: ''), call.data)
+    Integer after = appScript.asyncCalls.size()
+    appScript.maintenanceHttpCallback(new AsyncResponse(status: 200, headers: ['Set-Cookie': 'a=b'], data: ''), call.data)
+
+    then:
+    after == 1
+    appScript.asyncCalls.size() == 1
+  }
+
+  def "an expired work record allows a new install and a live one blocks it"() {
+    given:
+    appScript.state.updateAvailable = true
+    appScript.state.latestVersion = '9.9.9'
+    appScript.state.latestManifest = updaterManifest()
+    appScript.atomicState.maintenanceWork = [id: 'old', deadline: appScript.now() - 1L]
+
+    when:
+    appScript.installUpdate()
+
+    then:
+    appScript.atomicState.maintenanceWork.id != 'old'
+
+    when:
+    String liveId = appScript.atomicState.maintenanceWork.id
+    appScript.installUpdate()
+
+    then:
+    appScript.atomicState.maintenanceWork.id == liveId
+  }
+
+  def "the watchdog finishes a primary update that was applied even though its callback never arrived"() {
+    given:
+    appScript.state.updateAvailable = true
+    appScript.state.latestVersion = '9.9.9'
+    appScript.state.latestManifest = updaterManifest()
+    appScript.metaClass.getCurrentVersion = { -> '9.9.9' }
+    appScript.atomicState.maintenanceWork = [id: 'job', phase: 'install', stage: 'install', activeRequestId: 'req', version: '9.9.9',
+      errors: [], index: 2, updated: false, deadline: appScript.now() + 1000L,
+      queue: [[kind: 'driver', name: 'Drv'], [kind: 'app', name: 'Child App'], [kind: 'app', name: 'Sonos Advanced Controller', primary: true]]]
+
+    when:
+    appScript.maintenanceWatchdog([jobId: 'job', requestId: 'req'])
+
+    then:
+    appScript.atomicState.maintenanceWork == null
+    appScript.state.updateAvailable == false
+  }
+
+  def "the watchdog recovers a reverted record once its deadline has passed but leaves a live one alone"() {
+    given:
+    appScript.atomicState.maintenanceWork = [id: 'job', phase: 'install', stage: 'download', activeRequestId: 'older', version: '9.9.9',
+      errors: [], index: 1, updated: false, deadline: appScript.now() + 60000L,
+      queue: [[kind: 'driver', name: 'Drv', namespace: 'dwinks'], [kind: 'driver', name: 'Drv2', namespace: 'dwinks']]]
+
+    when: 'the record is live and its request id differs'
+    appScript.maintenanceWatchdog([jobId: 'job', requestId: 'newer'])
+
+    then:
+    appScript.atomicState.maintenanceWork.id == 'job'
+    appScript.atomicState.maintenanceWork.activeRequestId == 'older'
+
+    when: 'its deadline has passed'
+    appScript.atomicState.maintenanceWork = appScript.atomicState.maintenanceWork + [deadline: appScript.now() - 1L]
+    appScript.maintenanceWatchdog([jobId: 'job', requestId: 'newer'])
+
+    then: 'the stuck step is failed and the job moves on'
+    appScript.atomicState.maintenanceWork == null || appScript.atomicState.maintenanceWork.activeRequestId != 'older'
+  }
+
+  def "form bodies are URL encoded strings that decode back exactly"() {
+    given:
+    String awkward = 'a+b&c=d%e\n"quote" caf\u00e9'
+
+    when:
+    String body = appScript.formUrlEncode([id: 5, source: awkward])
+
+    then:
+    body.startsWith('id=5&source=')
+    java.net.URLDecoder.decode(body.substring('id=5&source='.length()), 'UTF-8') == awkward
+    appScript.hubLoginParams().body instanceof String
+  }
+
+  def "code revision 6 removes the retired maintenance state"() {
+    given:
+    appScript.state.maintenanceJob = [id: 'stuck', source: 'x']
+    appScript.state.versionCheckJob = [id: 'old']
+
+    when:
+    appScript.migrateCodeRevision6()
+
+    then:
+    !appScript.state.containsKey('maintenanceJob')
+    !appScript.state.containsKey('versionCheckJob')
+  }
+
+  def "a newly created alarm manager is subscribed without waiting for configure"() {
+    when:
+    appScript.ensureAlarmManagerDevice('HOUSE-1')
+    appScript.ensureAlarmManagerDevice('HOUSE-1')
+
+    then:
+    appScript.subscriptions.count { it[1] == 'sonosAlarmRequest' && it[2] == 'alarmRequestHandler' } == 1
+  }
+
+  def "code revision 5 subscribes the alarm children that already exist"() {
+    given:
+    SonosAppPlayerDouble alarmManager = new SonosAppPlayerDouble(deviceNetworkId: '259-SonosAlarmManager-HOUSE-1', displayName: 'Alarm Manager')
+    SonosAppPlayerDouble alarmSwitch = new SonosAppPlayerDouble(deviceNetworkId: '259-SonosAlarm-HOUSE-1-7', displayName: 'Alarm')
+    appScript.children << alarmManager
+    appScript.children << alarmSwitch
+    appScript.app.children = appScript.children
+
+    when:
+    appScript.migrateCodeRevision5()
+
+    then:
+    appScript.subscriptions.findAll { it[1] == 'sonosAlarmRequest' }*.getAt(0).toSet().size() == 2
+  }
+
   def "alarm device request event dispatches through the parent app handler"() {
     given:
     SonosAppPlayerDouble alarmManager = new SonosAppPlayerDouble(
@@ -3687,10 +4006,52 @@ class SonosAdvancedAppSpec extends Specification {
 
   def "Sonos alarm SOAP builder escapes values as XML text"() {
     when:
-    String body = appScript.sonosAlarmSoapBody('SetAlarm', [ProgramURI: 'x?a=1&b=<two>'])
+    String body = appScript.sonosAlarmSoapBody('CreateAlarm', [ProgramURI: 'x?a=1&b=<two>', Volume: 5, StartLocalTime: '07:30:00'])
 
     then:
     body.contains('<ProgramURI>x?a=1&amp;b=&lt;two&gt;</ProgramURI>')
+    body.indexOf('<StartLocalTime>') < body.indexOf('<ProgramURI>')
+    body.indexOf('<ProgramURI>') < body.indexOf('<Volume>')
+  }
+
+  def "Sonos alarm SOAP builder emits only the arguments an action defines, in Sonos order"() {
+    expect:
+    appScript.sonosAlarmSoapBody('ListAlarms', [sourceType: 'favorite']).contains('<u:ListAlarms xmlns:u="urn:schemas-upnp-org:service:AlarmClock:1"></u:ListAlarms>')
+    appScript.sonosAlarmSoapBody('DestroyAlarm', [ID: '12', Volume: 3]).contains('<u:DestroyAlarm xmlns:u="urn:schemas-upnp-org:service:AlarmClock:1"><ID>12</ID></u:DestroyAlarm>')
+    String update = appScript.sonosAlarmSoapBody('UpdateAlarm', [Enabled: '1', ID: '12', IncludeLinkedZones: '0', ProgramMetaData: ''])
+    update.indexOf('<ID>') < update.indexOf('<Enabled>')
+    update.contains('<ProgramMetaData></ProgramMetaData>')
+    !update.contains('sourceType')
+  }
+
+  def "Sonos alarm SOAP builder escapes DIDL metadata once and round-trips"() {
+    given:
+    String didl = '<DIDL-Lite><item id="a&b"><dc:title>Caf\u00e9 "Mix"</dc:title></item></DIDL-Lite>'
+
+    when:
+    String body = appScript.sonosAlarmSoapBody('CreateAlarm', [ProgramMetaData: didl])
+    String escaped = (body =~ /<ProgramMetaData>(.*)<\/ProgramMetaData>/)[0][1]
+    String roundTripped = new XmlSlurper().parseText('<x>' + escaped + '</x>').text()
+
+    then:
+    roundTripped == didl
+    !body.contains('&amp;amp;')
+  }
+
+  def "Sonos alarm list keeps an empty ProgramMetaData and drops absent attributes"() {
+    given:
+    String inner = '<Alarms><Alarm ID="9" StartTime="03:00:00" ProgramMetaData="" Enabled="1" RoomUUID="RINCON_X"/></Alarms>'
+    String outer = '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:ListAlarmsResponse xmlns:u="urn:schemas-upnp-org:service:AlarmClock:1"><CurrentAlarmList>' +
+      groovy.xml.XmlUtil.escapeXml(inner) + '</CurrentAlarmList></u:ListAlarmsResponse></s:Body></s:Envelope>'
+
+    when:
+    List<Map> alarms = appScript.parseSonosAlarmList(outer)
+
+    then:
+    alarms.size() == 1
+    alarms[0].containsKey('ProgramMetaData')
+    alarms[0].ProgramMetaData == ''
+    !alarms[0].containsKey('ProgramURI')
   }
 
   def "player app policy refresh requests update policy snapshots from new executions"() {
@@ -8604,16 +8965,28 @@ class SonosAdvancedAppSpec extends Specification {
     group.currentValues.switch == 'on'
     group.currentValues.currentlyJoinedPlayers == 'Living Room, Kitchen'
 
-    when: 'a configured follower is missing'
+    when: 'a configured follower is listed by Sonos but has not joined'
     group.events.clear()
     appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId, 
-      followersByCoordinator: ['RINCON_COORD': []],
+      followersByCoordinator: ['RINCON_COORD': [], 'RINCON_FOLLOW': []],
       groupNamesById: ['RINCON_COORD:missing': 'Missing']
     ])
     appScript.publishZgtPlayerAttributes()
 
     then:
     group.currentValues.switch == 'off'
+    group.currentValues.currentlyJoinedPlayers == 'Living Room'
+
+    when: 'a configured follower is not listed by Sonos at all (powered off)'
+    group.events.clear()
+    appScript.setZgtPayload([sourceDni: coordinator.deviceNetworkId, 
+      followersByCoordinator: ['RINCON_COORD': []],
+      groupNamesById: ['RINCON_COORD:absent': 'Absent']
+    ])
+    appScript.publishZgtPlayerAttributes()
+
+    then: 'the group is as configured as it can be, so the switch is on'
+    group.currentValues.switch == 'on'
     group.currentValues.currentlyJoinedPlayers == 'Living Room'
 
     when: 'an unconfigured extra follower is present'
@@ -8824,6 +9197,26 @@ class SonosAdvancedAppSpec extends Specification {
 
     then:
     !appScript.scheduled.any { List job -> job[1] == 'drainPlayerAvtSubscriptionUpdates' }
+  }
+
+  def "AVT play-mode changes are mirrored to the player's control switches and never to the group device"() {
+    given:
+    seedAvtRegistry()
+    coordinator.controlSyncs.clear()
+
+    when:
+    appScript.applyAvtEvents('DNI-RINCON_COORD', [[name: 'currentShuffleMode', value: 'on'],
+      [name: 'currentRepeatAllMode', value: 'off'], [name: 'trackName', value: 'Song']])
+
+    then: 'only the play-mode attributes are synced, in one call'
+    coordinator.controlSyncs == [[currentShuffleMode: 'on', currentRepeatAllMode: 'off']]
+
+    when: 'a batch with no play-mode attribute'
+    coordinator.controlSyncs.clear()
+    appScript.applyAvtEvents('DNI-RINCON_COORD', [[name: 'trackName', value: 'Other']])
+
+    then:
+    coordinator.controlSyncs.isEmpty()
   }
 
   def "AVT artwork is rendered and group preference controls only group size attributes"() {

@@ -6118,29 +6118,28 @@ class SonosAdvPlayerSpec extends Specification {
     driver.logs.any { String entry -> entry.contains('Could not determine service type') || entry.contains('unrecognized service type') }
   }
 
-  def "topology snapshot extracts visible roster names coordinator group and battery once"() {
+  def "battery fields come from a member's MoreInfo and only battery members reach the live ZGT payload"() {
     given:
-    String zoneState = '<ZoneGroups><ZoneGroup Coordinator="RINCON_A">' +
+    String zoneState = '<ZoneGroups><ZoneGroup ID="RINCON_A:1" Coordinator="RINCON_A">' +
       '<ZoneGroupMember UUID="RINCON_B" ZoneName="Kitchen" MoreInfo="BattTmp:23,BattPct:80,BattChg:NOT_CHARGING"/>' +
-      '<ZoneGroupMember UUID="RINCON_A" ZoneName="Living Room"/>' +
-      '<ZoneGroupMember UUID="RINCON_H" ZoneName="Hidden" Invisible="1"/>' +
+      '<ZoneGroupMember UUID="RINCON_A" ZoneName="Living Room" MoreInfo="RawBattPct:4"/>' +
       '</ZoneGroup></ZoneGroups>'
     String escapedState = zoneState.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
     String xml = '<propertyset><property><ZoneGroupName>Downstairs</ZoneGroupName><ZoneGroupState>' +
       escapedState + '</ZoneGroupState></property></propertyset>'
+    driver.metaClass.getId = { -> 'RINCON_A' }
+
+    expect:
+    driver.parseBatteryMoreInfo('BattTmp:23,BattPct:80,BattChg:NOT_CHARGING') == [BattTmp: '23', BattPct: '80', BattChg: 'NOT_CHARGING']
+    driver.parseBatteryMoreInfo('BattPct:55') == [BattPct: '55']
+    driver.parseBatteryMoreInfo('') == [:]
+    driver.parseBatteryMoreInfo(null) == [:]
 
     when:
-    Map topology = driver.parseZoneGroupTopologySnapshot(xml, 'RINCON_B')
+    Map payload = driver.zgtParse(xml)
 
     then:
-    topology.playerFound == true
-    topology.coordinatorId == 'RINCON_A'
-    topology.coordinatorName == 'Living Room'
-    topology.memberIds == ['RINCON_A', 'RINCON_B']
-    topology.visibleMemberIds == ['RINCON_B', 'RINCON_A']
-    topology.memberNames == ['Kitchen', 'Living Room']
-    topology.groupName == 'Downstairs'
-    topology.batteryData == [BattTmp: '23', BattPct: '80', BattChg: 'NOT_CHARGING']
+    payload.batteryByRincon == ['RINCON_B': [BattTmp: '23', BattPct: '80', BattChg: 'NOT_CHARGING']]
   }
 
   def "player reads app-published coordinator role without deriving it from topology IDs"() {
@@ -6203,7 +6202,7 @@ class SonosAdvPlayerSpec extends Specification {
     !appSource.contains('lastUpdated')
   }
 
-  def "topology snapshot includes every household group for the app ZGT source"() {
+  def "live ZGT payload includes every household group for the app ZGT source"() {
     given:
     String zoneState = '<ZoneGroupState><ZoneGroups>' +
       '<ZoneGroup ID="G1" Coordinator="RINCON_A">' +
@@ -6220,19 +6219,14 @@ class SonosAdvPlayerSpec extends Specification {
     String escapedState = zoneState.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
     String xml = '<propertyset><property><ZoneGroupName>Downstairs</ZoneGroupName><ZoneGroupState>' +
       escapedState + '</ZoneGroupState></property></propertyset>'
+    driver.metaClass.getId = { -> 'RINCON_B' }
 
     when:
-    Map topology = driver.parseZoneGroupTopologySnapshot(xml, 'RINCON_B')
+    Map payload = driver.zgtParse(xml)
 
     then:
-    topology.playerFound == true
-    topology.groups.size() == 3
-    topology.groups*.groupId == ['G1', 'G2', 'G3']
-    topology.groups[0].playerIds == ['RINCON_A', 'RINCON_B']
-    topology.groups[1].coordinatorId == 'RINCON_C'
-    topology.groups[1].playerIds == ['RINCON_C']
-    topology.groups*.groupName == ['Downstairs', 'Office', 'Bedroom']
-    topology.groupName == 'Downstairs'
+    payload.followersByCoordinator == ['RINCON_A': ['RINCON_B'], 'RINCON_C': [], 'RINCON_D': []]
+    payload.groupNamesById == ['G1': 'Downstairs', 'G2': 'Office', 'G3': 'Bedroom']
   }
 
   def "household ZGT reporter name is not reused for other groups"() {
@@ -6253,13 +6247,11 @@ class SonosAdvPlayerSpec extends Specification {
       escapedState + '</ZoneGroupState></property></propertyset>'
 
     when:
-    Map topology = driver.parseZoneGroupTopologySnapshot(xml, 'RINCON_CORA')
+    driver.metaClass.getId = { -> 'RINCON_CORA' }
+    Map payload = driver.zgtParse(xml)
 
     then:
-    topology.groupName == 'Cora’s Room'
-    topology.groups.collectEntries { Map group -> [(group.groupId): group.groupName] } == [
-      'G-CORA': 'Cora’s Room', 'G-ARC': 'Arc', 'G-KITCHEN': 'Kitchen'
-    ]
+    payload.groupNamesById == ['G-CORA': 'Cora’s Room', 'G-ARC': 'Arc', 'G-KITCHEN': 'Kitchen']
   }
 
   def "live ZGT payload names only the reporting player's group with the notification group name"() {
@@ -7483,6 +7475,42 @@ class SonosAdvPlayerSpec extends Specification {
     driver.runtimeState.activeTransportCommand.attempts == 2
   }
 
+  def "a #action skip refused with UPnP fault #faultCode is finished at once so a queued pause is not held"() {
+    given:
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    List<String> endpointFailures = []
+    driver.metaClass.reportEndpointFailure = { String host, String reason -> endpointFailures << reason }
+    driver.enqueueTransportCommand(command)
+    driver.drainTransportCommandQueue()
+    Map request = driver.asyncCalls.last()
+    assert request.params.headers.SOAPAction.endsWith("#${action}")
+    String id = driver.runtimeState.activeTransportCommand.id
+    driver.pause()
+    Integer sent = driver.asyncCalls.size()
+    String fault = "<s:Fault><detail><UPnPError><errorCode>${faultCode}</errorCode></UPnPError></detail></s:Fault>"
+
+    when:
+    driver.transportCommandSoapCallback(new AsyncResponse(status: 500, errorMessage: fault), request.data as Map)
+
+    then: 'nothing is resent, the slot is free, and the speaker that answered is not probed as unreachable'
+    driver.asyncCalls.size() == sent
+    driver.runtimeState.activeTransportCommand == null
+    endpointFailures.isEmpty()
+    driver.unschedules.containsAll(['watchTransportCommand', 'retryUnconfirmedTransportCommand', 'transportCommandDeadline'])
+    driver.runtimeState.transportCommandDrainScheduled == true
+
+    when: 'the queued pause is now sent'
+    driver.drainTransportCommandQueue()
+
+    then:
+    driver.runtimeState.activeTransportCommand.command == 'pause'
+
+    where:
+    command                 | action     | faultCode
+    'skipToNextTrack'       | 'Next'     | '701'
+    'skipToPreviousTrack'   | 'Previous' | '711'
+  }
+
   def "stop sends a playback stop request when playback is active"() {
     given:
     driver.device.dataValues.deviceIp = '192.168.1.50'
@@ -7801,7 +7829,8 @@ class SonosAdvPlayerSpec extends Specification {
         playTextAndRestore: mode,
         playTextAndResume: mode,
         playHighPriorityTTS: mode,
-        playHighPriorityTrack: mode
+        playHighPriorityTrack: mode,
+        playTrack: mode
       ])
     ])
     driver.metaClass.textToSpeech = { String text, String voice ->
@@ -7827,9 +7856,25 @@ class SonosAdvPlayerSpec extends Specification {
     'playHighPriorityTTS'     | 'AUDIO_CLIP' | 'alwaysCoordinatorStream' | ['test', 10, 'voice'] | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G, true]
     'playTextAndRestore'      | ''           | 'alwaysNonInterrupting'   | ['test', 10]          | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G, true]
     'playTextAndResume'       | ''           | 'alwaysNonInterrupting'   | ['test', 10]          | 'playAnnouncementStream'        | ['http://example.test/follower.mp3', 2, 10G, true]
+    'playTrack'               | 'AUDIO_CLIP' | 'alwaysCoordinatorStream' | ['http://example.test/track.mp3', 35] | 'playTrackStream'        | ['http://example.test/track.mp3', 35G]
     'playTrackAndRestore'     | ''           | 'alwaysNonInterrupting'   | ['http://example.test/chime.mp3', 35] | 'playAnnouncementStream' | ['http://example.test/chime.mp3', 0, 35G, false]
     'playTrackAndResume'      | ''           | 'alwaysNonInterrupting'   | ['http://example.test/chime.mp3', 35] | 'playAnnouncementStream' | ['http://example.test/chime.mp3', 0, 35G, false]
     'devicePlayTextNoRestore' | 'AUDIO_CLIP' | 'automatic'               | ['test', 10G, 'voice']| 'playAnnouncementTextNoRestore' | ['test', 10G, 'voice']
+  }
+
+  def "a grouped follower's non-interrupting playTrack clip is requested for itself, never routed to the coordinator"() {
+    given:
+    captureParentAudioClipRequests()
+    driver.device.currentValues.putAll([isGrouped: 'on', isGroupCoordinator: 'off', status: 'stopped'])
+    driver.device.dataValues.putAll([capabilities: 'AUDIO_CLIP',
+      announcementCommandModes: JsonOutput.toJson([playTrack: 'alwaysNonInterrupting'])])
+
+    when:
+    driver.playTrack('http://example.test/track.mp3', 35)
+
+    then:
+    parentPlayerCommands.isEmpty()
+    playerRequestMessages().any { Map request -> request.action == 'enqueueAudioClip' }
   }
 
   def "player TTS uses priority-specific chime settings and tracks do not chime"() {
@@ -8223,6 +8268,67 @@ class SonosAdvPlayerSpec extends Specification {
       '<Event><InstanceID>' + innerXml + '</InstanceID></Event>') + '</LastChange></property></propertyset>'
   }
 
+  def "updateBatteryStatus maps topology battery fields onto the child and ignores missing ones"() {
+    given:
+    driver.settings.createBatteryStatusChildDevice = true
+    dwinks.hubitat.stubs.MockDevice child = new dwinks.hubitat.stubs.MockDevice(deviceNetworkId: driver.getBatteryStatusChildDNI())
+    driver.children.clear()
+    driver.children.add(child)
+    driver.metaClass.getTemperatureScale = { -> 'C' }
+
+    when: 'a speaker that is not charging reports every field'
+    driver.updateBatteryStatus([BattPct: '55', BattChg: 'NOT_CHARGING', BattTmp: '23'])
+
+    then:
+    child.currentValues.battery == [value: 55, unit: '%']
+    child.currentValues.powerSource == [value: 'battery']
+    child.currentValues.temperature.value == 23
+
+    when: 'only the level is known'
+    child.events.clear()
+    driver.updateBatteryStatus([BattPct: '54'])
+
+    then: 'nothing else is written, and no temperature is invented'
+    child.events*.name == ['battery']
+
+    when: 'there is no child or no data'
+    driver.children.clear()
+    driver.updateBatteryStatus([BattPct: '54'])
+    driver.updateBatteryStatus(null)
+
+    then:
+    noExceptionThrown()
+
+    cleanup:
+    driver.children.clear()
+  }
+
+  def "the app's control sync drives the play-mode switches and leaves unreported ones alone"() {
+    given:
+    Map<String, dwinks.hubitat.stubs.MockDevice> kids = [
+      crossfade: new dwinks.hubitat.stubs.MockDevice(deviceNetworkId: driver.getCrossfadeControlChildDNI()),
+      shuffle: new dwinks.hubitat.stubs.MockDevice(deviceNetworkId: driver.getShuffleControlChildDNI()),
+      repeatOne: new dwinks.hubitat.stubs.MockDevice(deviceNetworkId: driver.getRepeatOneControlChildDNI()),
+      repeatAll: new dwinks.hubitat.stubs.MockDevice(deviceNetworkId: driver.getRepeatAllControlChildDNI())]
+    driver.children.clear()
+    driver.children.addAll(kids.values())
+
+    when:
+    driver.syncControlChildren([currentCrossfadeMode: 'on', currentShuffleMode: 'on', currentRepeatOneMode: 'off', currentRepeatAllMode: 'on'])
+
+    then:
+    kids.values()*.currentValue('switch') == ['on', 'on', 'off', 'on']
+
+    when:
+    driver.syncControlChildren([currentShuffleMode: 'off'])
+
+    then:
+    kids.values()*.currentValue('switch') == ['on', 'off', 'off', 'on']
+
+    cleanup:
+    driver.children.clear()
+  }
+
   def "the app's control sync drives the mute, night mode and speech enhancement switches"() {
     given:
     dwinks.hubitat.stubs.MockDevice muteChild = new dwinks.hubitat.stubs.MockDevice(deviceNetworkId: driver.getMuteControlChildDNI())
@@ -8232,7 +8338,7 @@ class SonosAdvPlayerSpec extends Specification {
     driver.children.addAll([muteChild, nightChild, speechChild])
 
     when:
-    driver.syncRcControlChildren([mute: 'muted', nightMode: 'on', speechEnhancement: 'off'])
+    driver.syncControlChildren([mute: 'muted', nightMode: 'on', speechEnhancement: 'off'])
 
     then:
     muteChild.currentValue('switch') == 'on'
@@ -8240,7 +8346,7 @@ class SonosAdvPlayerSpec extends Specification {
     speechChild.currentValue('switch') == 'off'
 
     when:
-    driver.syncRcControlChildren([mute: 'unmuted'])
+    driver.syncControlChildren([mute: 'unmuted'])
 
     then:
     muteChild.currentValue('switch') == 'off'
@@ -8339,6 +8445,51 @@ class SonosAdvPlayerSpec extends Specification {
     !driver.subValid('avTransport')
     rawRequests.size() == beforeHcRepair + 1
     rawRequests[beforeHcRepair].startsWith('SUBSCRIBE /MediaRenderer/AVTransport/Event HTTP/1.1')
+  }
+
+  def "a reconnect after an unplanned websocket drop renews held leases and a 412 is not an endpoint failure"() {
+    given:
+    driver.runtimeState.websocketStatus = 'open'
+    driver.setWsSubscriptionValue('audioClip', 'Subscribed')
+    driver.setSid('avTransport', 'uuid:sub-held')
+    driver.subscriptionExpiryEpochs.put('SONOS-TEST-DNI-avTransport', Instant.now().getEpochSecond() + 3600L)
+    List<String> endpointFailures = []
+    driver.metaClass.getParent = { -> new Expando(reportPlayerEndpointFailure: { String dni, String host, String reason ->
+      endpointFailures << reason
+    }) }
+
+    when: 'the socket reopens with no earlier unplanned drop'
+    driver.runtimeState.websocketStatus = 'closed'
+    driver.scheduled.clear()
+    driver.webSocketStatus('status: open')
+
+    then: 'nothing is renewed, because a valid lease is trusted'
+    !driver.scheduled.any { List row -> row[1] == 'verifyUpnpLeasesAfterReconnect' }
+
+    when: 'the socket reopens after an unplanned drop'
+    driver.runtimeState.websocketStatus = 'closed'
+    driver.runtimeState[driver.WS_DISCONNECTED_SINCE_KEY] = System.currentTimeMillis()
+    driver.scheduled.clear()
+    driver.webSocketStatus('status: open')
+
+    then:
+    driver.scheduled.any { List row -> row[1] == 'verifyUpnpLeasesAfterReconnect' && row[0] >= 2 && row[0] <= 9 }
+
+    when:
+    Integer before = rawRequests.size()
+    driver.verifyUpnpLeasesAfterReconnect()
+
+    then: 'the held lease is renewed with its SID, not trusted'
+    rawRequests.size() > before
+    rawRequests[before..-1].any { String raw -> raw.startsWith('SUBSCRIBE /MediaRenderer/AVTransport/Event') && raw.contains('SID: uuid:sub-held') }
+
+    when: 'the speaker no longer knows that SID'
+    Integer avtIndex = (before..<rawRequests.size()).find { Integer i -> rawRequests[i].startsWith('SUBSCRIBE /MediaRenderer/AVTransport/Event') }
+    rawConnections[avtIndex].options.inputReader.call('HTTP/1.1 412 Precondition Failed\r\n\r\n')
+
+    then: 'a fresh subscribe is arranged and the answering speaker is not probed as unreachable'
+    driver.getSid('avTransport') == null
+    endpointFailures.isEmpty()
   }
 
   def "permanent UPnP client error is not re-attempted while ZGT exhaustion notifies parent"() {

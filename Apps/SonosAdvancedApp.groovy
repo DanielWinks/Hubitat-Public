@@ -33,7 +33,6 @@ import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import groovy.util.XmlSlurper
 import groovy.util.slurpersupport.GPathResult
-import groovy.xml.MarkupBuilder
 import java.io.ByteArrayOutputStream
 import java.io.StringWriter
 import hubitat.scheduling.AsyncResponse
@@ -368,6 +367,10 @@ preferences {
 @Field static final String FAVORITES_CHILD_APP_NAME = 'Sonos Advanced Controller - Favorites'
 @Field static final String CATALOG_SNAPSHOTS_MEMORY_KEY = 'catalogSnapshots'
 @Field static final String UNMUTE_RESTORE_LEVELS_MEMORY_KEY = 'unmuteRestoreLevels'
+/** Latest battery fields by player RINCON from the household topology; kept out of the topology snapshot. */
+@Field static final String BATTERY_BY_RINCON_MEMORY_KEY = 'batteryByRincon'
+/** Play-mode attributes a player's Crossfade, Shuffle and Repeat component switches mirror. */
+@Field static final List<String> PLAY_MODE_CONTROL_ATTRIBUTES = ['currentCrossfadeMode', 'currentShuffleMode', 'currentRepeatOneMode', 'currentRepeatAllMode'].asImmutable()
 @Field static final String GROUP_COMMAND_INBOX_MEMORY_KEY = 'groupCommandInbox'
 @Field static final Long GROUP_COMMAND_INBOX_STALE_MS = 30_000L
 @Field static final String GROUP_ANNOUNCEMENT_SUBMISSIONS_KEY = 'groupAnnouncementSubmissions'
@@ -427,6 +430,10 @@ preferences {
 @Field static final Long HUB_COOKIE_MAX_AGE_MS = Duration.ofMinutes(10).toMillis()
 // The hub-admin session cookie lives only in static app memory (appMemory()); a reboot or code save empties it.
 @Field static final String HUB_SESSION_MEMORY_KEY = 'hubSession'
+@Field static final String MAINTENANCE_WORK_KEY = 'maintenanceWork'
+@Field static final Long MAINTENANCE_STEP_DEADLINE_MS = 420000L
+@Field static final String PRIMARY_APP_NAME = 'Sonos Advanced Controller'
+@Field static final String PACKAGE_MANIFEST_URL = 'https://raw.githubusercontent.com/DanielWinks/Hubitat-Public/main/PackageManifests/SonosAdvancedController/packageManifest.json'
 @Field static final String ZGT_LAST_REPORT_STATE_KEY = 'zgtLastReport'
 @Field static final String ZGT_PAYLOAD_STATE_KEY = 'zgtPayload'
 @Field static final String PLAYER_PREFERENCES_BY_DNI_STATE_KEY = 'playerPreferencesByDni'
@@ -436,7 +443,7 @@ preferences {
 // hubs (pruning, reinitialising children, rewriting stored data) and add a step to runCodeRevisionMigration().
 // updated() does not run when code is saved, so the first inbound child call after a code load notices the newer
 // revision (see checkCodeRevision) and schedules the migration once; the applied revision is kept in state.
-@Field static final Integer CODE_REVISION = 4
+@Field static final Integer CODE_REVISION = 6
 // Handlers of schedules registered by older versions; the methods no longer exist (see migrateCodeRevision2).
 @Field static final List<String> RETIRED_SCHEDULE_HANDLERS = [
   'refreshStaticDriverActivePlayerRoster',
@@ -679,13 +686,6 @@ preferences {
   'installedAppVersion',
   'lastUpdateCheck',
   'lastUpdateCheckFormatted',
-  'lastVersionCheck',
-  'installedVersions',
-  'versionMismatches',
-  'versionCheckJob',
-  'maintenanceJob',
-  'pendingDriverMismatches',
-  'duplicateCleanupResult',
   'updateCheckRequestId',
   'updateCheckStartedAt',
   'updateJustCompleted',
@@ -707,7 +707,7 @@ preferences {
   PLAYER_READINGS_STATE_KEY, GROUP_RENDERING_STATE_KEY, PENDING_GROUP_RENDERING_STATE_KEY,
   DEVICE_COMMAND_CLEAR_TIMES_STATE_KEY, PENDING_GROUP_STATE_QUEUE_KEY, CATALOG_SNAPSHOTS_MEMORY_KEY, GROUP_COMMAND_INBOX_MEMORY_KEY,
   GROUP_ANNOUNCEMENT_SUBMISSIONS_KEY,
-  UNMUTE_RESTORE_LEVELS_MEMORY_KEY, HUB_SESSION_MEMORY_KEY, ZGT_RELEASE_REQUESTS_MEMORY_KEY,
+  UNMUTE_RESTORE_LEVELS_MEMORY_KEY, BATTERY_BY_RINCON_MEMORY_KEY, HUB_SESSION_MEMORY_KEY, ZGT_RELEASE_REQUESTS_MEMORY_KEY,
   ZGT_ELECTION_SESSION_MEMORY_KEY, ZGT_GRANTED_MEMORY_KEY, ZGT_FAILED_CANDIDATES_MEMORY_KEY, ZGT_REELECTION_SWEEP_MEMORY_KEY,
   ZGT_HEALTH_PROBE_MEMORY_KEY, ZGT_LAST_UPDATE_AT_MEMORY_KEY, AVT_DEST_OWNER_MEMORY_KEY,
   PENDING_VOLUME_RECALC_MEMORY_KEY, ZGT_DROP_LOG_MEMORY_KEY, HUB_LOAD_WARNING_MEMORY_KEY,
@@ -733,6 +733,7 @@ preferences {
   GROUP_OPERATION_STATE_KEY,
   DEFERRED_GROUP_COMMANDS_STATE_KEY,
   DEFERRED_PLAYER_COMMANDS_STATE_KEY,
+  MAINTENANCE_WORK_KEY,
 ]))
 
 // state and atomicState can be two views of one persisted store, so each prune must accept the other's keys.
@@ -1051,6 +1052,21 @@ void migrateCodeRevision4() {
   }
 }
 
+/** Revision 5: alarm children created since 0.19 were never subscribed until Done; subscribe the ones that exist. */
+void migrateCodeRevision5() {
+  app.getChildDevices().each { ChildDeviceWrapper child ->
+    String dni = child.getDeviceNetworkId()?.toString()
+    if(dni?.contains(ALARM_MANAGER_DNI_MARKER) || dni?.contains(ALARM_SWITCH_DNI_MARKER)) { subscribeAlarmChild(child) }
+  }
+}
+
+/** Revision 6: the updater moved its work record to atomicState; drop the stuck record and the retired maintenance keys. */
+void migrateCodeRevision6() {
+  ['maintenanceJob', 'versionCheckJob', 'installedVersions', 'versionMismatches', 'lastVersionCheck', 'duplicateCleanupResult', 'pendingDriverMismatches'].each { String key ->
+    state.remove(key)
+  }
+}
+
 // =============================================================================
 // Code revision migration — runs once after a code save or hub start when CODE_REVISION is newer
 // =============================================================================
@@ -1080,6 +1096,8 @@ void runCodeRevisionMigration() {
   if(applied < 2) { migrateCodeRevision2() }
   if(applied < 3) { migrateCodeRevision3() }
   if(applied < 4) { migrateCodeRevision4() }
+  if(applied < 5) { migrateCodeRevision5() }
+  if(applied < 6) { migrateCodeRevision6() }
   state[CODE_REVISION_STATE_KEY] = CODE_REVISION
   logInfo("Code revision ${CODE_REVISION} migration complete")
 }
@@ -1355,6 +1373,21 @@ void putCatalogSnapshot(String dni, String catalogType, List<Map> records) {
 void scheduleCatalogSnapshotDelivery(String catalogType) {
   runInMillis(1, catalogType == 'favorites' ? 'deliverFavoritesCatalogSnapshot' : 'deliverPlaylistsCatalogSnapshot',
       [overwrite: true])
+}
+
+/** Push the latest battery fields to each battery player's Battery Status child, from a new execution. */
+void deliverBatteryStatus() {
+  Map<String, Object> batteries = (Map<String, Object>)memoryMapCopy(BATTERY_BY_RINCON_MEMORY_KEY)
+  batteries.each { String rincon, Object fields ->
+    String dni = getPlayerDniByRincon(rincon)
+    ChildDeviceWrapper player = dni ? getChildDevice(dni) : null
+    if(player == null || player.getDataValue(HAS_BATTERY_DEVICE_DATA_KEY)?.toString()?.equalsIgnoreCase('true') != true) { return }
+    try {
+      player.updateBatteryStatus((Map)fields)
+    } catch(Exception e) {
+      logWarn("Could not deliver battery status to ${dni}: ${e.message}")
+    }
+  }
 }
 
 void deliverFavoritesCatalogSnapshot() { deliverCatalogSnapshot([catalogType: 'favorites']) }
@@ -3652,10 +3685,12 @@ void refreshAllSonosAlarms() {
 void ensureAlarmManagerDevice(String householdId) {
   String dni = "${app.id}${ALARM_MANAGER_DNI_MARKER}${householdId}"
   ChildDeviceWrapper manager = getChildDevice(dni)
+  Boolean created = false
   if(manager == null) {
     try {
       manager = addChildDevice('dwinks', 'Sonos Advanced Alarm Manager', dni,
         [name: 'Sonos Alarm Manager', label: 'Sonos Alarm Manager', isComponent: true])
+      created = true
       logInfo('Created Sonos Alarm Manager for household ' + householdId)
     } catch(Exception e) {
       logWarn('Could not create alarm manager for ' + householdId + ': ' + e.message)
@@ -3664,6 +3699,14 @@ void ensureAlarmManagerDevice(String householdId) {
   }
   manager.updateDataValue('householdId', householdId)
   manager.setLabel('Sonos Alarm Manager')
+  if(created) { subscribeAlarmChild(manager) }
+}
+
+/** Idempotent: a child created after configure() ran is otherwise not subscribed until the next Done. */
+void subscribeAlarmChild(ChildDeviceWrapper child) {
+  if(child == null) { return }
+  unsubscribe(child, ALARM_REQUEST_ATTRIBUTE, 'alarmRequestHandler')
+  subscribe(child, ALARM_REQUEST_ATTRIBUTE, 'alarmRequestHandler')
 }
 
 void removeAlarmManagerDevices() {
@@ -3885,18 +3928,28 @@ void publishAlarmManagerMetadata(String householdId, Map<String, String> values)
   if(!attributes.isEmpty()) { sendChildAttributeEvents(manager, attributes) }
 }
 
+@Field static final Map<String, List<String>> SONOS_ALARM_ACTION_ARGS = [
+  ListAlarms: [],
+  DestroyAlarm: ['ID'],
+  CreateAlarm: ['StartLocalTime','Duration','Recurrence','Enabled','RoomUUID','ProgramURI','ProgramMetaData','PlayMode','Volume','IncludeLinkedZones'],
+  UpdateAlarm: ['ID','StartLocalTime','Duration','Recurrence','Enabled','RoomUUID','ProgramURI','ProgramMetaData','PlayMode','Volume','IncludeLinkedZones']
+]
+
+// Built as a string: the hub sandbox rejects computed method calls ("u:${action}"(...)), which a MarkupBuilder needs.
+// Only the arguments the action defines are emitted, in the order Sonos documents them.
+@CompileStatic
 String sonosAlarmSoapBody(String action, Map values) {
-  StringWriter writer = new StringWriter()
-  MarkupBuilder xml = new MarkupBuilder(writer)
-  xml.mkp.xmlDeclaration(version: '1.0')
-  xml.'s:Envelope'('xmlns:s': 'http://schemas.xmlsoap.org/soap/envelope/', 's:encodingStyle': 'http://schemas.xmlsoap.org/soap/encoding/') {
-    's:Body' {
-      "u:${action}"('xmlns:u': SONOS_ALARM_SERVICE_TYPE) {
-        values.each { Object key, Object value -> "${key}"(value == null ? '' : value.toString()) }
-      }
+  List<String> argumentNames = SONOS_ALARM_ACTION_ARGS.get(action)
+  if(argumentNames == null) { throw new IllegalArgumentException("Unsupported Sonos alarm action ${action}".toString()) }
+  StringBuilder arguments = new StringBuilder()
+  for(String name : argumentNames) {
+    if(values != null && values.containsKey(name)) {
+      Object value = values.get(name)
+      arguments.append('<').append(name).append('>').append(escapeSonosXml(value == null ? '' : value.toString())).append("</").append(name).append('>')
     }
   }
-  return writer.toString()
+  return '<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:' +
+    action + ' xmlns:u="' + SONOS_ALARM_SERVICE_TYPE + '">' + arguments.toString() + '</u:' + action + '></s:Body></s:Envelope>'
 }
 
 @CompileStatic
@@ -3919,8 +3972,8 @@ List<Map> parseSonosAlarmList(String responseXml) {
   alarmNodes.each { GPathResult node ->
     Map attrs = [:]
     alarmKeys.each { String key ->
-      String value = xmlAttribute(node, key)
-      if(value) { attrs[key] = value }
+      // Keep an attribute that is present but empty (a chime alarm has ProgramMetaData=""); skip one that is absent.
+      if(xmlAttributePresent(node, key)) { attrs[key] = xmlAttribute(node, key) ?: '' }
     }
     if(attrs.StartTime && !attrs.StartLocalTime) { attrs.StartLocalTime = attrs.StartTime }
     if(attrs.ID) { result.add(attrs) }
@@ -3936,6 +3989,12 @@ String xmlLocalName(GPathResult node) {
   Integer prefixEnd = qualifiedName.lastIndexOf(':')
   if(prefixEnd >= 0) { qualifiedName = qualifiedName.substring(prefixEnd + 1) }
   return qualifiedName
+}
+
+Boolean xmlAttributePresent(GPathResult node, String attributeName) {
+  if(node == null || !attributeName) { return false }
+  Object attribute = node.getAt("@${attributeName}")
+  return attribute instanceof GPathResult ? ((GPathResult)attribute).size() > 0 : attribute != null
 }
 
 String xmlAttribute(GPathResult node, String attributeName) {
@@ -4005,6 +4064,7 @@ void reconcileSonosAlarmChildren(String householdId, List<Map> alarms) {
       try { child = addChildDevice('dwinks', 'Sonos Advanced Alarm Switch', dni,
         [name: 'Sonos Alarm', label: "Sonos Alarm: ${roomUuid} ${alarm.StartLocalTime ?: ''}", isComponent: true]) }
       catch(Exception e) { logWarn("Could not create Sonos alarm child ${alarmId}: ${e.message}"); return }
+      subscribeAlarmChild(child)
     }
     ChildDeviceWrapper roomPlayer = playersById[roomUuid]
     child.updateDataValue('householdId', householdId)
@@ -4075,13 +4135,13 @@ void createSonosAlarmFromCatalogSource(String householdId, String sourceType, St
     String serialNumber = accountId.replaceFirst('^sn_', '')
     String objectId = resourceId.objectId.toString()
     programUri = "x-rincon-cpcontainer:${objectId}?sid=${serviceId}&flags=8300&sn=${serialNumber}"
-    String contentId = sonosAlarmXmlEscape(objectId)
-    String serviceMetadataId = "SA_RINCON${sonosAlarmXmlEscape(serviceId)}_X_#Svc${sonosAlarmXmlEscape(serviceId)}-0-Token"
-    metadataValue = "<DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" xmlns:r=\"urn:schemas-rinconnetworks-com:metadata-1-0/\" xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\"><item id=\"${contentId}\" restricted=\"true\"><dc:title>${sonosAlarmXmlEscape(sourceTitle)}</dc:title><upnp:class>object.container.playlistContainer</upnp:class><desc id=\"cdudn\" nameSpace=\"urn:schemas-rinconnetworks-com:metadata-1-0/\">${serviceMetadataId}</desc></item></DIDL-Lite>"
+    String contentId = escapeSonosXml(objectId)
+    String serviceMetadataId = "SA_RINCON${escapeSonosXml(serviceId)}_X_#Svc${escapeSonosXml(serviceId)}-0-Token"
+    metadataValue = "<DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" xmlns:r=\"urn:schemas-rinconnetworks-com:metadata-1-0/\" xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\"><item id=\"${contentId}\" restricted=\"true\"><dc:title>${escapeSonosXml(sourceTitle)}</dc:title><upnp:class>object.container.playlistContainer</upnp:class><desc id=\"cdudn\" nameSpace=\"urn:schemas-rinconnetworks-com:metadata-1-0/\">${serviceMetadataId}</desc></item></DIDL-Lite>"
   } else if(!programUri && sourceType == 'playlist') {
     String contentId = "0006206c${sourceId}"
     programUri = "x-rincon-cpcontainer:${contentId}?sid=0&flags=0&sn=0"
-    metadataValue = "<DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" xmlns:r=\"urn:schemas-rinconnetworks-com:metadata-1-0/\" xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\"><item id=\"${contentId}\" restricted=\"true\"><dc:title>${sonosAlarmXmlEscape(sourceTitle)}</dc:title><upnp:class>object.container.playlistContainer</upnp:class><desc id=\"cdudn\" nameSpace=\"urn:schemas-rinconnetworks-com:metadata-1-0/\">RINCON_AssociatedZPUDN</desc></item></DIDL-Lite>"
+    metadataValue = "<DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" xmlns:r=\"urn:schemas-rinconnetworks-com:metadata-1-0/\" xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\"><item id=\"${contentId}\" restricted=\"true\"><dc:title>${escapeSonosXml(sourceTitle)}</dc:title><upnp:class>object.container.playlistContainer</upnp:class><desc id=\"cdudn\" nameSpace=\"urn:schemas-rinconnetworks-com:metadata-1-0/\">RINCON_AssociatedZPUDN</desc></item></DIDL-Lite>"
   }
   String programMetadata = metadataValue ?: ''
   if(!programUri) {
@@ -4093,11 +4153,6 @@ void createSonosAlarmFromCatalogSource(String householdId, String sourceType, St
   alarmData.ProgramMetaData = programMetadata
   logDebug("Creating Sonos alarm from ${sourceType} '${sourceTitle}'")
   createSonosAlarm(householdId, alarmData)
-}
-
-@CompileStatic
-String sonosAlarmXmlEscape(String value) {
-  return value ? StringEscapeUtils.escapeXml10(value) : ''
 }
 
 void sonosAlarmCreateCallback(AsyncResponse response, Map data) {
@@ -7810,8 +7865,12 @@ void executeGroupCommandRequest(Map request) {
               presetHasLiveCoordinator(groupDni, coordinatorId, playerIds)) {
             configuredCoordinator.stop()
           }
-          if(coordinator && followerIds) {
-            coordinator.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [[], followerIds]]))
+          // off() detaches only players that follow this group's coordinator (or were just sent to join it). A preset
+          // member that follows an unrelated group, or leads one, is left alone. ungroupPlayers is explicit and detaches all.
+          List<String> detachIds = command == 'ungroupPlayers' ? followerIds
+              : followerIdsToDetachOnOff(coordinator, resolvedCoordinatorId, followerIds, rinconMap, assembly)
+          if(coordinator && detachIds) {
+            coordinator.playerModifyGroupMembersRequest(JsonOutput.toJson([args: [[], detachIds]]))
           } else if(!coordinator) {
             logWarn("Group command ${command} could not resolve coordinator ${coordinatorId}")
           }
@@ -8004,7 +8063,7 @@ Boolean isPlaybackCommandThatWaitsForTopology(String command) {
 
 Boolean isPlayerPlaybackCommandThatWaitsForGroupOperation(String command) {
   return command in [
-    'play', 'pause', 'stop', 'nextTrack', 'previousTrack', 'setTrack', 'selectLineIn', 'selectTV', 'playTrack',
+    'play', 'pause', 'stop', 'nextTrack', 'previousTrack', 'setTrack', 'selectLineIn', 'selectTV', 'playTrackStream',
     'playHighPriorityTrack', 'loadAudioClip', 'loadHighPriorityAudioClip',
     'speak', 'playText', 'speakNoRestore', 'playHighPriorityTTS',
     'playTextAndRestore', 'playTextAndResume', 'playTrackAndRestore', 'playTrackAndResume',
@@ -8164,6 +8223,35 @@ List<String> getDeviceDataFollowerIds(DeviceWrapper groupDevice) {
   return raw.split(',').collect { String s -> s?.trim() }.findAll { String s -> s }
 }
 
+List<String> followerIdsToDetachOnOff(ChildDeviceWrapper coordinator, String coordinatorId, List<String> followerIds,
+    Map<String, ChildDeviceWrapper> rinconMap, Map assembly) {
+  Boolean leads = coordinator != null && isSonosCoordinator(coordinator)
+  List<String> inFlight = (assembly?.finalPlayerIds ?: []) as List<String>
+  return followerIds.findAll { String id ->
+    (leads && getGroupOperationChildValue(rinconMap[id], 'groupCoordinatorId')?.toString() == coordinatorId) || inFlight.contains(id)
+  }
+}
+
+/**
+ * Configured members that appear nowhere in the stored topology (neither as a coordinator nor as a follower): Sonos
+ * drops a powered-off speaker from its listing. Nobody is absent before this load has received a topology report, and
+ * the configured coordinator is never absent. An absent member is skipped by assembly; it is never evicted.
+ */
+List<String> absentGroupMembers(List<String> configured, String coordinatorId, Map snapshot) {
+  if(lastZgtUpdateAt() == null) { return [] }
+  Map followersByCoordinator = snapshot?.followersByCoordinator instanceof Map ? (Map)snapshot.followersByCoordinator : null
+  if(!followersByCoordinator) { return [] }
+  Set<String> present = new HashSet<String>(followersByCoordinator.keySet() as Collection<String>)
+  followersByCoordinator.values().each { Object value -> if(value instanceof Collection) { present.addAll(value as Collection<String>) } }
+  return configured.findAll { String id -> id != coordinatorId && !present.contains(id) }
+}
+
+/** The group is as configured when every present member is joined; exact mode also forbids anyone else. Equals the strict test with nobody absent. */
+Boolean rosterSatisfied(String mode, Collection<String> live, Collection<String> configured, Collection<String> absent) {
+  Collection<String> required = configured.findAll { String id -> !absent.contains(id) }
+  return live.containsAll(required) && (mode == GROUPING_MODE_ADDITIVE || configured.containsAll(live))
+}
+
 Map getDeviceDataExactTarget(DeviceWrapper groupDevice) {
   String coordinatorId = groupDevice.getDataValue('groupCoordinatorId') as String
   if(coordinatorId != null) { coordinatorId = coordinatorId.trim() }
@@ -8190,10 +8278,16 @@ void startGroupAssembly(ChildDeviceWrapper groupDevice, String mode) {
     String groupDni = groupDevice.getDeviceNetworkId()
     List<String> requiredIds = (List<String>)getDeviceDataExactTarget(groupDevice).requiredPlayerIds
     Map pending = pendingGroupAssembly(groupDni)
-    if(pending?.mode == mode && pending.requiredPlayerIds == requiredIds) { return }
+    Object storedTopology = atomicState[ZGT_PAYLOAD_STATE_KEY]
+    List<String> absentIds = absentGroupMembers(requiredIds, getDeviceDataExactTarget(groupDevice).coordinatorId as String,
+        storedTopology instanceof Map ? (Map)storedTopology : null)
+    // A repeated on() reuses the pending assembly (keeping its deferred playback) unless a missing speaker has come back.
+    if(pending?.mode == mode && pending.requiredPlayerIds == requiredIds &&
+        ((List<String>)(pending.absentPlayerIds ?: [])).every { String id -> absentIds.contains(id) }) { return }
     cancelPendingGroupAssemblies(groupDni, requiredIds)
+    if(absentIds) { logWarn("Group ${groupDni} will be assembled without ${absentIds}: not listed in the Sonos topology (powered off or unreachable)") }
     Map assembly = [token: UUID.randomUUID().toString(), mode: mode, startedAt: now(),
-      requiredPlayerIds: requiredIds, preservedPlayerIds: [], detachSentAt: [:], detachRequests: 0]
+      requiredPlayerIds: requiredIds, absentPlayerIds: absentIds, preservedPlayerIds: [], detachSentAt: [:], detachRequests: 0]
     if(!advanceGroupAssembly(groupDevice, assembly, false) && !assembly.finalPlayerIds) { return }
     appMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)[groupDni] = assembly
     scheduleGroupAssemblyCheck(groupDni, assembly)
@@ -8363,7 +8457,7 @@ void updatePendingGroupAssembly(String groupDni, Map assembly, Boolean timer) {
 void forceGroupAssembly(ChildDeviceWrapper groupDevice, Map assembly) {
   Map<String, Object> target = getDeviceDataExactTarget(groupDevice)
   String coordinatorId = target.coordinatorId as String
-  List<String> requiredIds = (List<String>)target.requiredPlayerIds
+  List<String> requiredIds = ((List<String>)target.requiredPlayerIds).findAll { String id -> !((List<String>)(assembly.absentPlayerIds ?: [])).contains(id) }
   Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
   ChildDeviceWrapper desiredDevice = coordinatorId ? rinconMap[coordinatorId] : null
   Boolean additive = assembly.mode == GROUPING_MODE_ADDITIVE
@@ -8396,7 +8490,9 @@ Boolean assembleExactGroup(ChildDeviceWrapper groupDevice, Map assembly, Boolean
   Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
   Map<String, Object> target = getDeviceDataExactTarget(groupDevice)
   String coordinatorId = target.coordinatorId as String
-  List<String> requiredIds = (List<String>)target.requiredPlayerIds
+  List<String> fullRequiredIds = (List<String>)target.requiredPlayerIds
+  List<String> absentIds = (List<String>)(assembly.absentPlayerIds ?: [])
+  List<String> requiredIds = fullRequiredIds.findAll { String id -> !absentIds.contains(id) }
   if(!coordinatorId) {
     logWarn("on() ignored for ${groupDevice.getDeviceNetworkId()}: no groupCoordinatorId in device data")
     return false
@@ -8411,6 +8507,8 @@ Boolean assembleExactGroup(ChildDeviceWrapper groupDevice, Map assembly, Boolean
   String coordinatorOfDesired = getGroupOperationChildValue(desiredDevice, 'groupCoordinatorId')?.toString()
   List<String> membersOfDesired = normalizeGroupPlayerIds(getGroupOperationChildValue(desiredDevice, 'groupPlayerIds'))
   Boolean desiredIsCoordinator = isSonosCoordinator(desiredDevice)
+  // A member judged absent from a stale topology that is in fact in the group is kept, never evicted.
+  requiredIds = fullRequiredIds.findAll { String id -> !absentIds.contains(id) || membersOfDesired.contains(id) }
   if(coordinatorOfDesired != coordinatorId && groupId && membersOfDesired.contains(coordinatorId) && !desiredIsCoordinator) {
     ChildDeviceWrapper prevCoordinator = coordinatorOfDesired ? rinconMap[coordinatorOfDesired] : null
     if(prevCoordinator != null) {
@@ -8425,7 +8523,7 @@ Boolean assembleExactGroup(ChildDeviceWrapper groupDevice, Map assembly, Boolean
     logWarn("on() could not resolve previous coordinator ${coordinatorOfDesired} to detach ${coordinatorId}")
     return false
   }
-  List<String> requiredSet = normalizeGroupPlayerIds(requiredIds)
+  List<String> requiredSet = normalizeGroupPlayerIds(fullRequiredIds)
   // A follower in someone else's group needs no detach: joining it to this coordinator moves it in one step. Only a
   // required follower that leads outside players has to be released first, so that their group is not left to chance.
   String leadingFollowerId = requiredIds.find { String pid ->
@@ -8502,7 +8600,9 @@ void releaseLeadingFollower(Map assembly, ChildDeviceWrapper leader, String lead
 Boolean assembleAdditiveGroup(ChildDeviceWrapper groupDevice, Map assembly, Boolean resend) {
   Map<String, Object> target = getDeviceDataExactTarget(groupDevice)
   String coordinatorId = target.coordinatorId as String
-  List<String> requiredIds = (List<String>)target.requiredPlayerIds
+  List<String> fullRequiredIds = (List<String>)target.requiredPlayerIds
+  List<String> absentIds = (List<String>)(assembly.absentPlayerIds ?: [])
+  List<String> requiredIds = fullRequiredIds.findAll { String id -> !absentIds.contains(id) }
   List<String> followerIds = (List<String>)target.followerIds
   if(!coordinatorId) {
     logWarn("joinPlayersToCoordinator() ignored for ${groupDevice.getDeviceNetworkId()}: no groupCoordinatorId in device data")
@@ -8523,6 +8623,7 @@ Boolean assembleAdditiveGroup(ChildDeviceWrapper groupDevice, Map assembly, Bool
   String coordinatorOfDesired = getGroupOperationChildValue(desiredDevice, 'groupCoordinatorId')?.toString()
   List<String> membersOfDesired = normalizeGroupPlayerIds(getGroupOperationChildValue(desiredDevice, 'groupPlayerIds'))
   Boolean desiredIsCoordinator = isSonosCoordinator(desiredDevice)
+  requiredIds = fullRequiredIds.findAll { String id -> !absentIds.contains(id) || membersOfDesired.contains(id) }
   if(coordinatorOfDesired != coordinatorId && groupId && membersOfDesired.contains(coordinatorId) && !desiredIsCoordinator) {
     ChildDeviceWrapper prevCoordinator = coordinatorOfDesired ? rinconMap[coordinatorOfDesired] : null
     if(prevCoordinator != null) {
@@ -9826,6 +9927,15 @@ void setZgtPayload(Map<String, Object> payload) {
       }
     }
     if(publish) { runInMillis(1, 'publishZgtPlayerAttributes', [overwrite: true]) }
+    if(publish && payload.batteryByRincon instanceof Map && !((Map)payload.batteryByRincon).isEmpty()) {
+      // Latest-wins snapshot in app memory, delivered from a new execution (replaceable-snapshot exception).
+      withMemoryMap(BATTERY_BY_RINCON_MEMORY_KEY) { Map<String, Object> store ->
+        ((Map)payload.batteryByRincon).each { Object rincon, Object fields ->
+          if(rincon && fields instanceof Map) { store[rincon.toString()] = new LinkedHashMap((Map)fields) }
+        }
+      }
+      runInMillis(1, 'deliverBatteryStatus', [overwrite: true])
+    }
     if(!avtCoordinatorTransitions.isEmpty()) { recordZgtAvtDestinationTransitions(avtCoordinatorTransitions) }
     if(publish && payload.endpoints instanceof List) { observePlayerEndpoints((List<Map>)payload.endpoints) }
     if(membershipChanged) { queueVolumeRecalculation([], [], true) }
@@ -10110,8 +10220,10 @@ void publishZgtGroupAttributesFor(ChildDeviceWrapper groupDevice, Map<String, Li
   Set<String> activeSet = new LinkedHashSet<String>(activeMembers)
   String groupingMode = normalizeGroupOperationMode(
       getFreshGroupingContext(groupDevice.getDeviceNetworkId()?.toString())?.mode, GROUPING_MODE_EXPLICIT)
-  Boolean membershipSatisfied = groupingMode == GROUPING_MODE_ADDITIVE
-      ? activeSet.containsAll(configuredSet) : configuredSet == activeSet
+  Map topologyForRoster = topologySnapshot != null ? topologySnapshot :
+      (atomicState[ZGT_PAYLOAD_STATE_KEY] instanceof Map ? (Map)atomicState[ZGT_PAYLOAD_STATE_KEY] : [:])
+  Boolean membershipSatisfied = rosterSatisfied(groupingMode, activeSet, configuredSet,
+      absentGroupMembers(configuredMembers, configuredCoordinator, topologyForRoster))
   Boolean exactMatch = configuredCoordinator != null && activeCoordinator == configuredCoordinator &&
       membershipSatisfied
   List<String> memberNames = activeMembers.collect { String id ->
@@ -10425,7 +10537,7 @@ Map unmuteRestoreDecision(String dni, String playerId, Map reading) {
 void syncPlayerControlChildren(String dni, Map controlValues) {
   ChildDeviceWrapper player = getChildDevice(dni)
   if(player == null) { return }
-  try { player.syncRcControlChildren(controlValues) }
+  try { player.syncControlChildren(controlValues) }
   catch(Exception e) { logWarn("Could not sync control switches on ${dni}: ${e.message}") }
 }
 
@@ -10597,11 +10709,17 @@ void sendAvtEventsToDni(String dni, List<Map> events, Boolean groupDevice, Strin
           return
         }
       }
+      Map playModeValues = [:]
       formatUpnpEventsForDni(events, null, dni, false).each { Map event ->
         String name = event.name.toString()
         if(isPlayerAttributeDisabledByDni(dni, name)) { return }
         if(!sendChildEventByDni(dni, name, event.value)) { refusedNames << (event.sourceName ?: name).toString() }
+        else if(PLAY_MODE_CONTROL_ATTRIBUTES.contains(name)) { playModeValues[name] = event.value }
       }
+      // The player mirrors these onto its component switches, one call per batch. That call only writes child
+      // events and never calls back into the app, so it stays inside the lock like the RC sync. A refused
+      // attribute is skipped so a switch never runs ahead of its player.
+      if(!playModeValues.isEmpty()) { syncPlayerControlChildren(dni, playModeValues) }
     }
     if(!refusedNames.isEmpty()) {
       clearCoordinatorAvtSentValues(sourceDni, dni, refusedNames)
@@ -11246,7 +11364,7 @@ Boolean presetHasLiveCoordinator(String groupDni, String coordinatorId, List<Str
   Set<String> presetMembers = playerIds as Set<String>
   String mode = normalizeGroupOperationMode(
       getFreshGroupingContext(groupDni)?.mode, GROUPING_MODE_EXPLICIT)
-  return mode == GROUPING_MODE_ADDITIVE ? liveMembers.containsAll(presetMembers) : liveMembers == presetMembers
+  return rosterSatisfied(mode, liveMembers, presetMembers, absentGroupMembers(playerIds, coordinatorId, snapshot))
 }
 
 Map getCurrentReceivedZgtTopology() {
@@ -11644,11 +11762,9 @@ void processPlayerCommandRequest(Map data) {
         case 'disableCrossfade':
           coordinator.disableCrossfade()
           break
-        case 'playTrack':
-          coordinator.playTrack(
-            args.size() > 0 ? args[0] as String : null,
-            toBigDecimal(args.size() > 1 ? args[1] : null)
-          )
+        case 'playTrackStream':
+          String streamUri = args.size() > 0 ? args[0] as String : null
+          if(streamUri) { coordinator.devicePlayTrack(streamUri, toBigDecimal(args.size() > 1 ? args[1] : null)) }
           break
         case 'playHighPriorityTrack':
           source.playHighPriorityTrack(
@@ -12154,157 +12270,6 @@ void deliverGroupAttributes(ChildDeviceWrapper groupDevice, Map<String, Object> 
   }
 }
 
-// =============================================================================
-// Version Checking for Installed Files
-// =============================================================================
-void checkInstalledVersions() {
-  if(state.versionCheckJob instanceof Map) { logDebug('Version check already in progress'); return }
-  logDebug('Checking versions of all installed files...')
-  state.lastVersionCheck = now()
-  state.versionMismatches = []
-  state.installedVersions = []
-  Map job = [id:UUID.randomUUID().toString(), stage:'login', appVersion:getCurrentVersion(), artifacts:[]]
-  state.versionCheckJob = job
-  if(cachedHubCookie() != null) {
-    versionCheckRequest(job, 'appList', [uri:'http://127.0.0.1:8080', path:'/hub2/userAppTypes', headers:hubSessionHeaders(), timeout:15, ignoreSSLIssues:true])
-  } else {
-    versionCheckRequest(job, 'login', hubLoginParams(), 'POST')
-  }
-}
-
-void versionCheckRequest(Map job, String stage, Map params, String method = 'GET') {
-  try {
-    job.stage = stage
-    String requestId = UUID.randomUUID().toString()
-    job.requestId = requestId
-    Map data = [jobId:job.id, requestId:requestId, stage:stage]
-    if(method == 'POST') { asynchttpPost('versionCheckCallback', params, data) }
-    else { asynchttpGet('versionCheckCallback', params, data) }
-  } catch(Exception e) {
-    logWarn("Version check request ${stage} could not start: ${e.message}")
-    versionCheckFinish(job)
-  }
-}
-
-void versionCheckCallback(AsyncResponse response, Map data) {
-  Map job = state.versionCheckJob instanceof Map ? (Map)state.versionCheckJob : null
-  if(!job || job.id != data?.jobId || job.requestId != data?.requestId || job.stage != data?.stage) { return }
-  String stage = data.stage.toString()
-  Boolean ok = response != null && !response.hasError() && (response.status == 200 || (stage == 'login' && response.status == 302))
-  try {
-    if(stage == 'login') {
-      String cookie = ok ? extractHubCookie(response?.headers) : null
-      if(!cookie) { logWarn('Version check could not authenticate to the hub'); versionCheckFinish(job); return }
-      storeHubCookie(cookie)
-      versionCheckRequest(job, 'appList', [uri:'http://127.0.0.1:8080', path:'/hub2/userAppTypes', headers:hubSessionHeaders(), timeout:15, ignoreSSLIssues:true])
-      return
-    }
-    if(stage == 'appList') {
-      Object payload = ok ? response.getJson() : null
-      Map target = payload instanceof Collection ? (Map)((Collection)payload).find { it instanceof Map && it.name == 'Sonos Advanced Controller' && it.namespace == 'dwinks' } : null
-      if(!target?.id) { logWarn('Could not find app code entry; using running app version'); versionCheckManifest(job); return }
-      versionCheckRequest(job, 'appCode', [uri:'http://127.0.0.1:8080', path:'/app/ajax/code', query:[id:target.id], headers:hubSessionHeaders(), timeout:15, ignoreSSLIssues:true])
-      return
-    }
-    if(stage == 'appCode') {
-      String source = ok ? response.getJson()?.source?.toString() : null
-      java.util.regex.Matcher matcher = source ? (source =~ /version:\s*['"]([^'"]+)['"]/) : null
-      if(matcher && matcher.find()) { job.appVersion = matcher.group(1) }
-      versionCheckManifest(job)
-      return
-    }
-    if(stage == 'manifest' || stage == 'manifestFallback') {
-      Map manifest = ok && response.getJson() instanceof Map ? (Map)response.getJson() : null
-      if(!manifest && stage == 'manifest') {
-        logDebug('Version-specific manifest unavailable; trying main branch')
-        versionCheckRequest(job, 'manifestFallback', [uri:'https://raw.githubusercontent.com/DanielWinks/Hubitat-Public/main/PackageManifests/SonosAdvancedController/packageManifest.json', contentType:'application/json', timeout:15])
-        return
-      }
-      if(!manifest) { logWarn('Failed to retrieve package manifest for version checking'); versionCheckFinish(job); return }
-      job.manifest = manifest
-      job.artifacts = []
-      ((Collection)(manifest.drivers ?: [])).each { Object item -> if(item instanceof Map) { Map d = new LinkedHashMap((Map)item); d.type='driver'; d.namespace=d.namespace ?: 'dwinks'; d.expectedVersion=d.version ?: job.appVersion; job.artifacts << d } }
-      versionCheckDriverList(job)
-      return
-    }
-    if(stage == 'driverList') {
-      Object payload = ok ? response.getJson() : null
-      job.drivers = payload instanceof Map && ((Map)payload).drivers instanceof Collection ? ((Map)payload).drivers : []
-      versionCheckNextArtifact(job)
-      return
-    }
-    if(stage == 'driverCode') {
-      Map artifact = (Map)job.artifact
-      String source = null
-      if(ok) {
-        Object payload = response.getJson()
-        source = payload instanceof Map ? ((Map)payload).source?.toString() : null
-      }
-      String installedVersion = null
-      String error = null
-      if(stage == 'driverCode' && source) {
-        java.util.regex.Matcher matcher = source =~ /version:\s*['"]([^'"]+)['"]/; if(matcher.find()) { installedVersion = matcher.group(1) }
-      }
-      versionCheckRecordArtifact(artifact, installedVersion, error)
-      versionCheckNextArtifact(job)
-    }
-  } catch(Exception e) { logWarn("Version check stage ${stage} failed: ${e.message}"); if(stage == 'manifest') { versionCheckRequest(job, 'manifestFallback', [uri:'https://raw.githubusercontent.com/DanielWinks/Hubitat-Public/main/PackageManifests/SonosAdvancedController/packageManifest.json', contentType:'application/json', timeout:15]) } else { versionCheckNextArtifact(job) } }
-}
-
-void versionCheckManifest(Map job) {
-  logDebug("Current app version from hub: ${job.appVersion}")
-  versionCheckRequest(job, 'manifest', [uri:"https://raw.githubusercontent.com/DanielWinks/Hubitat-Public/v${job.appVersion}/PackageManifests/SonosAdvancedController/packageManifest.json", contentType:'application/json', timeout:15])
-}
-
-void versionCheckDriverList(Map job) {
-  versionCheckRequest(job, 'driverList', [uri:'http://127.0.0.1:8080', path:'/device/drivers', headers:hubSessionHeaders(), timeout:15])
-}
-
-void versionCheckNextArtifact(Map job) {
-  List artifacts = (List)(job.artifacts ?: [])
-  if(artifacts.isEmpty()) { versionCheckFinish(job); return }
-  Map artifact = (Map)artifacts.remove(0)
-  job.artifact = artifact
-  if(artifact.type == 'driver') {
-    Map driver = (Map)(((Collection)(job.drivers ?: [])).find { Object entry -> entry instanceof Map && ((Map)entry).type == 'usr' && ((Map)entry).name == artifact.name && ((Map)entry).namespace == artifact.namespace } ?: [:])
-    if(!driver.id) { versionCheckRecordArtifact(artifact, null, null); versionCheckNextArtifact(job); return }
-    versionCheckRequest(job, 'driverCode', [uri:'http://127.0.0.1:8080', path:'/driver/ajax/code', query:[id:driver.id], headers:hubSessionHeaders(), timeout:15])
-  }
-}
-
-void versionCheckRecordArtifact(Map artifact, String installedVersion, String error) {
-  String expected = artifact.expectedVersion?.toString() ?: getCurrentVersion()
-  logDebug("Version check ${artifact.name}: installed=${installedVersion ?: 'none found'}, expected=${expected}, manifestVersion=${artifact.version ?: 'none'}, error=${error ?: 'none'}")
-  if(error) {
-    state.installedVersions << [name:artifact.fileName ?: artifact.name, installedVersion:'Error', expectedVersion:expected, status:error]
-  } else if(installedVersion && installedVersion != expected) {
-    state.versionMismatches << [name:artifact.name, fileName:artifact.fileName, namespace:artifact.namespace, installedVersion:installedVersion, expectedVersion:expected, location:artifact.location, type:artifact.type]
-    state.installedVersions << [name:artifact.fileName ?: artifact.name, installedVersion:installedVersion, expectedVersion:expected, status:'Mismatch']
-  } else if(installedVersion) {
-    state.installedVersions << [name:artifact.fileName ?: artifact.name, installedVersion:installedVersion, expectedVersion:expected, status:'OK']
-  } else {
-    state.installedVersions << [name:artifact.fileName ?: artifact.name, installedVersion:'Not Installed', expectedVersion:expected, status:'Not Found']
-  }
-}
-
-void versionCheckFinish(Map job) {
-  if(state.versionCheckJob instanceof Map && state.versionCheckJob.id == job.id) { state.remove('versionCheckJob') }
-  if(state.versionMismatches?.size() > 0) { logDebug("Found ${state.versionMismatches.size()} version mismatch(es)") }
-  else { logInfo('All installed files are up to date') }
-}
-
-void cleanupDuplicates() {
-  if(state.maintenanceJob instanceof Map) { logWarn('A maintenance operation is already in progress'); return }
-  logDebug("Checking for duplicate apps and drivers...")
-  clearHubCookie()
-  Map job = [id:UUID.randomUUID().toString(), op:'cleanupDuplicates', errors:[], appsRemoved:0, driversRemoved:0,
-    appDeletes:[], driverDeletes:[]]
-  state.maintenanceJob = job
-  state.duplicateCleanupResult = 'Checking for duplicate apps and drivers...'
-  job.pendingRequest = [stage:'duplicateApps']
-  maintenanceAuthenticate(job)
-}
-
 @CompileStatic
 static byte[] buildMultipartFileBody(String boundary, String fileField, String filename, String fileContentType, byte[] fileBytes, Map<String, String> fields) {
   String crlf = '\r\n'
@@ -12502,7 +12467,7 @@ void checkForUpdates(Boolean manual = false) {
   state.updateCheckStartedAt = now()
   try {
     asynchttpGet('updateCheckCallback', [
-      uri: 'https://raw.githubusercontent.com/DanielWinks/Hubitat-Public/main/PackageManifests/SonosAdvancedController/packageManifest.json',
+      uri: PACKAGE_MANIFEST_URL,
       contentType: 'application/json', timeout: 15
     ], [requestId: requestId, manual: manual])
   } catch(Exception e) {
@@ -12653,158 +12618,227 @@ Integer compareVersions(String version1, String version2) {
   return 0
 }
 
+// =============================================================================
+// Updater
+// Installs every app and driver in the package manifest through the hub's own code-editor endpoints.
+// The work record lives in atomicState under MAINTENANCE_WORK_KEY and changes only through mutateAppData. Each
+// request is saved with its request id BEFORE it is sent, and each callback claims the record by id, so a fast
+// local response can never be mistaken for a stale one. The downloaded source is never stored: the callback that
+// receives it posts it in the same execution.
+// =============================================================================
+
+/** The apps and drivers to install: drivers, then the other apps, then the primary app last (it replaces this code). */
+List<Map> buildMaintenanceQueue(Map manifest) {
+  List<Map> drivers = []
+  List<Map> apps = []
+  Map primary = null
+  (manifest?.drivers instanceof Collection ? (Collection)manifest.drivers : []).each { Object value ->
+    if(value instanceof Map && ((Map)value).location) {
+      Map entry = (Map)value
+      drivers << [kind: 'driver', name: entry.name?.toString(), namespace: (entry.namespace ?: 'dwinks').toString(), location: entry.location.toString(), primary: false]
+    }
+  }
+  (manifest?.apps instanceof Collection ? (Collection)manifest.apps : []).each { Object value ->
+    if(value instanceof Map && ((Map)value).location) {
+      Map entry = (Map)value
+      Map item = [kind: 'app', name: entry.name?.toString(), namespace: (entry.namespace ?: 'dwinks').toString(), location: entry.location.toString(),
+        primary: entry.primary == true || entry.name?.toString() == PRIMARY_APP_NAME]
+      if(item.primary == true && primary == null) { primary = item } else { item.primary = false; apps << item }
+    }
+  }
+  List<Map> queue = []
+  queue.addAll(drivers)
+  queue.addAll(apps)
+  if(primary != null) { queue << primary }
+  return queue
+}
+
+Map copyMaintenanceJob(Map job) {
+  return (Map)getSharedJsonSlurper().parseText(JsonOutput.toJson(job))
+}
+
+Boolean maintenanceJobExpired(Map job) {
+  return !(job?.deadline instanceof Number) || now() > (job.deadline as Long)
+}
+
 void installUpdate() {
-  if(state.maintenanceJob instanceof Map) { logWarn('A maintenance operation is already in progress'); return }
   if(!state.updateAvailable || !state.latestManifest) {
     logWarn('No update available to install')
     return
   }
-  Map job = [id: UUID.randomUUID().toString(), op:'installUpdate', version: state.latestVersion,
-    manifest: state.latestManifest, drivers: [], errors: [], updated: false]
-  state.maintenanceJob = job
-  logInfo("Starting asynchronous update to version ${job.version}...")
-  Map apps = job.manifest.apps instanceof Collection ? (Map)job.manifest.apps.find { it instanceof Map } : null
-  if(apps?.location) {
-    job.pendingRequest = [stage:'downloadApp', params:[uri: apps.location, contentType: 'text/plain', textParser:true, timeout: 30], method:'GET']
-    maintenanceAuthenticate(job)
-  } else {
-    job.pendingRequest = [stage:'nextDriver']
-    maintenanceAuthenticate(job)
+  List<Map> queue = buildMaintenanceQueue((Map)state.latestManifest)
+  if(queue.isEmpty()) { logWarn('The update manifest lists no apps or drivers to install'); return }
+  Map job = [id: UUID.randomUUID().toString(), op: 'installUpdate', version: state.latestVersion?.toString(), queue: queue, index: 0,
+    verifyIndex: 0, phase: 'prepare', errors: [], updated: false, stage: 'start', deadline: now() + MAINTENANCE_STEP_DEADLINE_MS]
+  Boolean started = false
+  mutateAppData(MAINTENANCE_WORK_KEY, 'startInstall') { Object current ->
+    if(current instanceof Map && !maintenanceJobExpired((Map)current)) { return current }
+    if(current instanceof Map) { logWarn('Discarding an expired maintenance operation') }
+    started = true
+    return job
   }
+  if(!started) { logWarn('A maintenance operation is already in progress'); return }
+  logInfo("Starting asynchronous update to version ${job.version} (${queue.size()} files)...")
+  maintenanceAuthenticate(job)
 }
 
-/** Dispatch one maintenance HTTP operation. Each callback advances exactly one stage. */
+/** The stale-callback gate: returns a private copy of the work record only when the callback belongs to its active request. */
+Map claimMaintenanceStep(Map data) {
+  if(!data?.jobId || !data?.requestId) { return null }
+  Map claimed = null
+  mutateAppData(MAINTENANCE_WORK_KEY, 'claimStep') { Object stored ->
+    if(!(stored instanceof Map)) { return stored }
+    Map record = (Map)stored
+    if(record.id != data.jobId || record.activeRequestId != data.requestId) { return stored }
+    claimed = copyMaintenanceJob(record)
+    claimed.remove('activeRequestId')
+    return claimed
+  }
+  return claimed == null ? null : copyMaintenanceJob(claimed)
+}
+
+/**
+ * The watchdog's second chance: when the stored record no longer carries the request id the watchdog was armed with
+ * (the record reverted to an older write), the job would never be claimed. A record of the same job whose own deadline
+ * has passed is dead either way, so claim it. A live record (deadline still ahead) is left alone.
+ */
+Map claimOverdueMaintenanceJob(String jobId) {
+  if(!jobId) { return null }
+  Map claimed = null
+  mutateAppData(MAINTENANCE_WORK_KEY, 'claimOverdue') { Object stored ->
+    if(!(stored instanceof Map)) { return stored }
+    Map record = (Map)stored
+    if(record.id != jobId || !maintenanceJobExpired(record)) { return stored }
+    claimed = copyMaintenanceJob(record)
+    claimed.remove('activeRequestId')
+    return claimed
+  }
+  if(claimed != null) { logWarn("Maintenance stage ${claimed.stage} never completed and its record was stale; recovering") }
+  return claimed == null ? null : copyMaintenanceJob(claimed)
+}
+
+/** Save the next stage and its request id, then send the request. Nothing else may be written to the record afterwards. */
 void maintenanceRequest(Map job, String stage, Map params, String method = 'GET') {
+  String requestId = UUID.randomUUID().toString()
+  Map next = copyMaintenanceJob(job)
+  next.stage = stage
+  next.activeRequestId = requestId
+  next.deadline = now() + MAINTENANCE_STEP_DEADLINE_MS
+  Boolean live = false
+  mutateAppData(MAINTENANCE_WORK_KEY, "dispatch ${stage}".toString()) { Object stored ->
+    live = stored instanceof Map && ((Map)stored).id == job.id
+    return live ? next : stored
+  }
+  if(!live) { logWarn("Maintenance operation ${job.id} was cancelled; not sending ${stage}"); return }
+  runIn((MAINTENANCE_STEP_DEADLINE_MS / 1000L) as Integer, 'maintenanceWatchdog', [overwrite: true, data: [jobId: job.id, requestId: requestId]])
+  Map requestData = [jobId: job.id, requestId: requestId, stage: stage]
   try {
-    job.stage = stage
-    String requestId = UUID.randomUUID().toString()
-    job.activeRequestId = requestId
-    Map requestData = [jobId: job.id, requestId: requestId, stage: stage]
     if(method == 'POST') { asynchttpPost('maintenanceHttpCallback', params, requestData) }
     else { asynchttpGet('maintenanceHttpCallback', params, requestData) }
   } catch(Exception e) {
     logError("Maintenance request ${stage} could not start: ${e.message}")
-    maintenanceAdvanceFailure(job, stage)
+    maintenanceAdvanceFailure(next, stage)
   }
 }
 
 void maintenanceAuthenticate(Map job) {
-  if(cachedHubCookie() != null) {
-    Map pending = (Map)job.pendingRequest
-    if(pending.stage == 'nextDriver') { maintenanceStartDrivers(job) }
-    else if(pending.stage == 'duplicateDeletes') { maintenanceNextDuplicateDelete(job) }
-    else { maintenanceRequest(job, pending.stage as String, (Map)pending.params, pending.method as String) }
+  if(cachedHubCookie() != null) { maintenanceBegin(job); return }
+  maintenanceRequest(job, 'login', hubLoginParams(), 'POST')
+}
+
+/** Check every file can be downloaded before anything is installed, so a bad release never leaves a mixed hub. */
+void maintenanceBegin(Map job) {
+  job.verifyIndex = 0
+  maintenanceVerifyNext(job)
+}
+
+void maintenanceVerifyNext(Map job) {
+  List queue = (List)job.queue
+  Integer index = job.verifyIndex as Integer
+  if(index >= queue.size()) {
+    maintenanceRequest(job, 'appList', [uri: 'http://127.0.0.1:8080', path: '/hub2/userAppTypes', headers: hubSessionHeaders(), timeout: 15, ignoreSSLIssues: true])
     return
   }
-  job.stage = 'login'
-  try {
-    String requestId = UUID.randomUUID().toString()
-    job.activeRequestId = requestId
-    asynchttpPost('maintenanceHttpCallback', hubLoginParams(), [jobId:job.id, requestId:requestId, stage:'login'])
-  } catch(Exception e) { logError("Maintenance login failed to start: ${e.message}"); maintenanceAdvanceFailure(job, 'login') }
+  Map item = (Map)queue[index]
+  maintenanceRequest(job, 'verify', [uri: item.location, contentType: 'text/plain', textParser: true, timeout: 30])
 }
 
 void maintenanceHttpCallback(AsyncResponse response, Map data) {
-  Map job = state.maintenanceJob instanceof Map ? (Map)state.maintenanceJob : null
-  if(!job || !data?.jobId || job.id != data.jobId || !data?.requestId ||
-      job.activeRequestId != data.requestId || job.stage != data.stage) {
+  Map job = claimMaintenanceStep(data)
+  if(job == null) {
     logDebug("Ignoring stale maintenance callback request=${data?.requestId ?: 'unknown'} stage=${data?.stage ?: 'unknown'}")
     return
   }
-  job.remove('activeRequestId')
   String stage = data.stage?.toString()
   Boolean ok = response != null && !response.hasError() && response.status in [200, 302]
   try {
-    if(stage == 'downloadApp' || stage == 'downloadDriver') {
-      String source = ok ? response.data?.toString() : null
-      if(!source) { maintenanceAdvanceFailure(job, stage); return }
-      job.source = source
-      if(stage == 'downloadApp') { maintenanceRequest(job, 'appList', [uri:'http://127.0.0.1:8080', path:'/hub2/userAppTypes', timeout:15, ignoreSSLIssues:true]) }
-      else { maintenanceRequest(job, 'driverList', [uri:'http://127.0.0.1:8080', path:'/device/drivers', headers:hubSessionHeaders(), timeout:15]) }
+    if(stage == 'login') {
+      if(!ok) { maintenanceAdvanceFailure(job, stage); return }
+      storeHubCookie(extractHubCookie(response.headers) ?: '')
+      maintenanceBegin(job)
       return
     }
-    if(stage == 'login') {
-      if(!ok) { maintenanceAdvanceFailure(job, 'login'); return }
-      storeHubCookie(extractHubCookie(response.headers) ?: '')
-      Map pending = (Map)job.pendingRequest
-      if(pending.stage == 'nextDriver') { maintenanceStartDrivers(job) }
-      else if(pending.stage == 'duplicateDeletes') { maintenanceNextDuplicateDelete(job) }
-      else { maintenanceRequest(job, pending.stage as String, (Map)pending.params, pending.method as String) }
+    if(stage == 'verify') {
+      Map item = (Map)((List)job.queue)[job.verifyIndex as Integer]
+      String body = ok && response.status == 200 ? response.data?.toString() : null
+      if(!body || body.length() < 100 || !body.contains('definition')) {
+        job.errors << "Could not download ${item.name} from ${item.location}"
+        maintenanceFinish(job)
+        return
+      }
+      job.verifyIndex = (job.verifyIndex as Integer) + 1
+      maintenanceVerifyNext(job)
       return
     }
     if(stage == 'appList') {
       Object payload = ok ? response.getJson() : null
-      Map target = payload instanceof Collection ? (Map)((Collection)payload).find { it instanceof Map && it.name == 'Sonos Advanced Controller' && it.namespace == 'dwinks' } : null
-      if(!target?.id) { maintenanceAdvanceFailure(job, stage); return }
-      job.appId = target.id
-      maintenanceRequest(job, 'appCode', [uri:'http://127.0.0.1:8080', path:'/app/ajax/code', query:[id:target.id], headers:hubSessionHeaders(), timeout:15, ignoreSSLIssues:true])
-      return
-    }
-    if(stage == 'duplicateApps') {
-      if(!ok || !(response.getJson() instanceof Collection)) { maintenanceAdvanceFailure(job, stage); return }
-      List entries = new ArrayList((Collection)response.getJson())
-      job.appDeletes = duplicateCodeDeletes(entries, 'app')
-      maintenanceRequest(job, 'duplicateDrivers', [uri:'http://127.0.0.1:8080', path:'/device/drivers', headers:hubSessionHeaders(), timeout:15])
-      return
-    }
-    if(stage == 'duplicateDrivers') {
-      Object payload = ok ? response.getJson() : null
-      if(!(payload instanceof Map) || !(((Map)payload).drivers instanceof Collection)) { maintenanceAdvanceFailure(job, stage); return }
-      List entries = new ArrayList((Collection)((Map)payload).drivers)
-      job.driverDeletes = duplicateCodeDeletes(entries, 'driver')
-      job.pendingDeletes = new ArrayList((Collection)job.appDeletes)
-      job.pendingDeletes.addAll((Collection)job.driverDeletes)
-      maintenanceNextDuplicateDelete(job)
-      return
-    }
-    if(stage == 'duplicateDeleteApp' || stage == 'duplicateDeleteDriver') {
-      Map item = (Map)job.activeDelete
-      Boolean deleted = ok && response.getJson() instanceof Map && response.getJson().status == true
-      if(deleted) {
-        if(stage == 'duplicateDeleteApp') { job.appsRemoved = (job.appsRemoved as Integer) + 1 }
-        else { job.driversRemoved = (job.driversRemoved as Integer) + 1 }
-      } else { job.errors << "Failed to remove ${item.kind} ${item.name} (id: ${item.id})" }
-      job.remove('activeDelete')
-      maintenanceNextDuplicateDelete(job)
-      return
-    }
-    if(stage == 'appCode') {
-      Map payload = ok && response.getJson() instanceof Map ? (Map)response.getJson() : [:]
-      if(payload.version == null) { maintenanceAdvanceFailure(job, stage); return }
-      maintenanceRequest(job, 'appUpdate', [uri:'http://127.0.0.1:8080', path:'/app/ajax/update', requestContentType:'application/x-www-form-urlencoded', headers:hubSessionHeaders(), body:[id:job.appId, version:payload.version, source:job.source], timeout:300, ignoreSSLIssues:true], 'POST')
-      return
-    }
-    if(stage == 'appUpdate') {
-      Map payload = ok && response.getJson() instanceof Map ? (Map)response.getJson() : [:]
-      if(payload.status == 'success') { job.updated = true; runIn(2, 'refreshPage') }
-      else { job.errors << 'Failed to update app' }
-      job.remove('source')
-      maintenanceStartDrivers(job)
+      if(!(payload instanceof Collection)) { maintenanceAdvanceFailure(job, stage); return }
+      job.appIds = installedCodeIds((Collection)payload)
+      maintenanceRequest(job, 'driverList', [uri: 'http://127.0.0.1:8080', path: '/device/drivers', headers: hubSessionHeaders(), timeout: 15])
       return
     }
     if(stage == 'driverList') {
-      Map artifact = (Map)job.artifact
       Object payload = ok ? response.getJson() : null
-      Map target = payload instanceof Map && ((Map)payload).drivers instanceof Collection ? (Map)((Map)payload).drivers.find { it instanceof Map && it.type == 'usr' && it.name == artifact.name && it.namespace == artifact.namespace } : null
-      if(!target) {
-        maintenanceRequest(job, 'driverCreate', [uri:'http://127.0.0.1:8080', path:'/driver/save', requestContentType:'application/x-www-form-urlencoded', headers:hubSessionHeaders(), body:[id:'', version:'', create:'', source:job.source], timeout:300, ignoreSSLIssues:true], 'POST')
-      } else {
-        job.driverId = target.id
-        maintenanceRequest(job, 'driverCode', [uri:'http://127.0.0.1:8080', path:'/driver/ajax/code', query:[id:target.id], headers:hubSessionHeaders(), timeout:15, ignoreSSLIssues:true])
+      if(!(payload instanceof Map) || !(((Map)payload).drivers instanceof Collection)) { maintenanceAdvanceFailure(job, stage); return }
+      job.driverIds = installedCodeIds(((Collection)((Map)payload).drivers).findAll { Object entry -> entry instanceof Map && ((Map)entry).type == 'usr' })
+      job.phase = 'install'
+      job.index = 0
+      maintenanceInstallNext(job)
+      return
+    }
+    if(stage == 'codeVersion') {
+      Map payload = ok && response.getJson() instanceof Map ? (Map)response.getJson() : [:]
+      if(payload.version == null) { maintenanceItemFailed(job, 'could not read its installed code version'); return }
+      job.codeVersion = payload.version
+      maintenanceDownloadItem(job)
+      return
+    }
+    if(stage == 'download') {
+      Map item = maintenanceCurrentItem(job)
+      String source = ok ? response.data?.toString() : null
+      if(!source) { maintenanceItemFailed(job, 'download failed'); return }
+      Boolean create = job.codeId == null
+      String prefix = item.kind == 'app' ? '/app' : '/driver'
+      Map fields = create ? [id: '', version: '', create: '', source: source] : [id: job.codeId, version: job.codeVersion, source: source]
+      Map params = hubFormPost(create ? "${prefix}/save".toString() : "${prefix}/ajax/update".toString(), fields, 300)
+      if(create) { params.followRedirects = false }
+      maintenanceRequest(job, 'install', params, 'POST')
+      return
+    }
+    if(stage == 'install') {
+      Map item = maintenanceCurrentItem(job)
+      Boolean create = job.codeId == null
+      Boolean success = false
+      if(create) { success = response?.headers?.Location != null || (ok && response.status == 302) }
+      else if(ok) {
+        Object payload = response.getJson()
+        success = payload instanceof Map && ((Map)payload).status == 'success'
       }
-      return
-    }
-    if(stage == 'driverCode') {
-      Map payload = ok && response.getJson() instanceof Map ? (Map)response.getJson() : [:]
-      if(payload.version == null) { maintenanceAdvanceFailure(job, stage); return }
-      maintenanceRequest(job, 'driverUpdate', [uri:'http://127.0.0.1:8080', path:'/driver/ajax/update', requestContentType:'application/x-www-form-urlencoded', headers:hubSessionHeaders(), body:[id:job.driverId, version:payload.version, source:job.source], timeout:300, ignoreSSLIssues:true], 'POST')
-      return
-    }
-    if(stage == 'driverUpdate' || stage == 'driverCreate') {
-      Map payload = ok && response.getJson() instanceof Map ? (Map)response.getJson() : [:]
-      Boolean success = stage == 'driverCreate' ? response?.headers?.Location != null : payload.status == 'success'
-      if(!success) { job.errors << "Failed to update driver ${job.artifact.name}" } else { job.updated = true }
-      maintenanceNextDriver(job)
+      if(!success) { maintenanceItemFailed(job, create ? 'could not be created' : 'update was rejected'); return }
+      job.updated = true
+      job.index = (job.index as Integer) + 1
+      if(item.primary == true) { runIn(2, 'refreshPage') }
+      maintenanceInstallNext(job)
       return
     }
   } catch(Exception e) {
@@ -12813,110 +12847,125 @@ void maintenanceHttpCallback(AsyncResponse response, Map data) {
   }
 }
 
-void maintenanceAdvanceFailure(Map job, String stage) {
-  job.errors << "Maintenance stage failed: ${stage}"
-  if(job.op == 'cleanupDuplicates') {
-    if(stage == 'duplicateApps') { maintenanceFinish(job) }
-    else if(stage == 'duplicateDrivers') { job.pendingDeletes = new ArrayList((Collection)(job.appDeletes ?: [])); maintenanceNextDuplicateDelete(job) }
-    else if(stage.startsWith('duplicateDelete')) { job.remove('activeDelete'); maintenanceNextDuplicateDelete(job) }
-    else { maintenanceFinish(job) }
-  }
-  else if(stage.startsWith('driver') || stage == 'downloadDriver') { maintenanceNextDriver(job) }
-  else if(job.manifest?.drivers) { maintenanceStartDrivers(job) }
-  else { maintenanceFinish(job) }
-}
-
-void maintenanceStartDrivers(Map job) {
-  if(!(job.drivers instanceof Collection)) {
-    job.drivers = job.manifest?.drivers instanceof Collection ? new ArrayList(job.manifest.drivers) : []
-  }
-  maintenanceNextDriver(job)
-}
-
-void maintenanceNextDriver(Map job) {
-  if(job.drivers && !job.drivers.isEmpty()) {
-    Map artifact = (Map)job.drivers.remove(0)
-    artifact.namespace = artifact.namespace ?: 'dwinks'
-    job.artifact = artifact
-    job.source = null
-    maintenanceRequest(job, 'downloadDriver', [uri:artifact.location, contentType:'text/plain', textParser:true, timeout:30])
-  } else { maintenanceFinish(job) }
-}
-
-List duplicateCodeDeletes(List entries, String kind) {
-  Map grouped = [:].withDefault { [] }
+/** Installed code ids keyed "namespace:name"; the lowest id wins when a hub holds duplicates. */
+Map installedCodeIds(Collection entries) {
+  Map<String, Integer> ids = [:]
   entries.each { Object value ->
     if(value instanceof Map && ((Map)value).name && ((Map)value).namespace && ((Map)value).id != null) {
       Map entry = (Map)value
-      grouped["${entry.namespace}:${entry.name}"] << entry
+      String key = "${entry.namespace}:${entry.name}".toString()
+      Integer id = entry.id as Integer
+      if(!ids.containsKey(key) || id < ids[key]) { ids[key] = id }
     }
   }
-  List deletes = []
-  grouped.each { String key, List group ->
-    if(group.size() > 1) {
-      logWarn("Found ${group.size()} duplicate ${kind}s for ${key}")
-      group.sort { Object a, Object b -> (a.id as Integer) <=> (b.id as Integer) }
-      group.drop(1).each { Map duplicate -> deletes << [kind:kind, id:duplicate.id.toString(), name:duplicate.name] }
-    }
-  }
-  return deletes
+  return ids
 }
 
-void maintenanceNextDuplicateDelete(Map job) {
-  List pending = (List)(job.pendingDeletes ?: [])
-  if(pending.isEmpty()) { maintenanceFinish(job); return }
-  Map item = (Map)pending.remove(0)
-  job.activeDelete = item
-  logInfo("Removing duplicate ${item.kind}: ${item.name} (id: ${item.id})")
-  String stage = item.kind == 'app' ? 'duplicateDeleteApp' : 'duplicateDeleteDriver'
-  String path = item.kind == 'app' ? "/app/edit/deleteJsonSafe/${item.id}" : "/driver/editor/deleteJson/${item.id}"
-  maintenanceRequest(job, stage, [uri:'http://127.0.0.1:8080', path:path, headers:hubSessionHeaders(), timeout:30, ignoreSSLIssues:true])
+Map maintenanceCurrentItem(Map job) {
+  List queue = (List)job.queue
+  Integer index = job.index as Integer
+  return index < queue.size() ? (Map)queue[index] : null
+}
+
+void maintenanceInstallNext(Map job) {
+  Map item = maintenanceCurrentItem(job)
+  if(item == null) { maintenanceFinish(job); return }
+  Integer position = (job.index as Integer) + 1
+  logInfo("Updating ${item.kind} ${item.name} (${position}/${((List)job.queue).size()})")
+  Map ids = item.kind == 'app' ? (Map)job.appIds : (Map)job.driverIds
+  Object id = ids?.get("${item.namespace}:${item.name}".toString())
+  job.codeId = id
+  job.remove('codeVersion')
+  if(id == null) { maintenanceDownloadItem(job); return }
+  String path = item.kind == 'app' ? '/app/ajax/code' : '/driver/ajax/code'
+  maintenanceRequest(job, 'codeVersion', [uri: 'http://127.0.0.1:8080', path: path, query: [id: id], headers: hubSessionHeaders(), timeout: 15, ignoreSSLIssues: true])
+}
+
+void maintenanceDownloadItem(Map job) {
+  Map item = maintenanceCurrentItem(job)
+  maintenanceRequest(job, 'download', [uri: item.location, contentType: 'text/plain', textParser: true, timeout: 30])
+}
+
+/** One file failed: record it and carry on, so the remaining files (and the primary app) are still installed together. */
+void maintenanceItemFailed(Map job, String reason) {
+  Map item = maintenanceCurrentItem(job)
+  job.errors << "${item?.kind} ${item?.name}: ${reason}".toString()
+  logWarn("Update of ${item?.kind} ${item?.name} failed: ${reason}")
+  job.index = (job.index as Integer) + 1
+  maintenanceInstallNext(job)
+}
+
+void maintenanceAdvanceFailure(Map job, String stage) {
+  job.errors << "Maintenance stage failed: ${stage}".toString()
+  if(job.phase == 'install' && maintenanceCurrentItem(job) != null) {
+    job.index = (job.index as Integer) + 1
+    maintenanceInstallNext(job)
+  } else { maintenanceFinish(job) }
+}
+
+/** Fires when a request never answered. If the primary app's own update was applied, this code is already the new version. */
+void maintenanceWatchdog(Map data) {
+  Map job = claimMaintenanceStep(data) ?: claimOverdueMaintenanceJob(data?.jobId?.toString())
+  if(job == null) { return }
+  Map item = job.phase == 'install' ? maintenanceCurrentItem(job) : null
+  if(item?.primary == true && getCurrentVersion() == job.version) {
+    job.updated = true
+    job.index = (job.index as Integer) + 1
+    maintenanceFinish(job)
+    return
+  }
+  logWarn("Maintenance stage ${job.stage} timed out")
+  maintenanceAdvanceFailure(job, "${job.stage} (timed out)".toString())
 }
 
 void maintenanceFinish(Map job) {
-  if(job.op == 'cleanupDuplicates') {
-    if(job.appsRemoved > 0 || job.driversRemoved > 0) {
-      state.duplicateCleanupResult = "Removed ${job.appsRemoved} duplicate app(s) and ${job.driversRemoved} duplicate driver(s)"
-      logInfo(state.duplicateCleanupResult)
-    } else if(job.errors) {
-      state.duplicateCleanupResult = "Errors during cleanup: ${job.errors.join(', ')}"
-      logWarn(state.duplicateCleanupResult)
-    } else {
-      state.duplicateCleanupResult = 'No duplicates found'
-      logInfo('No duplicate apps or drivers found')
-    }
-  } else if(job.op == 'repairVersions') {
-    if(job.errors.isEmpty()) { runIn(2, 'checkInstalledVersions') }
-    else { logWarn("Version repair completed with errors: ${job.errors.join(', ')}") }
-  } else if(job.errors.isEmpty()) {
+  if(job.errors.isEmpty()) {
     state.updateAvailable = false
     state.latestVersion = null
     state.latestManifest = null
     state.latestReleaseDate = null
     state.latestReleaseUrl = null
-    state.remove('versionMismatches'); state.remove('installedVersions'); state.remove('lastVersionCheck')
     state.updateJustCompleted = true
     app.updateLabel('Sonos Advanced Controller')
     unschedule('performScheduledInstall')
     runIn(3, 'refreshPage')
+    logInfo("Update to ${job.version} installed")
   } else {
     logError("Maintenance completed with errors: ${job.errors.join(', ')}")
     if(job.updated) { runIn(3, 'refreshPage') }
   }
-  state.remove('maintenanceJob')
+  unschedule('maintenanceWatchdog')
+  mutateAppData(MAINTENANCE_WORK_KEY, 'finish') { Object stored -> return stored instanceof Map && ((Map)stored).id == job.id ? null : stored }
+}
+
+/** URL-encodes a form body. asynchttp serialises a Map body as JSON even with a form content type, so the body must be a String. */
+@CompileStatic
+static String formUrlEncode(Map<String, Object> fields) {
+  StringBuilder out = new StringBuilder()
+  for(Map.Entry<String, Object> entry : fields.entrySet()) {
+    if(out.length() > 0) { out.append('&') }
+    out.append(URLEncoder.encode(entry.getKey(), 'UTF-8')).append('=').append(URLEncoder.encode(entry.getValue() == null ? '' : entry.getValue().toString(), 'UTF-8'))
+  }
+  return out.toString()
+}
+
+Map hubFormPost(String path, Map<String, Object> fields, Integer timeout = 15) {
+  return [uri: 'http://127.0.0.1:8080', path: path, requestContentType: 'application/x-www-form-urlencoded', headers: hubSessionHeaders(),
+    body: formUrlEncode(fields), timeout: timeout, ignoreSSLIssues: true]
 }
 
 /** The one definition of the hub-admin /login POST used by the asynchronous update and maintenance flows. */
 Map hubLoginParams() {
+  Map<String, Object> fields = [
+    username: getAppPreference('hubSecurityUsername', '')?.toString() ?: '',
+    password: getAppPreference('hubSecurityPassword', '')?.toString() ?: '',
+    submit: 'Login'
+  ]
   return [
     uri: 'http://127.0.0.1:8080',
     path: '/login',
     requestContentType: 'application/x-www-form-urlencoded',
-    body: [
-      username: getAppPreference('hubSecurityUsername', '')?.toString() ?: '',
-      password: getAppPreference('hubSecurityPassword', '')?.toString() ?: '',
-      submit: 'Login'
-    ],
+    body: formUrlEncode(fields),
     followRedirects: false,
     textParser: true,
     timeout: 15

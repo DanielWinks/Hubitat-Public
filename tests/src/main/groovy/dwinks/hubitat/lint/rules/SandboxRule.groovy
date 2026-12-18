@@ -6,6 +6,7 @@ import dwinks.hubitat.lint.Severity
 import dwinks.hubitat.lint.Violation
 import groovy.transform.CompileStatic
 import org.codehaus.groovy.ast.ClassCodeVisitorSupport
+import org.codehaus.groovy.ast.expr.ConstantExpression
 import org.codehaus.groovy.ast.expr.ConstructorCallExpression
 import org.codehaus.groovy.ast.expr.MethodCallExpression
 import org.codehaus.groovy.ast.expr.PropertyExpression
@@ -109,6 +110,12 @@ class SandboxRule implements Rule {
 
     @Override
     void visitMethodCallExpression(MethodCallExpression call) {
+      // The hub rejects a call whose name is computed on implicit this, e.g. "u:${action}"(...) inside a builder
+      // closure ("Computed method calls are not allowed"). A receiver call such as device."${m}"() is accepted.
+      if (call.implicitThis && !(call.method instanceof ConstantExpression)) {
+        out << new Violation(file, call.lineNumber, call.columnNumber, ruleName, Severity.ERROR,
+          "Computed method call on implicit this - the Hubitat sandbox rejects it; build the XML/string directly or call through an explicit receiver.")
+      }
       String mname = AstUtil.methodName(call)
       String receiver = receiverName(call)
       if (mname != null && receiver != null) {

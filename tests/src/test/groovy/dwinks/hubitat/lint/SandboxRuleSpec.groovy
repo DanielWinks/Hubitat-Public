@@ -32,6 +32,22 @@ class SandboxRuleSpec extends Specification {
     v.any { it.message.contains("must not declare a 'package'") }
   }
 
+  def "a computed method call on implicit this is flagged but explicit receivers are not"() {
+    given:
+    ParseResult pr = parse('''
+      definition(name: 'F', namespace: 'dwinks', author: 'Foo')
+      preferences { page(name: 'p') }
+      void bad(String action, Closure c) { "u:${action}"('x') { c() } }
+      void ok(Object device, String m) { device."${m}"() }
+    '''.stripIndent())
+
+    when:
+    List<Violation> v = new SandboxRule().check(pr)
+
+    then:
+    v.count { it.message.contains('Computed method call') } == 1
+  }
+
   def "System.exit is flagged"() {
     given:
     ParseResult pr = parse('''
