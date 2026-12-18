@@ -1387,6 +1387,22 @@ The fixes were deployed to the C-7 (192.168.1.3, fw 2.5.3.146): app 206 and driv
 
 Run 1 stalled at file 9 of 15 (Sleep Timer driver). The driver itself was updated (code version 69 -> 70) but its install callback was logged as `Ignoring stale maintenance callback`, because the stored work record had reverted to the state saved at the previous dispatch (stage `download`, older request id). Nothing recovered it: the watchdog carries the newest request id, which no longer matched the reverted record, so the job only ended when its deadline passed and the next Install discarded it. A startup sequence for the app (`firstSinceLoad`, about 40 s) was running at the same time. Run 2 (same files, with read-back logging added to every write of the work record) finished cleanly and every write read back correctly, so the cause of the revert was not captured. The watchdog was then hardened: it now also claims a record of the same job whose own deadline has passed, even when the request id no longer matches, so a stall ends at the watchdog (about 7 minutes) instead of waiting for another Install click. This recovery is covered by a unit spec and deployed to the C-7, but the race itself was not reproduced afterwards. Treat the updater as verified for the normal path and the revert as unexplained. Hubs on 0.20.6 cannot self-update to this release (their updater has N-03/N-04); use HPM or a manual update once.
 
+### Updater re-test after the review fixes (2026-12-18)
+
+Run on the C-7 with the final repo code (commit `93602980`). The Mac served the 15 files stamped `99.0.0` plus a manifest on `http://192.168.1.254:8767`; the hub's copy of the app was patched (hub only) to read that server.
+
+| Check | Result |
+| --- | --- |
+| Verify phase | 15 GETs, one per manifest location, before any install |
+| Install order | Drivers first, then the other apps, parent app last (`Updating ... (n/15)`, 1/15 to 15/15) |
+| End state | `Update to 99.0.0 installed`; `updateAvailable` false; work record gone; no ERROR logs; no `Ignoring stale` line |
+| Hub code | All 15 files equal to the served 99.0.0 copies byte for byte |
+| Restore | All 15 redeployed from the repo; app, the three child apps and drivers 1028 and 1029 compared equal to the repo (the other nine drivers reported success but were not compared) |
+
+Single run: the stall seen earlier did not recur, but one clean run does not prove it is gone. The 404 abort, expired-record and three-run repeat checks were not repeated.
+
+Test notes: three hub-only patches were needed, so a helper-server test cannot run against the repo app as is. (1) `PACKAGE_MANIFEST_URL` and (2) `UPDATE_LOCATION_PREFIX` are literals and the prefix check rejects any location outside the GitHub release URL, so both must point at the helper. (3) Automatic checks run once a day (`state.lastUpdateCheck`) and only when the app page is rendered in a browser, with "Check for updates automatically" on; the limit was bypassed on the hub. The real GitHub prefix path is covered by unit specs only.
+
 ### Left behind on the C-7
 
 - Players 380, 383, 392, 393, 415 still carry an unused data value `tmpBatt`; Kitchen (384) has data value `hasBattery=true` (was `false`) and the Kitchen shuffle and battery child preferences were switched back off (children removed). The repo driver ignores `tmpBatt`; `hasBattery` has no effect without the battery child.
