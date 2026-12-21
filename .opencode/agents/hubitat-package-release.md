@@ -1,5 +1,6 @@
 ---
-description: Prepares Hubitat Package Manager manifests and release workflow changes while protecting generated bundles and remote release state.
+description: Prepares Hubitat Package Manager manifests and release workflow
+  changes while protecting generated bundles and remote release state.
 mode: subagent
 ---
 
