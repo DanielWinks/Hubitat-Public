@@ -3410,6 +3410,137 @@ class SonosAdvPlayerSpec extends Specification {
     'unknown' | false       | 1              | true
   }
 
+  def "disabled player attributes only publish resets for stale values"() {
+    given:
+    driver.settings.disableArtistAlbumTrackEvents = true
+    driver.device.currentValues.putAll([trackData: '{}', currentArtistName: 'Not Available',
+        currentTrackNumber: '0', trackPosition: 0L, nextTrackName: 'Old song'])
+
+    when:
+    driver.clearDisabledTrackAttributes()
+    driver.synchronizeTrackPositionPreference()
+    driver.clearDisabledTrackAttributes()
+
+    then:
+    driver.device.events*.name == ['nextTrackName']
+    driver.device.currentValues.nextTrackName == 'Not Available'
+  }
+
+  def "a refused track reset does not abort full startup or prevent later setup"() {
+    given:
+    driver.device.currentValues.trackData = '{"stale":true}'
+    List<String> calls = []
+    driver.device.metaClass.sendEvent = { Map event ->
+      calls << event.name
+      throw new RuntimeException('App 670 generates excessive hub load')
+    }
+    driver.metaClass.preparePlayerInitialization = { Boolean preserve -> driver.clearDisabledTrackAttributes() }
+    driver.metaClass.subscribeToMrRcEvents = { String token, String phase -> calls << 'rc' }
+    driver.metaClass.subscribeToMrGrcEvents = { String token, String phase -> }
+    driver.metaClass.subscribeToAVTransport = { String token, String phase -> }
+    driver.metaClass.hasHTPlaybackCapability = { -> false }
+    driver.metaClass.wsConnect = { -> calls << 'socket' }
+    driver.metaClass.scheduleWebsocketHealthCheck = { -> }
+    driver.metaClass.requestPlayerProfile = { Integer attempt, String token -> calls << 'profile' }
+    driver.metaClass.syncDiagnosticState = { -> }
+
+    when:
+    driver.startupFullInit('refused')
+
+    then:
+    calls == ['trackData', 'rc', 'socket', 'profile']
+    driver.startupBusy()
+
+    cleanup:
+    driver.device.metaClass = driver.device.class.metaClass
+  }
+
+  def "unexpected player setup failures acknowledge degraded once and release startup immediately"() {
+    given:
+    List<List> acks = []
+    driver.metaClass.getParent = { -> new Expando(playerStartupPhaseComplete: { String dni, String phase, String token, Boolean degraded ->
+      acks << [phase, token, degraded]
+    }) }
+    driver.metaClass.preparePlayerInitialization = { Boolean preserve -> throw new IllegalStateException('setup failed') }
+
+    when:
+    driver.startupFullInit('failed')
+    driver.settleStartupWork('full', 'failed', 'profile', false)
+    driver.startupFullInit('failed')
+
+    then:
+    !driver.startupBusy()
+    acks == [['full', 'failed', true]]
+    driver.beginStartupPhase('full', 'next', ['profile'])
+  }
+
+  def "a recovery startup on a busy player acknowledges busy and sets nothing up"() {
+    given:
+    List<List> acks = []
+    driver.metaClass.getParent = { -> new Expando(playerStartupPhaseComplete: { String dni, String phase, String token, Boolean degraded ->
+      acks << [phase, token, degraded]
+    }) }
+    Integer prepared = 0
+    driver.metaClass.startFullPlayerServices = { String token -> prepared++ }
+    driver.runtimeState.pendingAnnouncement = [id: 'a1']
+
+    when:
+    driver.startupFullInit('recovery', true)
+
+    then:
+    acks == [['busy', 'recovery', false]]
+    prepared == 0
+    !driver.startupBusy()
+
+    when: 'the announcement finishes and the app asks again'
+    driver.runtimeState.remove('pendingAnnouncement')
+    driver.startupFullInit('recovery', true)
+
+    then:
+    prepared == 1
+  }
+
+  def "a normal startup ignores the player's work"() {
+    given:
+    Integer prepared = 0
+    driver.metaClass.startFullPlayerServices = { String token -> prepared++ }
+    driver.runtimeState.pendingAnnouncement = [id: 'a1']
+
+    when:
+    driver.startupFullInit('boot')
+
+    then:
+    prepared == 1
+  }
+
+  def "player work is idle only without transport commands, announcement state or volume fades"() {
+    expect:
+    driver.playerWorkIdle()
+
+    when:
+    driver.runtimeState.transportCommandQueue = [[command: 'play']]
+
+    then:
+    !driver.playerWorkIdle()
+
+    when:
+    driver.runtimeState.remove('transportCommandQueue')
+    driver.runtimeState.pendingAnnouncement = [id: 'a1']
+
+    then:
+    !driver.playerWorkIdle()
+
+    when:
+    driver.runtimeState.remove('pendingAnnouncement')
+    driver.volumeFadeState.put(driver.getId(), [target: 20])
+
+    then:
+    !driver.playerWorkIdle()
+
+    cleanup:
+    driver.volumeFadeState.remove(driver.getId())
+  }
+
   def "full startup phase acknowledges only after every subscription websocket and profile settles"() {
     given:
     List<Map> acknowledgements = []

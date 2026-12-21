@@ -91,7 +91,7 @@ class SonosAppPlayerDouble extends ChildDeviceWrapper {
   Closure<Boolean> topologyApplyHook
 
   void startupSubscribeZgt(String token) { startupCalls << [phase: 'zgt', token: token] }
-  void startupFullInit(String token) { startupCalls << [phase: 'full', token: token] }
+  void startupFullInit(String token, Boolean onlyIfIdle = false) { startupCalls << [phase: 'full', token: token, onlyIfIdle: onlyIfIdle] }
   void startupRefreshCatalogs(String token) { startupCalls << [phase: 'catalogs', token: token] }
   Boolean startupBusy() { return startupBusyValue }
   Boolean startupOwnsZgtValue = true
@@ -3400,7 +3400,7 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.logs.any { String line -> line.contains('Could not emit transportStatus') }
   }
 
-  def "refused follower AVT publication clears the coordinator sent-value mark"() {
+  def "refused follower AVT publication is dropped without asking the coordinator to resend"() {
     given:
     appScript.childEventSink = { Object dni, Map event ->
       if(dni == follower.deviceNetworkId) {
@@ -3414,12 +3414,27 @@ class SonosAdvancedAppSpec extends Specification {
       [[name: 'currentShuffleMode', value: 'on']], false, coordinator.deviceNetworkId)
 
     then:
-    coordinator.clearedAvtSentValues == [['currentShuffleMode']]
+    coordinator.clearedAvtSentValues.isEmpty()
     follower.clearedAvtSentValues.isEmpty()
+    appScript.scheduled.collect { List job -> job[1] } == ['hubLoadRecoveryCheck']
+  }
+
+  def "a follower AVT publication that fails for another reason still asks the coordinator to resend"() {
+    given:
+    appScript.childEventSink = { Object dni, Map event ->
+      if(dni == follower.deviceNetworkId) { throw new RuntimeException('simulated failure') }
+    }
+
+    when:
+    appScript.sendAvtEventsToDni(follower.deviceNetworkId,
+      [[name: 'currentShuffleMode', value: 'on']], false, coordinator.deviceNetworkId)
+
+    then:
+    coordinator.clearedAvtSentValues == [['currentShuffleMode']]
     appScript.scheduled.isEmpty()
   }
 
-  def "a refused derived artwork size requests republication of the coordinator source URI"() {
+  def "a refused derived artwork size is dropped without requesting republication"() {
     given:
     group.currentValues.switch = 'on'
     appScript.childEventSink = { Object dni, Map event ->
@@ -3431,10 +3446,10 @@ class SonosAdvancedAppSpec extends Specification {
       [[name: 'albumArtURI', value: 'http://example.test/art.jpg']], true, coordinator.deviceNetworkId)
 
     then:
-    coordinator.clearedAvtSentValues == [['albumArtURI']]
+    coordinator.clearedAvtSentValues.isEmpty()
   }
 
-  def "refused active group-device AVT publication clears the coordinator sent-value mark"() {
+  def "refused active group-device AVT publication is dropped without asking the coordinator to resend"() {
     given:
     group.currentValues.switch = 'on'
     appScript.childEventSink = { Object dni, Map event ->
@@ -3449,8 +3464,8 @@ class SonosAdvancedAppSpec extends Specification {
       [[name: 'currentShuffleMode', value: 'on']], true, coordinator.deviceNetworkId)
 
     then:
-    coordinator.clearedAvtSentValues == [['currentShuffleMode']]
-    appScript.scheduled.isEmpty()
+    coordinator.clearedAvtSentValues.isEmpty()
+    appScript.scheduled.collect { List job -> job[1] } == ['hubLoadRecoveryCheck']
   }
 
   def "child attribute events use the app's sendEvent by DNI and keep the unit"() {
@@ -3477,6 +3492,262 @@ class SonosAdvancedAppSpec extends Specification {
     attempts == 4
     appScript.logs.count { String line -> line.contains('Hub is refusing events') } == 1
     !appScript.logs.any { String line -> line.contains('Could not emit groupId') }
+  }
+
+  def "a refusal episode schedules one recovery check five minutes out"() {
+    given:
+    appScript.childEventSink = { Object dni, Map event -> throw new RuntimeException('App 1814 generates excessive hub load') }
+
+    when:
+    appScript.sendChildAttributeEvents(follower, [status: 'playing', mute: 'muted'])
+    appScript.sendChildAttributeEvents(extra, [status: 'playing'])
+
+    then:
+    appScript.scheduled == [[appScript.HUB_LOAD_RECOVERY_QUIET_MS, 'hubLoadRecoveryCheck', [overwrite: true]]]
+  }
+
+  def "the recovery waits until refusals have stopped for five minutes"() {
+    given:
+    Long refusedAt = appScript.now() - 60000L
+    appScript.withMemoryMap(appScript.HUB_LOAD_WARNING_MEMORY_KEY) { Map marks ->
+      marks.lastRefusedAt = refusedAt
+      marks.recoveryScheduled = true
+    }
+
+    when:
+    appScript.hubLoadRecoveryCheck()
+
+    then:
+    appScript.scheduled.size() == 1
+    appScript.scheduled[0][1] == 'hubLoadRecoveryCheck'
+    (appScript.scheduled[0][0] as Long) > appScript.HUB_LOAD_RECOVERY_QUIET_MS - 61000L
+    (appScript.scheduled[0][0] as Long) <= appScript.HUB_LOAD_RECOVERY_QUIET_MS - 60000L
+    appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY) == null
+  }
+
+  def "a settled hub queues every enabled player once for a recovery session"() {
+    given:
+    extra.metaClass.isDisabled = { -> true }
+    appScript.withMemoryMap(appScript.HUB_LOAD_WARNING_MEMORY_KEY) { Map marks ->
+      marks.lastRefusedAt = appScript.now() - appScript.HUB_LOAD_RECOVERY_QUIET_MS - 1000L
+      marks.recoveryScheduled = true
+    }
+
+    when:
+    appScript.hubLoadRecoveryCheck()
+    appScript.hubLoadRecoveryCheck()
+
+    then:
+    Map session = (Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+    session.reason == appScript.HUB_LOAD_RECOVERY_REASON
+    ((Map)session.registered).keySet() == [coordinator.deviceNetworkId, follower.deviceNetworkId] as Set
+    appScript.logs.count { String line -> line.contains('setting up 2 players again') } == 1
+  }
+
+  def "the recovery waits for a running startup session to finish"() {
+    given:
+    createStartupSession('busy', 'player', [coordinator.deviceNetworkId])
+    appScript.withMemoryMap(appScript.HUB_LOAD_WARNING_MEMORY_KEY) { Map marks ->
+      marks.lastRefusedAt = appScript.now() - appScript.HUB_LOAD_RECOVERY_QUIET_MS - 1000L
+      marks.recoveryScheduled = true
+    }
+
+    when:
+    appScript.hubLoadRecoveryCheck()
+
+    then:
+    appScript.scheduled == [[appScript.HUB_LOAD_RECOVERY_BUSY_RETRY_MS, 'hubLoadRecoveryCheck', [overwrite: true]]]
+    ((Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)).token == 'busy'
+  }
+
+  def "a new refusal episode soon after a recovery waits for the minimum interval"() {
+    given:
+    Long nowMs = appScript.now()
+    appScript.withMemoryMap(appScript.HUB_LOAD_WARNING_MEMORY_KEY) { Map marks ->
+      marks.lastRefusedAt = nowMs - appScript.HUB_LOAD_RECOVERY_QUIET_MS - 1000L
+      marks.lastRecoveryAt = nowMs - 600000L
+      marks.recoveryScheduled = true
+    }
+
+    when:
+    appScript.hubLoadRecoveryCheck()
+
+    then:
+    appScript.scheduled.size() == 1
+    (appScript.scheduled[0][0] as Long) > appScript.HUB_LOAD_RECOVERY_MIN_INTERVAL_MS - 601000L
+    appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY) == null
+  }
+
+  def "a recovery session waits out the gap and then judges the hub with a fresh lag probe"() {
+    given:
+    Map session = createStartupSession('paced', 'playerLag', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    session.reason = appScript.HUB_LOAD_RECOVERY_REASON
+    session.playerQueue = [coordinator.deviceNetworkId, follower.deviceNetworkId]
+    session.playerIndex = 1
+    session.lowLagReady = true
+    session.lowLagCount = 2
+    session.lastPlayerFinishedAt = appScript.now() - 5000L
+    List<String> started = []
+    appScript.metaClass.startupStartCurrentPlayer = { String token -> started << token }
+
+    when:
+    appScript.startupSequencerCallback([token: 'paced', action: 'lagReady'])
+
+    then:
+    started.isEmpty()
+    session.lowLagReady == false
+    session.lowLagCount == 0
+    appScript.scheduled.size() == 1
+    appScript.scheduled[0][1] == 'startupLagProbe'
+    (appScript.scheduled[0][0] as Long) > appScript.HUB_LOAD_RECOVERY_PLAYER_GAP_MS - 6000L
+    (appScript.scheduled[0][0] as Long) <= appScript.HUB_LOAD_RECOVERY_PLAYER_GAP_MS - 5000L
+    appScript.scheduled[0][2].data.scheduledAt == session.lagWaitStartedAt
+
+    when: 'the fresh probe reports the hub ready after the gap'
+    session.lastPlayerFinishedAt = appScript.now() - appScript.HUB_LOAD_RECOVERY_PLAYER_GAP_MS - 1L
+    session.lowLagReady = true
+    appScript.startupSequencerCallback([token: 'paced', action: 'lagReady'])
+
+    then:
+    started == ['paced']
+  }
+
+  def "other sessions start the next player without a gap or idle check"() {
+    given:
+    Map session = createStartupSession('manual', 'playerLag', [follower.deviceNetworkId])
+    session.reason = 'manual'
+    session.playerQueue = [follower.deviceNetworkId]
+    session.lowLagReady = true
+    session.lastPlayerFinishedAt = appScript.now()
+    appScript.appMemory()['groupAnnouncementQueues'] = ['GROUP-DNI': [active: [correlationId: 'a1', playerIds: ['RINCON_FOLLOW']]]]
+    List<String> started = []
+    appScript.metaClass.startupStartCurrentPlayer = { String token -> started << token }
+
+    when:
+    appScript.startupSequencerCallback([token: 'manual', action: 'lagReady'])
+
+    then:
+    started == ['manual']
+  }
+
+  def "a recovery asks the player to set up only if idle, and a busy player waits and is asked again"() {
+    given:
+    Map session = createStartupSession('paced', 'playerLag', [follower.deviceNetworkId])
+    session.reason = appScript.HUB_LOAD_RECOVERY_REASON
+    session.playerQueue = [follower.deviceNetworkId]
+    session.lowLagReady = true
+
+    when:
+    appScript.startupSequencerCallback([token: 'paced', action: 'lagReady'])
+
+    then:
+    follower.startupCalls == [[phase: 'full', token: 'paced', onlyIfIdle: true]]
+    session.stage == 'player'
+
+    when: 'the player reports it is busy instead of setting up'
+    appScript.scheduled.clear()
+    appScript.playerStartupPhaseCompleteBody(follower.deviceNetworkId, 'busy', 'paced', false)
+    appScript.startupSequencerCallback([token: 'paced', action: 'ack'])
+
+    then:
+    session.stage == 'playerLag'
+    session.currentDni == null
+    session.playerIndex == 0
+    session.lowLagReady == false
+    session.recoveryBusySince[follower.deviceNetworkId] != null
+    !session.registered[follower.deviceNetworkId].acks.containsKey('busy')
+    appScript.scheduled.find { List job -> job[1] == 'startupLagProbe' }[0] == appScript.HUB_LOAD_RECOVERY_IDLE_RECHECK_MS
+
+    when: 'the fresh probe reports the hub ready'
+    Long firstBusy = session.recoveryBusySince[follower.deviceNetworkId]
+    session.lowLagReady = true
+    appScript.startupSequencerCallback([token: 'paced', action: 'lagReady'])
+
+    then:
+    follower.startupCalls.size() == 2
+    session.stage == 'player'
+    session.recoveryBusySince[follower.deviceNetworkId] == firstBusy
+
+    when: 'the player completes setup'
+    appScript.playerStartupPhaseCompleteBody(follower.deviceNetworkId, 'full', 'paced', false)
+    appScript.startupSequencerCallback([token: 'paced', action: 'ack'])
+
+    then:
+    session.playerIndex == 1
+    !session.recoveryBusySince.containsKey(follower.deviceNetworkId)
+  }
+
+  def "other sessions start players without the idle condition"() {
+    given:
+    Map session = createStartupSession('manual', 'playerLag', [follower.deviceNetworkId])
+    session.reason = 'manual'
+    session.playerQueue = [follower.deviceNetworkId]
+    session.lowLagReady = true
+
+    when:
+    appScript.startupSequencerCallback([token: 'manual', action: 'lagReady'])
+
+    then:
+    follower.startupCalls == [[phase: 'full', token: 'manual', onlyIfIdle: false]]
+  }
+
+  def "a recovery treats an announcement or deferred command involving the player as busy"() {
+    given:
+    Map session = createStartupSession('paced', 'playerLag', [follower.deviceNetworkId])
+    session.reason = appScript.HUB_LOAD_RECOVERY_REASON
+    session.playerQueue = [follower.deviceNetworkId]
+    session.lowLagReady = true
+    List<String> started = []
+    appScript.metaClass.startupStartCurrentPlayer = { String token -> started << token }
+
+    when:
+    appScript.appMemory()['groupAnnouncementQueues'] = ['GROUP-DNI': [active: null,
+      pending: [[correlationId: 'queued', playerIds: ['RINCON_FOLLOW']]]]]
+    appScript.startupSequencerCallback([token: 'paced', action: 'lagReady'])
+
+    then:
+    started.isEmpty()
+
+    when:
+    appScript.appMemory()['groupAnnouncementQueues'] = [:]
+    appScript.atomicState.deferredGroupPlayerCommands = [[playerDni: follower.deviceNetworkId, command: 'play']]
+    session.lowLagReady = true
+    appScript.startupSequencerCallback([token: 'paced', action: 'lagReady'])
+
+    then:
+    started.isEmpty()
+
+    when:
+    appScript.atomicState.remove('deferredGroupPlayerCommands')
+    session.lowLagReady = true
+    appScript.startupSequencerCallback([token: 'paced', action: 'lagReady'])
+
+    then:
+    started == ['paced']
+  }
+
+  def "a player still busy after the longest wait is left alone and the recovery moves on"() {
+    given:
+    Map session = createStartupSession('paced', 'playerLag', [follower.deviceNetworkId, extra.deviceNetworkId])
+    session.reason = appScript.HUB_LOAD_RECOVERY_REASON
+    session.playerQueue = [follower.deviceNetworkId, extra.deviceNetworkId]
+    session.lowLagReady = true
+    session.recoveryBusySince = [(follower.deviceNetworkId): appScript.now() - appScript.HUB_LOAD_RECOVERY_IDLE_WAIT_MAX_MS]
+    appScript.atomicState.deferredGroupPlayerCommands = [[playerDni: follower.deviceNetworkId, command: 'play']]
+    List<String> started = []
+    appScript.metaClass.startupStartCurrentPlayer = { String token -> started << token }
+
+    when:
+    appScript.startupSequencerCallback([token: 'paced', action: 'lagReady'])
+
+    then:
+    started.isEmpty()
+    Map latest = (Map)appScript.appMemory().get(appScript.PLAYER_STARTUP_SESSION_MEMORY_KEY)
+    latest.playerIndex == 1
+    latest.playerTimings[follower.deviceNetworkId].reason == 'busy during hub load recovery'
+    !latest.recoveryBusySince.containsKey(follower.deviceNetworkId)
+    latest.lastPlayerFinishedAt != null
+    appScript.logs.any { String line -> line.contains('stayed busy for 10 minutes') }
   }
 
   def "direct child event calls do not cache or suppress unchanged values"() {

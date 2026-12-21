@@ -468,6 +468,20 @@ preferences {
 @Field static final String ZGT_DROP_LOG_MEMORY_KEY = 'zgtDropLog'
 @Field static final String HUB_LOAD_WARNING_MEMORY_KEY = 'hubLoadWarning'
 @Field static final Long HUB_LOAD_WARNING_INTERVAL_MS = 60000L
+// Refused child events are dropped, not retried. Once the hub has accepted this app's events for this long, every
+// player is set up again, one at a time, so full state replaces what was dropped.
+@Field static final Long HUB_LOAD_RECOVERY_QUIET_MS = 300000L
+// The least time between two recoveries, so a recovery that itself draws refusals cannot repeat back to back.
+@Field static final Long HUB_LOAD_RECOVERY_MIN_INTERVAL_MS = 1800000L
+// While another startup session runs, the recovery waits this long before checking again.
+@Field static final Long HUB_LOAD_RECOVERY_BUSY_RETRY_MS = 60000L
+// A recovery session waits at least this long after one player finishes before starting the next.
+@Field static final Long HUB_LOAD_RECOVERY_PLAYER_GAP_MS = 30000L
+@Field static final String HUB_LOAD_RECOVERY_REASON = 'hubLoadRecovery'
+// A full setup clears a player's announcements, commands and fades, so the recovery sets up a busy player only
+// once it is idle: it checks again after this long, and leaves a player still busy after the longest wait alone.
+@Field static final Long HUB_LOAD_RECOVERY_IDLE_RECHECK_MS = 15000L
+@Field static final Long HUB_LOAD_RECOVERY_IDLE_WAIT_MAX_MS = 600000L
 @Field static final Long ZGT_DROP_LOG_INTERVAL_MS = 60000L
 // Set in app memory when an election is made (or the stored one is cleared at startup). App memory is empty after a
 // hub reboot, so an election stored without this marker is from before the reboot and must not answer anyone.
@@ -2650,6 +2664,7 @@ void startupSequencerCallbackBody(Map data) {
       startupHandleZgt(token)
       return
     case 'playerLag':
+      if(startupRecoveryHoldsPlayer(token, session)) { return }
       if(session.lowLagReady == true) { startupStartCurrentPlayer(token) }
       else { startupScheduleLagProbe(token) }
       return
@@ -2665,6 +2680,113 @@ void startupSequencerCallbackBody(Map data) {
     default:
       return
   }
+}
+
+/**
+ * A hub load recovery spaces its players out and sets up a player only while it is idle. Either wait ends in a fresh
+ * lag probe, so the hub is judged after the wait, not before it. Other sessions are never held here.
+ */
+Boolean startupRecoveryHoldsPlayer(String token, Map session) {
+  if(session?.reason?.toString() != HUB_LOAD_RECOVERY_REASON) { return false }
+  Long gapWaitMs = startupPlayerGapWaitMs(session)
+  if(gapWaitMs > 0L) {
+    startupProbeLagAfter(token, gapWaitMs)
+    return true
+  }
+  List<String> queue = session.playerQueue instanceof List ? (List<String>)session.playerQueue : []
+  Integer index = (session.playerIndex ?: 0) as Integer
+  String dni = index < queue.size() ? queue[index] : null
+  ChildDeviceWrapper player = dni ? getChildDevice(dni) : null
+  // startupStartCurrentPlayer skips a missing or disabled player itself. The player's own work is checked by the
+  // player when the app starts it (startupFullInit with onlyIfIdle), so nothing here calls into the player.
+  if(player == null || isPlayerDisabled(player) || appWorkIdleForRecovery(dni, player)) { return false }
+  startupWaitForBusyRecoveryPlayer(token, dni, player.displayName?.toString() ?: dni)
+  return true
+}
+
+/**
+ * The current recovery player is busy. Check again after HUB_LOAD_RECOVERY_IDLE_RECHECK_MS with a fresh lag probe,
+ * or leave the player as it is once it has been busy for HUB_LOAD_RECOVERY_IDLE_WAIT_MAX_MS. Stage is playerLag.
+ */
+void startupWaitForBusyRecoveryPlayer(String token, String dni, String name) {
+  Long busySince = null
+  synchronized(appLock('startup')) {
+    Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(current?.token?.toString() != token || current.stage != 'playerLag') { return }
+    Map<String, Long> busy = current.recoveryBusySince instanceof Map ? (Map<String, Long>)current.recoveryBusySince : [:]
+    if(busy[dni] == null) { busy[dni] = now() }
+    busySince = busy[dni] as Long
+    current.recoveryBusySince = busy
+  }
+  if(now() - busySince >= HUB_LOAD_RECOVERY_IDLE_WAIT_MAX_MS) {
+    logInfo("${name} stayed busy for ${HUB_LOAD_RECOVERY_IDLE_WAIT_MAX_MS.intdiv(60000L)} minutes; " +
+        'leaving it as it is instead of setting it up again')
+    startupFinishCurrentPlayer(token, dni, false, 'busy during hub load recovery')
+    return
+  }
+  logDebug("Waiting for ${name} to finish its announcement or command before setting it up again")
+  startupProbeLagAfter(token, HUB_LOAD_RECOVERY_IDLE_RECHECK_MS)
+}
+
+/** The player acknowledged 'busy' instead of setting up: put it back at the head of the queue and wait. */
+void startupRecoveryPlayerBusy(String token, String dni) {
+  Boolean reverted = false
+  synchronized(appLock('startup')) {
+    Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(current?.token?.toString() != token || current.stage != 'player' || current.currentDni?.toString() != dni) { return }
+    Map registeredPlayer = ((Map<String, Map>)current.registered)[dni]
+    if(registeredPlayer != null) {
+      if(registeredPlayer.acks instanceof Map) { ((Map)registeredPlayer.acks).remove('busy') }
+      registeredPlayer.status = 'queued'
+    }
+    current.currentDni = null
+    current.playerWaitStartedAt = null
+    current.playerHardLimitAt = null
+    reverted = true
+  }
+  if(!reverted) { return }
+  unschedule('startupPlayerAckTimeout')
+  startupTransitionStage(token, 'playerLag')
+  startupWaitForBusyRecoveryPlayer(token, dni, getChildDevice(dni)?.displayName?.toString() ?: dni)
+}
+
+/** Whether no announcement or deferred command the app holds involves this player. */
+Boolean appWorkIdleForRecovery(String dni, ChildDeviceWrapper player) {
+  String playerId = player.getDataValue('id')?.toString()
+  Map<String, Map> queues = new LinkedHashMap<String, Map>(appMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY))
+  Boolean announcing = queues.any { String queueDni, Map queue ->
+    if(queueDni == dni) { return true }
+    if(!playerId || !(queue instanceof Map)) { return false }
+    List<Map> items = [queue.active, queue.priorityActive].findAll { Object item -> item instanceof Map } as List<Map>
+    if(queue.pending instanceof List) { items.addAll(((List)queue.pending).findAll { Object item -> item instanceof Map } as List<Map>) }
+    return items.any { Map item -> normalizeGroupPlayerIds(item.playerIds).contains(playerId) }
+  }
+  if(announcing) { return false }
+  List<Map> deferred = atomicState[DEFERRED_PLAYER_COMMANDS_STATE_KEY] instanceof List
+      ? (List<Map>)atomicState[DEFERRED_PLAYER_COMMANDS_STATE_KEY] : []
+  return !deferred.any { Map request -> request?.playerDni?.toString() == dni }
+}
+
+/** Wait delayMs, then judge the hub with a new lag probe whose readiness is reset first. */
+void startupProbeLagAfter(String token, Long delayMs) {
+  Long dueAt = now() + delayMs
+  synchronized(appLock('startup')) {
+    Map current = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(current?.token?.toString() != token || current.stage != 'playerLag') { return }
+    current.lowLagReady = false
+    current.lowLagCount = 0
+    current.lagWaitStartedAt = dueAt
+  }
+  runInMillis(delayMs, 'startupLagProbe', [data: [token: token, scheduledAt: dueAt], overwrite: true])
+}
+
+/** Milliseconds a recovery session still waits after its previous player finished. */
+Long startupPlayerGapWaitMs(Map session) {
+  if(session?.reason?.toString() != HUB_LOAD_RECOVERY_REASON || !(session.lastPlayerFinishedAt instanceof Number)) { return 0L }
+  return Math.max(0L, ((Number)session.lastPlayerFinishedAt).longValue() + HUB_LOAD_RECOVERY_PLAYER_GAP_MS - now())
 }
 
 void startupCollectPlayers(String token, String action) {
@@ -3286,8 +3408,10 @@ void startupStartCurrentPlayer(String token) {
     if(registeredPlayer != null) { registeredPlayer.status = 'active' }
   }
   startupTransitionStage(token, 'player')
+  // A recovery sets up only an idle player; the player checks its own work and may acknowledge 'busy' instead.
+  Boolean onlyIfIdle = session.reason?.toString() == HUB_LOAD_RECOVERY_REASON
   try {
-    timedExecution('child.startupFullInit') { player.startupFullInit(token) }
+    timedExecution('child.startupFullInit') { player.startupFullInit(token, onlyIfIdle) }
     runInMillis(STARTUP_PLAYER_ACK_TIMEOUT_MS, 'startupPlayerAckTimeout',
         [data: [token: token, dni: dni], overwrite: false])
   } catch(Exception e) {
@@ -3303,6 +3427,7 @@ void startupHandlePlayerAck(String token) {
   Map player = dni && session.registered instanceof Map ? (Map)((Map)session.registered)[dni] : null
   Map ack = player?.acks instanceof Map ? (Map)player.acks.full : null
   if(ack != null) { startupFinishCurrentPlayer(token, dni, ack.degraded == true, 'full phase acknowledgement') }
+  else if(player?.acks instanceof Map && ((Map)player.acks).busy != null) { startupRecoveryPlayerBusy(token, dni) }
 }
 
 void startupPlayerAckTimeout(Map data = [:]) {
@@ -3319,6 +3444,10 @@ void startupPlayerAckTimeoutBody(Map data) {
   Map ack = registeredPlayer?.acks instanceof Map ? (Map)registeredPlayer.acks.full : null
   if(ack != null) {
     startupFinishCurrentPlayer(token, dni, ack.degraded == true, 'full phase acknowledgement')
+    return
+  }
+  if(registeredPlayer?.acks instanceof Map && ((Map)registeredPlayer.acks).busy != null) {
+    startupRecoveryPlayerBusy(token, dni)
     return
   }
   Long startedAt = (session.playerWaitStartedAt ?: now()) as Long
@@ -3358,6 +3487,8 @@ void startupFinishCurrentPlayer(String token, String dni, Boolean degraded, Stri
     Integer currentIndex = (current.playerIndex ?: 0) as Integer
     if(currentIndex >= currentQueue.size() || currentQueue[currentIndex] != dni) { return }
     if(current.currentDni && current.currentDni.toString() != dni) { return }
+    // A setup attempt can still return 'busy'; retire the timer only when the queue advances.
+    if(current.recoveryBusySince instanceof Map) { ((Map)current.recoveryBusySince).remove(dni) }
     Map<String, Map> timings = current.playerTimings instanceof Map ? (Map<String, Map>)current.playerTimings : [:]
     timings[dni] = [durationMs: elapsed, status: degraded == true ? 'degraded' : 'done', reason: reason]
     current.playerTimings = timings
@@ -3372,6 +3503,7 @@ void startupFinishCurrentPlayer(String token, String dni, Boolean degraded, Stri
     current.currentDni = null
     current.playerWaitStartedAt = null
     current.playerHardLimitAt = null
+    current.lastPlayerFinishedAt = finishedAt
   }
   unschedule('startupPlayerAckTimeout')
   Map next = playerStartupSessionSnapshot()
@@ -5422,24 +5554,38 @@ void sendChildAttributeEvents(ChildDeviceWrapper child, Map<String, Object> attr
 
 /** The app's only child-event emission point: its own sendEvent addressed by child DNI. */
 Boolean emitChildEvent(String dni, Map event) {
+  return emitChildEventResult(dni, event) == 'sent'
+}
+
+/**
+ * 'sent', 'refused' (the hub is refusing this app's events for load) or 'failed'. A refused event is dropped:
+ * retrying it only adds load while the hub is refusing, and the recovery after the hub settles replaces it.
+ */
+String emitChildEventResult(String dni, Map event) {
   try {
     sendEvent(dni, event)
-    return true
+    return 'sent'
   } catch(Exception e) {
     // The sandbox does not allow importing or inspecting the exception class, so match its text.
     if(e.toString().contains('LimitExceededException') || e.message?.contains('excessive hub load')) {
       warnHubLoadLimit(dni, event.name?.toString(), e.message)
-      return false
+      return 'refused'
     }
     logWarn("Could not emit ${event.name} to child ${dni}: ${e.message}")
-    return false
+    return 'failed'
   }
 }
 
 /** While the hub refuses events every send fails, so warn at most once per interval. */
 void warnHubLoadLimit(String dni, String name, String message) {
   Long nowMs = now()
+  Boolean scheduleRecovery = false
   Integer refused = (Integer)withMemoryMap(HUB_LOAD_WARNING_MEMORY_KEY) { Map<String, Object> marks ->
+    marks.lastRefusedAt = nowMs
+    if(marks.recoveryScheduled != true) {
+      marks.recoveryScheduled = true
+      scheduleRecovery = true
+    }
     Integer count = ((marks.refused ?: 0) as Integer) + 1
     Long last = marks.lastWarnAt as Long
     if(last != null && nowMs - last < HUB_LOAD_WARNING_INTERVAL_MS) {
@@ -5454,6 +5600,60 @@ void warnHubLoadLimit(String dni, String name, String message) {
     logWarn("Hub is refusing events from this app; could not emit ${name} to child ${dni}: ${message} " +
         "(${refused} refused since the last warning)")
   }
+  // One pending check per refusal episode; the check itself waits until refusals have stopped.
+  if(scheduleRecovery) { runInMillis(HUB_LOAD_RECOVERY_QUIET_MS, 'hubLoadRecoveryCheck', [overwrite: true]) }
+}
+
+/** Milliseconds until a recovery may start: quiet since the last refusal and spaced from the last recovery. */
+Long hubLoadRecoveryWaitMs(Map<String, Object> marks, Long nowMs) {
+  Long quietAt = ((marks.lastRefusedAt ?: 0L) as Long) + HUB_LOAD_RECOVERY_QUIET_MS
+  Long spacedAt = marks.lastRecoveryAt != null ? ((marks.lastRecoveryAt as Long) + HUB_LOAD_RECOVERY_MIN_INTERVAL_MS) : 0L
+  return Math.max(0L, Math.max(quietAt, spacedAt) - nowMs)
+}
+
+/**
+ * Runs while a refusal episode is pending. Waits until the hub has accepted events for HUB_LOAD_RECOVERY_QUIET_MS
+ * and no startup session is running, then sets every player up again through the startup sequencer.
+ */
+void hubLoadRecoveryCheck() {
+  Long waitMs = (Long)withMemoryMap(HUB_LOAD_WARNING_MEMORY_KEY) { Map<String, Object> marks ->
+    marks.recoveryScheduled == true ? hubLoadRecoveryWaitMs(marks, now()) : null
+  }
+  if(waitMs == null) { return }
+  if(waitMs > 0L) {
+    runInMillis(waitMs, 'hubLoadRecoveryCheck', [overwrite: true])
+    return
+  }
+  if(isPlayerStartupMode()) {
+    runInMillis(HUB_LOAD_RECOVERY_BUSY_RETRY_MS, 'hubLoadRecoveryCheck', [overwrite: true])
+    return
+  }
+  // A refusal can land between the read above and this claim; it moves the wait, so read it again.
+  Long claimWaitMs = (Long)withMemoryMap(HUB_LOAD_WARNING_MEMORY_KEY) { Map<String, Object> marks ->
+    if(marks.recoveryScheduled != true) { return null }
+    Long remaining = hubLoadRecoveryWaitMs(marks, now())
+    if(remaining > 0L) { return remaining }
+    marks.recoveryScheduled = false
+    marks.lastRecoveryAt = now()
+    return 0L
+  }
+  if(claimWaitMs == null) { return }
+  if(claimWaitMs > 0L) {
+    runInMillis(claimWaitMs, 'hubLoadRecoveryCheck', [overwrite: true])
+    return
+  }
+  startHubLoadRecovery()
+}
+
+/** Queue every enabled player for a paced full setup, which resends its complete state. */
+void startHubLoadRecovery() {
+  List<String> dnis = getCurrentPlayerDevices().findAll { ChildDeviceWrapper player -> !isPlayerDisabled(player) }
+      .collect { ChildDeviceWrapper player -> player.getDeviceNetworkId()?.toString() }
+      .findAll { String dni -> dni }
+  if(dnis.isEmpty()) { return }
+  logInfo("The hub has accepted this app's events for ${HUB_LOAD_RECOVERY_QUIET_MS.intdiv(60000L)} minutes; " +
+      "setting up ${dnis.size()} players again, one at a time, to replace dropped updates")
+  dnis.each { String dni -> enqueuePlayerStartupRequest(dni, HUB_LOAD_RECOVERY_REASON) }
 }
 
 /** Receive driver observations and make the app the only owner of player attributes. */
@@ -10721,8 +10921,9 @@ void sendAvtEventsToDni(String dni, List<Map> events, Boolean groupDevice, Strin
       formatUpnpEventsForDni(events, null, dni, false).each { Map event ->
         String name = event.name.toString()
         if(isPlayerAttributeDisabledByDni(dni, name)) { return }
-        if(!sendChildEventByDni(dni, name, event.value)) { refusedNames << (event.sourceName ?: name).toString() }
-        else if(PLAY_MODE_CONTROL_ATTRIBUTES.contains(name)) { playModeValues[name] = event.value }
+        String result = sendChildEventByDniResult(dni, name, event.value)
+        if(result == 'failed') { refusedNames << (event.sourceName ?: name).toString() }
+        else if(result == 'sent' && PLAY_MODE_CONTROL_ATTRIBUTES.contains(name)) { playModeValues[name] = event.value }
       }
       // Record the newest published values under the lock; the sync below sends this record, not the batch.
       if(!playModeValues.isEmpty()) {
@@ -10759,7 +10960,9 @@ void sendAvtEventsToDni(String dni, List<Map> events, Boolean groupDevice, Strin
     if(!deliverable) { return }
     formatUpnpEventsForDni(deliverable, null, dni, true).each { Map event ->
       String name = event.name.toString()
-      if(!sendChildEventByDni(dni, name, event.value)) { refusedNames << (event.sourceName ?: name).toString() }
+      if(sendChildEventByDniResult(dni, name, event.value) == 'failed') {
+        refusedNames << (event.sourceName ?: name).toString()
+      }
     }
   }
   if(!refusedNames.isEmpty()) {
@@ -10767,7 +10970,10 @@ void sendAvtEventsToDni(String dni, List<Map> events, Boolean groupDevice, Strin
   }
 }
 
-/** A rejected destination publication must invalidate the originating coordinator's AVT marks. */
+/**
+ * A publication that failed for a reason other than hub load must invalidate the originating coordinator's AVT
+ * marks, so the next notification sends it again. Hub load refusals are dropped and replaced by the recovery.
+ */
 void clearCoordinatorAvtSentValues(String coordinatorDni, String destinationDni, List<String> names) {
   ChildDeviceWrapper coordinator = coordinatorDni ? getChildDevice(coordinatorDni) : null
   if(coordinator != null) {
@@ -10796,8 +11002,13 @@ void sendChildEventIfChanged(ChildDeviceWrapper child, String name, Object value
 }
 
 Boolean sendChildEventByDni(String dni, String name, Object value) {
-  if(!dni || !name || value == null) { return false }
-  return emitChildEvent(dni, [name: name, value: value])
+  return sendChildEventByDniResult(dni, name, value) == 'sent'
+}
+
+/** As emitChildEventResult; a missing DNI, name or value is 'failed'. */
+String sendChildEventByDniResult(String dni, String name, Object value) {
+  if(!dni || !name || value == null) { return 'failed' }
+  return emitChildEventResult(dni, [name: name, value: value])
 }
 
 String getPlayerDniByRincon(String rincon) {

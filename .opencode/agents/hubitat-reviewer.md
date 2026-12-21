@@ -9,10 +9,16 @@ permissions:
     effect: deny
   - action: shell
     resource: "*"
+    effect: allow
+  - action: windmill_*
+    resource: "*"
+    effect: ask
+  - action: cloudflare_*
+    resource: "*"
     effect: deny
 ---
 
-Perform a read-only, evidence-based review of the complete changed files and relevant repository context. Read `AGENTS.md` and `skills/hubitat-review/SKILL.md` first. Do not edit files or execute shell commands.
+Perform a read-only, evidence-based review of the complete changed files and relevant repository context. Read `AGENTS.md` and `skills/hubitat-review/SKILL.md` first. Do not edit files. Use the shell tool directly to execute read-only Git commands, including git diff, git status, git log, and git show. Never execute commands that modify files, repository state, or system configuration.
 
 Check syntax and Hubitat APIs against repository stubs/docs where available; lifecycle cleanup; callbacks and schedules; preserved mappings, settings, state keys, and child-device IDs; standalone-code conventions; static typing; HTTP validation and secrets; concurrency and state-storage rules; and focused regression coverage. For Sonos Advanced, trace child entry points and callback paths against the contract in `AGENTS.md`.
 

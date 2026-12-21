@@ -69,16 +69,27 @@ String formatEpoch(Long epochSeconds) {
   return Instant.ofEpochSecond(epochSeconds).atZone(zoneId).format(SID_TIMESTAMP_FORMATTER)
 }
 
-void clearCurrentNextArtistAlbumTrackData() {
-  setCurrentArtistName(null)
-  setCurrentAlbumName(null)
-  setCurrentTrackName(null)
-  setCurrentTrackNumber(0)
-  setNextArtistAlbumTrack(null, null, null)
+// Disabled attributes need clearing only when stale. A hub load refusal must not
+// prevent subscription setup, and a preference reset is not a real track change.
+void clearDisabledAttribute(String name, Object resetValue) {
+  Object current = device.currentValue(name)
+  if(current == null || current == resetValue || current.toString() == resetValue.toString()) { return }
+  try {
+    device.sendEvent(name: name, value: resetValue)
+  } catch(Exception e) {
+    if(!e.toString().contains('LimitExceededException') && !e.message?.contains('excessive hub load')) { throw e }
+    logDebug("Hub refused to clear disabled attribute ${name} during player setup")
+  }
 }
 
-void clearTrackDataEvent() {
-  device.sendEvent(name: 'trackData', value: '{}')
+void clearDisabledTrackAttributes() {
+  if(getDisableTrackDataEvents()) { clearDisabledAttribute('trackData', '{}') }
+  if(getDisableArtistAlbumTrackEvents()) {
+    ['currentArtistName', 'currentAlbumName', 'currentTrackName', 'nextArtistName', 'nextAlbumName', 'nextTrackName'].each { String name ->
+      clearDisabledAttribute(name, 'Not Available')
+    }
+    clearDisabledAttribute('currentTrackNumber', 0)
+  }
 }
 
 /** Split using the same character-delimiter and empty-token rules as Groovy tokenize(). */
@@ -1039,6 +1050,10 @@ metadata {
 @Field static final String TRACK_POSITION_POLL_TOKEN_KEY = 'trackPositionPollToken'
 @Field static final Integer POSITION_WATCHDOG_SECONDS = 15
 @Field static final String ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY = 'announcementPlaybackSnapshot'
+// Work a full setup clears. While any of these is set, the player is busy and a hub load recovery waits for it.
+@Field static final List<String> PLAYER_WORK_RUNTIME_KEYS = ['activeTransportCommand', 'pendingAnnouncement',
+  'pendingAnnouncementRequest', 'groupAnnouncementStream', 'announcementPlaybackRestore', 'directStreamTtsRestore',
+  'announcementPlaybackSnapshot'].asImmutable()
 @Field static final Integer DIRECT_STREAM_UNKNOWN_DURATION_TIMEOUT_SECONDS = 300
 @Field static final Integer TRANSPORT_WATCHDOG_SECONDS = 4
 @Field static final Integer TRANSPORT_MAX_ATTEMPTS = 3
@@ -1799,14 +1814,32 @@ void releaseHeldSidsForFreshSubscribe(List<String> sidKeys) {
   }
 }
 
-/** Start the per-player network setup after the app has paced this player. */
-void startupFullInit(String token) {
-  timedExecution('startupFullInit') { startupFullInitTimed(token) }
+/**
+ * Start the per-player network setup after the app has paced this player. With onlyIfIdle (a hub load recovery),
+ * a player that is busy sets nothing up and acknowledges 'busy', so the app asks again once the work has finished.
+ */
+void startupFullInit(String token, Boolean onlyIfIdle = false) {
+  timedExecution('startupFullInit') { startupFullInitTimed(token, onlyIfIdle) }
 }
 
-void startupFullInitTimed(String token) {
+void startupFullInitTimed(String token, Boolean onlyIfIdle = false) {
+  if(token && onlyIfIdle == true && !playerWorkIdle()) {
+    sendStartupPhaseAck('busy', token, false)
+    return
+  }
   if(!token || !beginStartupPhase('full', token, ['subscribe:renderingControl', 'subscribe:groupRenderingControl',
       'subscribe:avTransport', 'websocket', 'profile'])) { return }
+  try {
+    startFullPlayerServices(token)
+  } catch(Exception e) {
+    // The parent polls running phases for up to 90 seconds. Release this one
+    // before reporting the error, even if some callbacks are still in flight.
+    completeStartupPhase('full', token, true)
+    logError("Player startup failed during full initialization: ${e}")
+  }
+}
+
+void startFullPlayerServices(String token) {
   Boolean preserveZgtOwned = isCatalogRefreshOwner()
   if(runtimeState[LOCAL_PREP_RUNTIME_KEY] != true || runtimeState[INITIALIZED_RUNTIME_KEY] == true) {
     runtimeState[STARTUP_PREPARING_RUNTIME_KEY] = true
@@ -1858,6 +1891,20 @@ void startupRefreshCatalogsTimed(String token) {
   }
   subscribeToContentDirectory(token, 'catalogs')
   refreshUpnpMediaCatalogs()
+}
+
+/**
+ * Whether a hub load recovery may set this player up now. A full setup clears queued and active transport commands,
+ * announcement and restore state, and volume fades, so the recovery waits until none is in progress.
+ */
+Boolean playerWorkIdle() {
+  String deviceId = getId()
+  if(deviceId && (volumeFadeState.containsKey(deviceId) || pendingGroupedPlayerVolumes.containsKey(deviceId))) { return false }
+  synchronized(runtimeState) {
+    Object queued = runtimeState[TRANSPORT_QUEUE_KEY]
+    if(queued instanceof Collection && !((Collection)queued).isEmpty()) { return false }
+    return PLAYER_WORK_RUNTIME_KEYS.every { String key -> runtimeState[key] == null }
+  }
 }
 
 /** Read-only status used by the app's hard timeout and by the driver's recovery timer. */
@@ -2298,8 +2345,7 @@ void reconcileChildDevicesTimed() {
   createRemoveRightChannelChildDevice(getCreateRightChannelChildDevice())
   createRemoveNightModeChildDevice(getCreateNightModeChildDevice())
   createRemoveSpeechEnhancementChildDevice(getCreateSpeechEnhancementChildDevice())
-  if(getDisableTrackDataEvents()) { clearTrackDataEvent() }
-  if(getDisableArtistAlbumTrackEvents()) { clearCurrentNextArtistAlbumTrackData() }
+  clearDisabledTrackAttributes()
   // Re-initialize in-memory data structures (static fields cleared on JVM restart)
   // Guard: these methods use getId() as a ConcurrentHashMap key, which throws NPE if null.
   if(getId()) {
@@ -2312,8 +2358,8 @@ void reconcileChildDevicesTimed() {
 void synchronizeTrackPositionPreference() {
   synchronized(runtimeState) { cancelPositionPoll() }
   if(!getEnableTrackPositionUpdates()) {
-    device.sendEvent(name: 'trackPosition', value: 0L)
-    device.sendEvent(name: 'trackPositionUpdated', value: 0L)
+    clearDisabledAttribute('trackPosition', 0L)
+    clearDisabledAttribute('trackPositionUpdated', 0L)
   } else {
     Map snapshot = runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] instanceof Map
         ? (Map)runtimeState[TRANSPORT_STATUS_SNAPSHOT_KEY] : null
