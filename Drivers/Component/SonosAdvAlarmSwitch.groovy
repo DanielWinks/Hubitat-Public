@@ -106,7 +106,7 @@ void setLoggingOverride(Map override) {
 metadata {
   definition(
     name: 'Sonos Advanced Alarm Switch',
-    version: '0.20.7',
+    version: '0.21.0',
     namespace: 'dwinks',
     author: 'Daniel Winks',
     component: true,
