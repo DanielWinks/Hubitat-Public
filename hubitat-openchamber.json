@@ -30,6 +30,13 @@
       "name": "Sonos Advanced Controller - Playlists"
     },
     {
+      "key": "sac-presets",
+      "kind": "app",
+      "path": "Apps/SonosAdvancedPresetsApp.groovy",
+      "namespace": "dwinks",
+      "name": "Sonos Advanced Controller - Presets"
+    },
+    {
       "key": "hubitat-logs-mcp",
       "kind": "app",
       "path": "Apps/HubitatLogsMCP.groovy",
@@ -42,6 +49,13 @@
       "path": "Drivers/Component/SonosAdvPlayer.groovy",
       "namespace": "dwinks",
       "name": "Sonos Advanced Player"
+    },
+    {
+      "key": "sac-preset",
+      "kind": "driver",
+      "path": "Drivers/Component/SonosAdvPreset.groovy",
+      "namespace": "dwinks",
+      "name": "Sonos Advanced Preset"
     },
     {
       "key": "sac-group",

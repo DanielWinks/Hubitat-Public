@@ -158,6 +158,7 @@ jobs:
           sed -i "s/version: '$OLD_VERSION'/version: '$NEW_VERSION'/" Apps/SonosAdvancedDiscoveryApp.groovy
           sed -i "s/version: '$OLD_VERSION'/version: '$NEW_VERSION'/" Apps/SonosAdvancedFavoritesApp.groovy
           sed -i "s/version: '$OLD_VERSION'/version: '$NEW_VERSION'/" Apps/SonosAdvancedPlaylistsApp.groovy
+          sed -i "s/version: '$OLD_VERSION'/version: '$NEW_VERSION'/" Apps/SonosAdvancedPresetsApp.groovy
 
           # Update all Driver versions
           sed -i "s/version: '$OLD_VERSION'/version: '$NEW_VERSION'/" Drivers/Component/SonosAdvPlayer.groovy
@@ -171,6 +172,7 @@ jobs:
           sed -i "s/version: '$OLD_VERSION'/version: '$NEW_VERSION'/" Drivers/Component/SonosAdvSleepTimer.groovy
           sed -i "s/version: '$OLD_VERSION'/version: '$NEW_VERSION'/" Drivers/Component/SonosAdvAlarmSwitch.groovy
           sed -i "s/version: '$OLD_VERSION'/version: '$NEW_VERSION'/" Drivers/Component/SonosAdvAlarmManager.groovy
+          sed -i "s/version: '$OLD_VERSION'/version: '$NEW_VERSION'/" Drivers/Component/SonosAdvPreset.groovy
 
           echo "Version update complete"
 
@@ -204,6 +206,17 @@ jobs:
 
           # Update all location URLs to point to release downloads
           base_release_url = f'https://github.com/DanielWinks/Hubitat-Public/releases/download/v{new_version}'
+
+          # Files new in this release are listed only from here on: the manifest on main is live, and until this
+          # release exists it must not point at them. The loops below fill in their release URLs.
+          for section, entry in [
+              ('apps', {'id': '72a05cfc-2964-4247-8114-5cb418c929ab', 'location': 'SonosAdvancedPresetsApp.groovy',
+                        'name': 'Sonos Advanced Controller - Presets', 'namespace': 'dwinks', 'required': True}),
+              ('drivers', {'id': '8ac27ed9-a01a-4d5b-9717-1edd1fb7e9ee', 'location': 'SonosAdvPreset.groovy',
+                           'name': 'Sonos Advanced Preset', 'namespace': 'dwinks', 'required': True}),
+          ]:
+              if all(existing['id'] != entry['id'] for existing in data[section]):
+                  data[section].append(entry)
 
           # Update app locations
           for app in data.get('apps', []):
@@ -269,6 +282,7 @@ jobs:
           - SonosAdvancedDiscoveryApp.groovy
           - SonosAdvancedFavoritesApp.groovy
           - SonosAdvancedPlaylistsApp.groovy
+          - SonosAdvancedPresetsApp.groovy
           - SonosAdvPlayer.groovy
           - SonosAdvGroup.groovy
           - SonosAdvSnapshot.groovy
@@ -276,6 +290,7 @@ jobs:
           - SonosAdvFavorites.groovy
           - SonosAdvSecondaries.groovy
           - SonosAdvPlaylist.groovy
+          - SonosAdvPreset.groovy
           - packageManifest.json
           EOF
 
@@ -289,6 +304,7 @@ jobs:
             Apps/SonosAdvancedDiscoveryApp.groovy
             Apps/SonosAdvancedFavoritesApp.groovy
             Apps/SonosAdvancedPlaylistsApp.groovy
+            Apps/SonosAdvancedPresetsApp.groovy
             Drivers/Component/SonosAdvPlayer.groovy
             Drivers/Component/SonosAdvGroup.groovy
             Drivers/Component/SonosAdvSnapshot.groovy
@@ -300,6 +316,7 @@ jobs:
             Drivers/Component/SonosAdvSleepTimer.groovy
             Drivers/Component/SonosAdvAlarmSwitch.groovy
             Drivers/Component/SonosAdvAlarmManager.groovy
+            Drivers/Component/SonosAdvPreset.groovy
             PackageManifests/SonosAdvancedController/packageManifest.json
           message: "Release Sonos Advanced Controller ${{ steps.version.outputs.new_version }}"
           tag: "v${{ steps.version.outputs.new_version }}"
@@ -318,6 +335,7 @@ jobs:
             Apps/SonosAdvancedDiscoveryApp.groovy
             Apps/SonosAdvancedFavoritesApp.groovy
             Apps/SonosAdvancedPlaylistsApp.groovy
+            Apps/SonosAdvancedPresetsApp.groovy
             Drivers/Component/SonosAdvPlayer.groovy
             Drivers/Component/SonosAdvGroup.groovy
             Drivers/Component/SonosAdvSnapshot.groovy
@@ -329,6 +347,7 @@ jobs:
             Drivers/Component/SonosAdvSleepTimer.groovy
             Drivers/Component/SonosAdvAlarmSwitch.groovy
             Drivers/Component/SonosAdvAlarmManager.groovy
+            Drivers/Component/SonosAdvPreset.groovy
             PackageManifests/SonosAdvancedController/packageManifest.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

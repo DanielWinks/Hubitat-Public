@@ -145,6 +145,8 @@ void setLoggingOverride(Map override) {
   'albumArtMedium',
   'albumArtLarge',
   'audioSource',
+  'transportURI',
+  'currentStationName',
   'currentAlbumName',
   'currentTrackName',
   'currentFavorite',
@@ -286,6 +288,8 @@ metadata {
     attribute 'albumArtMedium', 'string'
     attribute 'albumArtLarge', 'string'
     attribute 'audioSource', 'string'
+    attribute 'transportURI', 'string'
+    attribute 'currentStationName', 'string'
     attribute 'currentAlbumName', 'string'
     attribute 'currentTrackName', 'string'
     attribute 'currentFavorite', 'string'

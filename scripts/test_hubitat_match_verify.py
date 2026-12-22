@@ -394,6 +394,18 @@ class TwinSyncTests(unittest.TestCase):
                 )
 
 
+class SelectTargetsTests(unittest.TestCase):
+    def test_new_file_forces_a_full_push_even_after_a_failure(self):
+        for module in (hubitat_publish, hubitat_publish_prod):
+            with self.subTest(script=module.__name__):
+                files = [r for r, _ in module.SAC_FILES]
+                statuses = {r: "success" for r in files}
+                statuses[files[0]] = "failed"
+                self.assertEqual([files[0]], [r for r, _ in module.select_targets(statuses)[0]])
+                del statuses[files[-1]]
+                self.assertEqual(files, [r for r, _ in module.select_targets(statuses)[0]])
+
+
 class PublisherScriptsCompileTests(unittest.TestCase):
     SCRIPTS = ("hubitat_publish.py", "hubitat_publish_prod.py", "hubitat_deploy.py")
 

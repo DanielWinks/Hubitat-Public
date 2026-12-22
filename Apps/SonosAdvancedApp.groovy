@@ -40,6 +40,7 @@ import org.apache.commons.lang3.StringEscapeUtils
 import org.apache.commons.lang3.StringUtils
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.Collections
 import java.util.TreeSet
 import java.util.UUID
@@ -374,6 +375,8 @@ preferences {
 /** Play-mode attributes a player's Crossfade, Shuffle and Repeat component switches mirror. */
 @Field static final List<String> PLAY_MODE_CONTROL_ATTRIBUTES = ['currentCrossfadeMode', 'currentShuffleMode', 'currentRepeatOneMode', 'currentRepeatAllMode'].asImmutable()
 @Field static final String GROUP_COMMAND_INBOX_MEMORY_KEY = 'groupCommandInbox'
+/** Latest answer of each speaker (by player ID) to a request to join or leave a group: [error, at]; error null = accepted. */
+@Field static final String GROUP_REQUEST_RESULTS_MEMORY_KEY = 'groupRequestResults'
 @Field static final Long GROUP_COMMAND_INBOX_STALE_MS = 30_000L
 @Field static final String GROUP_ANNOUNCEMENT_SUBMISSIONS_KEY = 'groupAnnouncementSubmissions'
 @Field static final Integer GROUP_ANNOUNCEMENT_GAP_SECONDS = 60
@@ -449,7 +452,7 @@ preferences {
 // hubs (pruning, reinitialising children, rewriting stored data) and add a step to runCodeRevisionMigration().
 // updated() does not run when code is saved, so the first inbound child call after a code load notices the newer
 // revision (see checkCodeRevision) and schedules the migration once; the applied revision is kept in state.
-@Field static final Integer CODE_REVISION = 6
+@Field static final Integer CODE_REVISION = 7
 // Handlers of schedules registered by older versions; the methods no longer exist (see migrateCodeRevision2).
 @Field static final List<String> RETIRED_SCHEDULE_HANDLERS = [
   'refreshStaticDriverActivePlayerRoster',
@@ -555,7 +558,8 @@ preferences {
 @Field static final String LAST_PROCESSED_TOPOLOGY_STATE_KEY = 'lastProcessedTopologyByDni'
 @Field static final String ALARM_REQUEST_ATTRIBUTE = 'sonosAlarmRequest'
 @Field static final List<String> SHARED_PLAYER_PLAYBACK_ATTRIBUTES = [
-  'status', 'transportStatus', 'audioSource', 'audioInputFormat', 'currentTrackName', 'currentArtistName',
+  'status', 'transportStatus', 'audioSource', 'transportURI', 'currentStationName', 'audioInputFormat',
+  'currentTrackName', 'currentArtistName',
   'currentAlbumName', 'albumArtURI', 'currentFavorite', 'currentPlaylist', 'currentTrackNumber',
   'currentTrackDuration', 'trackDescription', 'trackData', 'trackPosition', 'trackPositionUpdated',
   'nextArtistName', 'nextAlbumName', 'nextTrackName', 'nextTrackAlbumArtURI',
@@ -564,7 +568,8 @@ preferences {
   'groupVolume', 'groupMute'
 ]
 @Field static final Set<String> SOAP_EVENT_OWNED_ATTRIBUTES = [
-  'status', 'transportStatus', 'audioSource', 'audioInputFormat', 'currentTrackName', 'currentArtistName',
+  'status', 'transportStatus', 'audioSource', 'transportURI', 'currentStationName', 'audioInputFormat',
+  'currentTrackName', 'currentArtistName',
   'currentAlbumName', 'albumArtURI', 'albumArtSmall', 'albumArtMedium', 'albumArtLarge',
   'currentFavorite', 'currentPlaylist', 'currentTrackNumber', 'currentTrackDuration',
   'currentRepeatOneMode', 'currentRepeatAllMode', 'currentShuffleMode', 'currentCrossfadeMode',
@@ -577,7 +582,8 @@ preferences {
 // Playback attributes a group device mirrors from its coordinator. Membership (switch, currentlyJoinedPlayers)
 // and calculated volume (groupVolume, groupMute) are never suppressed by the active-group guard.
 @Field static final Set<String> GROUP_PLAYBACK_ATTRIBUTES = [
-  'status', 'transportStatus', 'audioSource', 'audioInputFormat', 'currentTrackName', 'currentArtistName',
+  'status', 'transportStatus', 'audioSource', 'transportURI', 'currentStationName', 'audioInputFormat',
+  'currentTrackName', 'currentArtistName',
   'currentAlbumName', 'albumArtURI', 'albumArtSmall', 'albumArtMedium', 'albumArtLarge', 'currentFavorite',
   'currentPlaylist', 'currentTrackNumber', 'currentTrackDuration', 'trackDescription', 'trackData',
   'trackPosition', 'trackPositionUpdated', 'nextArtistName', 'nextAlbumName', 'nextTrackName',
@@ -589,7 +595,8 @@ preferences {
   status: 'inactive', transportStatus: 'stopped', trackData: '{}', trackDescription: 'n/a',
   currentTrackDuration: 'n/a', trackPosition: 0, trackPositionUpdated: 0, currentArtistName: 'n/a',
   currentAlbumName: 'n/a', currentTrackName: 'n/a', albumArtURI: 'n/a', albumArtSmall: 'n/a',
-  albumArtMedium: 'n/a', albumArtLarge: 'n/a', audioSource: 'n/a', currentFavorite: 'n/a',
+  albumArtMedium: 'n/a', albumArtLarge: 'n/a', audioSource: 'n/a', transportURI: 'n/a', currentStationName: 'n/a',
+  currentFavorite: 'n/a',
   currentPlaylist: 'n/a', currentTrackNumber: 0, nextArtistName: 'n/a', nextAlbumName: 'n/a',
   nextTrackName: 'n/a', nextTrackAlbumArtURI: 'n/a', queueTrackTotal: '0', queueTrackPosition: '0',
   currentRepeatOneMode: 'off', currentRepeatAllMode: 'off', currentCrossfadeMode: 'off', currentShuffleMode: 'off'
@@ -629,6 +636,41 @@ preferences {
 @Field static final String GROUP_DEVICE_DNI_MARKER = '-SonosGroupDevice-'
 @Field static final String ALARM_SWITCH_DNI_MARKER = '-SonosAlarm-'
 @Field static final String ALARM_MANAGER_DNI_MARKER = '-SonosAlarmManager-'
+// Sonos presets: one Sonos Advanced Preset switch per preset. The configuration lives in the device's data, the
+// live device list is authoritative, and transient activation work lives only in app memory.
+@Field static final String PRESET_DEVICE_DNI_MARKER = '-SonosPreset-'
+@Field static final String PRESETS_CHILD_APP_NAME = 'Sonos Advanced Controller - Presets'
+@Field static final String PRESET_DEVICE_TYPE = 'Sonos Advanced Preset'
+@Field static final String PRESET_LABEL_PREFIX = 'Sonos Preset - '
+@Field static final String PRESET_SCHEMA_DATA_KEY = 'presetSchema'
+@Field static final String PRESET_CONFIG_DATA_KEY = 'presetConfig'
+@Field static final Integer PRESET_SCHEMA_VERSION = 1
+@Field static final Integer PRESET_NAME_MAX_LENGTH = 64
+@Field static final String PRESET_WORK_MEMORY_KEY = 'presetWork'
+@Field static final String PRESET_PLAYBACK_MEMORY_KEY = 'presetPlayback'
+// Newest accepted activation arrival per player, kept after the work finishes so a delayed older On cannot replace it.
+@Field static final String PRESET_ARRIVAL_MEMORY_KEY = 'presetArrival'
+// Whether any preset switch exists (absent after a restart until the first evaluation), and a count of preset saves so
+// an evaluation that read the device list before a save never records that no preset exists.
+@Field static final String PRESETS_PRESENT_MEMORY_KEY = 'presetsPresent'
+@Field static final String PRESET_SAVES_MEMORY_KEY = 'presetSaves'
+// A catalog that is not loaded yet is awaited for as long as the player's own browse claim lives (read from the player).
+@Field static final Long PRESET_CATALOG_WAIT_DEFAULT_MS = 120000L
+@Field static final Long PRESET_CATALOG_POLL_MS = 2000L
+@Field static final Long PRESET_EVALUATE_DELAY_MS = 250L
+@Field static final Long PRESET_STOP_TRUST_MS = 10000L
+// How long a preset waits for its speakers to confirm their volume before it repeats the request, and then gives up.
+@Field static final Long PRESET_VOLUME_CONFIRM_MS = 15000L
+// Activation phases before the speakers are grouped: Off cancels the activation here, and is queued in the later ones.
+@Field static final List<String> PRESET_UNGROUPED_PHASES = ['preflight', 'catalog', 'volumes']
+// Request order across presets: a millisecond clock cannot order two requests that arrive in the same millisecond.
+@Field static final AtomicInteger PRESET_ARRIVAL_COUNTER = new AtomicInteger(0)
+@Field static final List<String> PRESET_MATCH_EVENT_NAMES = ['presetFavoriteIds', 'presetPlaylistIds']
+// The source a coordinator last classified from its own AVTransport. Kept in the AVT memory for announcement policy and
+// never published, so policy does not depend on what the audioSource attribute shows.
+@Field static final String PLAYBACK_SOURCE_AVT_EVENT = 'playbackSourceUri'
+// The 0.11.7 trackData fields a coordinator derives. Formatted into trackData JSON per destination; never published as is.
+@Field static final String TRACK_DATA_FIELDS_AVT_EVENT = 'trackDataFields'
 @Field static final String SONOS_ALARM_SERVICE_TYPE = 'urn:schemas-upnp-org:service:AlarmClock:1'
 @Field static final String SONOS_ALARM_CONTROL_URL = '/AlarmClock/Control'
 @Field static final String ALARM_CLOCK_STATE_KEY = 'alarmClockByHousehold'
@@ -653,23 +695,6 @@ preferences {
 @Field static final Integer GROUP_OPERATION_COMMAND_WAIT_SECONDS = 3
 @Field static final Integer GROUP_OPERATION_TOPOLOGY_COMMAND_WAIT_SECONDS = 10
 @Field static final String PENDING_GROUP_STATE_QUEUE_KEY = 'pendingGroupStateUpdates'
-@Field static Map SOURCES = [
-  "\$": "None",
-  "x-file-cifs:": "Library",
-  "x-rincon-mp3radio:": "Radio",
-  "x-sonosapi-stream:": "Radio",
-  "x-sonosapi-radio:": "Radio",
-  "x-sonosapi-hls:": "Radio",
-  "x-sonos-http:sonos": "Radio",
-  "aac:": "Radio",
-  "hls-radio:": "Radio",
-  "https?:": "File",
-  "x-rincon-stream:": "LineIn",
-  "x-sonos-htastream:": "TV",
-  "x-sonos-vli:.*,airplay:": "Airplay",
-  "x-sonos-vli:.*,spotify:": "Spotify",
-  "x-rincon-queue": "Sonos Q"
-]
 
 // =============================================================================
 // Whitelisted persistence — pruning helper surfaces
@@ -719,7 +744,7 @@ preferences {
   'playerAttributeUpdate', 'putPlayerUpnpEvents', 'setZgtPayload', 'putAvtEvents', 'requestCoordinatorEvents',
   'putRcEvents', 'putCatalogSnapshot', 'putAudioClipStatus', 'playerPreferencesUpdated', 'groupPreferencesUpdated', 'playerGroupTopologyOperationUpdate',
   'playerInitRequested', 'playerStartupPhaseComplete', 'playerStartupStatus', 'playerNotifyObserved',
-  'childLoggingOverride'
+  'childLoggingOverride', 'presetCommandRequest', 'presetVolumeResult', 'playerGroupRequestResult'
 ]
 // Working data that lives only in app memory (see appMemoryMap/withMemoryMap); never read or written through state.
 @Field final List<String> APP_MEMORY_KEYS = [
@@ -732,7 +757,8 @@ preferences {
   ZGT_HEALTH_PROBE_MEMORY_KEY, ZGT_LAST_UPDATE_AT_MEMORY_KEY, AVT_DEST_OWNER_MEMORY_KEY,
   PENDING_VOLUME_RECALC_MEMORY_KEY, ZGT_DROP_LOG_MEMORY_KEY, HUB_LOAD_WARNING_MEMORY_KEY,
   PLAYER_STARTUP_SESSION_MEMORY_KEY, PLAYER_STARTUP_RETRY_MEMORY_KEY, CODE_REVISION_CHECKED_MEMORY_KEY,
-  PENDING_GROUP_ASSEMBLIES_MEMORY_KEY
+  PENDING_GROUP_ASSEMBLIES_MEMORY_KEY, PRESET_WORK_MEMORY_KEY, PRESET_PLAYBACK_MEMORY_KEY,
+  PRESET_ARRIVAL_MEMORY_KEY, PRESETS_PRESENT_MEMORY_KEY, PRESET_SAVES_MEMORY_KEY, GROUP_REQUEST_RESULTS_MEMORY_KEY
 ]
 @Field final List<String> ATOMIC_MIGRATED_STATE_KEYS = [
   ZGT_PAYLOAD_STATE_KEY,
@@ -1087,6 +1113,20 @@ void migrateCodeRevision6() {
   }
 }
 
+/**
+ * Revision 7: audioSource now carries the track URI and transportURI the transport URI. Players copy their old
+ * audioSource into transportURI so announcement policy keeps a persisted source until the next transport report.
+ */
+void migrateCodeRevision7() {
+  getCurrentPlayerDevices().each { ChildDeviceWrapper player ->
+    try { player.applyCodeRevisionMigration() }
+    catch(Exception e) {
+      logWarn("Code revision 7 migration failed for ${player?.getDeviceNetworkId()}: ${e.message}")
+      throw e
+    }
+  }
+}
+
 // =============================================================================
 // Code revision migration — runs once after a code save or hub start when CODE_REVISION is newer
 // =============================================================================
@@ -1118,6 +1158,8 @@ void runCodeRevisionMigration() {
   if(applied < 4) { migrateCodeRevision4() }
   if(applied < 5) { migrateCodeRevision5() }
   if(applied < 6) { migrateCodeRevision6() }
+  // Revision 1 already ran every player's applyCodeRevisionMigration in this pass.
+  if(applied >= 1 && applied < 7) { migrateCodeRevision7() }
   state[CODE_REVISION_STATE_KEY] = CODE_REVISION
   logInfo("Code revision ${CODE_REVISION} migration complete")
 }
@@ -1299,6 +1341,14 @@ Map mainPage() {
       } else {
         paragraph 'The Discovery & Management child app could not be created. Reopen this page to retry.'
       }
+      // A missing Presets app file only hides this link; every other part of the controller keeps working.
+      InstalledAppWrapper presetsChild = ensureCatalogChild(PRESETS_CHILD_APP_NAME)
+      if(presetsChild) {
+        href(url: "/installedapp/configure/${presetsChild.getId()}/mainPage", title: 'Sonos Presets',
+            description: 'Create switches that group speakers and start a favorite or playlist', style: 'internal')
+      } else {
+        paragraph 'The Sonos Presets child app could not be created. Install the Sonos Advanced Controller - Presets app code, then reopen this page.'
+      }
     }
     section('Media Catalogs') {
       InstalledAppWrapper favoritesChild = ensureCatalogChild(FAVORITES_CHILD_APP_NAME)
@@ -1428,6 +1478,7 @@ void deliverCatalogSnapshot(Map data) {
   } catch(Exception e) {
     logWarn("Could not deliver ${catalogType} snapshot to its child app: ${e.message}")
   }
+  resumePresetCatalogWaiters()
 }
 
 /** Re-deliver retained snapshots, for example after a catalog child app was just created. */
@@ -1526,11 +1577,34 @@ void playerPreferencesUpdated(Map payload) {
   if(player == null || !player.getDataValue('id')) { return }
   Map<String, Object> preferences = normalizePlayerPreferenceSnapshot(
       payload?.preferences instanceof Map ? (Map)payload.preferences : [:])
+  Boolean trackDataNewlyDisabled = false
   mutateAppData(PLAYER_PREFERENCES_BY_DNI_STATE_KEY) { Object current ->
     Map<String, Map<String, Object>> snapshots = current instanceof Map
         ? new LinkedHashMap<String, Map<String, Object>>((Map<String, Map<String, Object>>)current) : [:]
+    Map<String, Object> previous = snapshots[dni]
+    trackDataNewlyDisabled = previous != null && !toBooleanPreference(previous.disableTrackDataEvents, true) &&
+        preferences.disableTrackDataEvents == true
     snapshots[dni] = preferences
     return snapshots
+  }
+  if(trackDataNewlyDisabled) {
+    // The player and its group devices take trackData from the app with this player's preferences.
+    runInMillis(1, 'clearDisabledTrackDataCallback', [overwrite: false, data: [dni: dni]])
+  }
+}
+
+/**
+ * A player turned trackData off: clear it on the player and the group devices it coordinates. Runs under the player's
+ * AVT publish lock, so a publication formatted with the old preferences cannot land after it; the player's own clear on
+ * save can run before such a publication.
+ */
+void clearDisabledTrackDataCallback(Map data) {
+  String dni = data?.dni?.toString()
+  String rincon = getPlayerRinconByDni(dni)
+  if(!rincon) { return }
+  synchronized(appLock("publish:${dni}:avt".toString())) {
+    if(!isPlayerAttributeDisabledByDni(dni, 'trackData')) { return }
+    ([dni] + getGroupDeviceDnisForCoordinator(rincon)).each { String target -> sendChildEventByDniResult(target, 'trackData', '{}') }
   }
 }
 
@@ -2094,6 +2168,8 @@ void configure(Boolean startup = false) {
   unschedule('refreshFavoritesAndPlaylists')
   ensureCatalogChild(FAVORITES_CHILD_APP_NAME)
   ensureCatalogChild(PLAYLISTS_CHILD_APP_NAME)
+  ensureCatalogChild(PRESETS_CHILD_APP_NAME)
+  scheduleEvaluatePresets(true)
   // A save must never leave the household without a ZGT subscriber; startup runs its own election.
   if(!startup) { runInMillis(2000, 'ensureZgtElectionAfterSave', [overwrite: true]) }
 }
@@ -2121,7 +2197,7 @@ void synchronizeDiscoveryChildLogLevel() {
   if(discoveryChild && discoveryChild.getSetting('logLevel')?.toString() != selectedLevel) {
     discoveryChild.updateSetting('logLevel', [type: 'enum', value: selectedLevel])
   }
-  [FAVORITES_CHILD_APP_NAME, PLAYLISTS_CHILD_APP_NAME].each { String catalogChildName ->
+  [FAVORITES_CHILD_APP_NAME, PLAYLISTS_CHILD_APP_NAME, PRESETS_CHILD_APP_NAME].each { String catalogChildName ->
     InstalledAppWrapper catalogChild = children?.find { InstalledAppWrapper candidate -> candidate.getName() == catalogChildName }
     if(catalogChild && catalogChild.getSetting('logLevel')?.toString() != selectedLevel) {
       catalogChild.updateSetting('logLevel', [type: 'enum', value: selectedLevel])
@@ -7141,7 +7217,7 @@ Boolean allPlayersSupportAudioClip(List<ChildDeviceWrapper> players) {
 Map resolveGroupAnnouncementDelivery(String announcementMode, List<ChildDeviceWrapper> players,
     ChildDeviceWrapper coordinator, Map queue = null, Boolean forceCoordinatorStream = false) {
   String transportStatus = coordinator.currentValue('transportStatus', true)?.toString()?.toLowerCase(Locale.ROOT)
-  String currentAudioSource = coordinator.currentValue('audioSource', true)?.toString()
+  String currentAudioSource = getPlayerPlaybackSourceUri(coordinator)
   Map playbackActivity = getPlayerPlaybackActivity(coordinator, currentAudioSource)
   String playbackState = playbackActivity.playbackState?.toString()
   Boolean playing = playbackActivity.active == true
@@ -7272,11 +7348,33 @@ Boolean isAirPlayAudioSource(String audioSource) {
 /** Queue direct player TTS so an active Sonos stream can be handed to a holder and restored. */
 
 
+/**
+ * The playback source announcement policy uses (AirPlay overlay, HDMI signal, own previous announcement stream): the
+ * source the player last classified from its own AVTransport, held in the AVT memory. Until this code load has
+ * received one (after a code save or hub restart), the persisted attribute that carries the transport source.
+ */
+String getPlayerPlaybackSourceUri(ChildDeviceWrapper player) {
+  if(player == null) { return null }
+  String dni = player.getDeviceNetworkId()?.toString()
+  Map observed = dni ? getStoredAvtEvents(dni).find { Map event ->
+    event?.name?.toString() == PLAYBACK_SOURCE_AVT_EVENT && event.containsKey('value')
+  } : null
+  if(observed != null) { return observed.value?.toString() }
+  return getPersistedPlayerPlaybackSourceUri(player)
+}
+
+/** The published attribute holding the transport source; the only place announcement policy reads it. */
+String getPersistedPlayerPlaybackSourceUri(ChildDeviceWrapper player) {
+  // Until the first transport report after the upgrade sets transportURI, audioSource still holds the transport URI
+  // the previous version published (the revision 7 seed can run before the new player driver is installed).
+  return (player?.currentValue('transportURI', true) ?: player?.currentValue('audioSource', true))?.toString()
+}
+
 Map getPlayerPlaybackActivity(ChildDeviceWrapper player, String audioSource = null) {
   if(player == null) { return [active: false, signal: 'no-player'] }
   String playbackState = player.currentValue('status', true)?.toString()?.toUpperCase(Locale.ROOT)
   String transportStatus = player.currentValue('transportStatus', true)?.toString()?.toLowerCase(Locale.ROOT)
-  String resolvedAudioSource = audioSource ?: player.currentValue('audioSource', true)?.toString()
+  String resolvedAudioSource = audioSource ?: getPlayerPlaybackSourceUri(player)
   Boolean hdmiSource = resolvedAudioSource?.startsWith('x-sonos-htastream:') == true
   String signalStatus = hdmiSource ? player.currentValue('audioSourceSignalStatus', true)?.toString() : null
   if(hdmiSource && signalStatus in ['signal', 'no-signal']) {
@@ -8461,6 +8559,8 @@ Boolean rosterSatisfied(String mode, Collection<String> live, Collection<String>
 }
 
 Map getDeviceDataExactTarget(DeviceWrapper groupDevice) {
+  // A preset's target is its validated configuration; it has no group data values.
+  if(groupDevice?.getDeviceNetworkId()?.toString()?.contains(PRESET_DEVICE_DNI_MARKER)) { return presetExactTarget(groupDevice) }
   String coordinatorId = groupDevice.getDataValue('groupCoordinatorId') as String
   if(coordinatorId != null) { coordinatorId = coordinatorId.trim() }
   List<String> followers = getDeviceDataFollowerIds(groupDevice)
@@ -8524,13 +8624,60 @@ Map pendingPlayerGroupAssembly(String playerId) {
 }
 
 Boolean groupAssemblyConfirmed(ChildDeviceWrapper groupDevice, String mode, List<String> expectedPlayerIds) {
-  String coordinatorId = groupDevice.getDataValue('groupCoordinatorId')?.trim()
+  String coordinatorId = getDeviceDataExactTarget(groupDevice).coordinatorId as String
   ChildDeviceWrapper coordinator = buildRinconMap()[coordinatorId]
   List<String> members = normalizeGroupPlayerIds(getGroupOperationChildValue(coordinator, 'groupPlayerIds'))
   return isSonosCoordinator(coordinator) &&
       getGroupOperationChildValue(coordinator, 'groupCoordinatorId') == coordinatorId &&
       members.containsAll(expectedPlayerIds) &&
       (mode == GROUPING_MODE_ADDITIVE || members.size() == expectedPlayerIds.size())
+}
+
+/** Child entry point: whether a speaker accepted a request to join or leave a group; kept for the grouping warnings. */
+void playerGroupRequestResult(Map result) {
+  String playerId = result?.playerId?.toString()
+  if(!playerId) { return }
+  withMemoryMap(GROUP_REQUEST_RESULTS_MEMORY_KEY) { Map<String, Map> results ->
+    results[playerId] = [error: result.error?.toString(), at: now()]
+  }
+}
+
+/** A speaker for a warning: its name and IP address. */
+String describeSpeaker(String playerId, Map<String, ChildDeviceWrapper> rinconMap) {
+  return "${getPlayerNameForRincon(playerId)} (${getSonosDeviceIp(rinconMap[playerId]) ?: 'IP address unknown'})".toString()
+}
+
+/** What a speaker answered to the latest join or leave request sent to it since the given time. */
+String describeGroupRequestResult(String playerId, Long since) {
+  Map result = (Map)appMemoryMap(GROUP_REQUEST_RESULTS_MEMORY_KEY)[playerId]
+  if(result == null || (result.at as Long) < since) { return 'no answer to a grouping request was received from it' }
+  return result.error ? "the request failed (${result.error})".toString() : 'the speaker accepted the request, but Sonos did not report the change in time'
+}
+
+/** Which speakers are not grouped as configured, and why, from the live topology. absentIds were left out on purpose. */
+String describeGroupingFailure(DeviceWrapper groupDevice, String mode, Long since, Collection<String> absentIds = []) {
+  Map target = getDeviceDataExactTarget(groupDevice)
+  String coordinatorId = target.coordinatorId?.toString()
+  Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
+  ChildDeviceWrapper coordinator = coordinatorId ? rinconMap[coordinatorId] : null
+  if(coordinator == null) { return "The coordinator ${getPlayerNameForRincon(coordinatorId)} has no Sonos Advanced Player device.".toString() }
+  String leaderId = getGroupOperationChildValue(coordinator, 'groupCoordinatorId')?.toString()
+  if(leaderId && leaderId != coordinatorId) {
+    return "${describeSpeaker(coordinatorId, rinconMap)} is still in the group led by ${getPlayerNameForRincon(leaderId)}: ${describeGroupRequestResult(coordinatorId, since)}.".toString()
+  }
+  String coordinatorName = getPlayerNameForRincon(coordinatorId)
+  List<String> members = normalizeGroupPlayerIds(getGroupOperationChildValue(coordinator, 'groupPlayerIds'))
+  List<String> required = (List<String>)target.requiredPlayerIds
+  List<String> problems = []
+  if(mode != GROUPING_MODE_ADDITIVE) {
+    members.findAll { String id -> !required.contains(id) }.each { String id ->
+      problems << "${describeSpeaker(id, rinconMap)} should not be in this group but is still grouped with ${coordinatorName}: ${describeGroupRequestResult(id, since)}.".toString()
+    }
+  }
+  required.findAll { String id -> id != coordinatorId && !members.contains(id) && !absentIds.contains(id) }.each { String id ->
+    problems << "${describeSpeaker(id, rinconMap)} did not join ${coordinatorName}: ${describeGroupRequestResult(id, since)}.".toString()
+  }
+  return problems ? problems.join(' ') : 'Sonos did not confirm the grouping in time.'
 }
 
 void awaitGroupAssemblyConfirmation(Map assembly, List<String> playerIds) {
@@ -8572,6 +8719,7 @@ void cancelPendingGroupAssemblies(String groupDni, Collection<String> playerIds,
           ((List<String>)assembly.waitingForPlayerIds ?: []) + ((List<String>)assembly.finalPlayerIds ?: [])).any { String pid -> playerIds?.contains(pid) }
     }.keySet().toList()
     superseded.each { String dni ->
+      pending[dni].superseded = true
       finishPendingGroupAssembly(dni, pending[dni], false)
       logDebug("Pending group assembly for ${dni} superseded by a newer command")
     }
@@ -8581,8 +8729,16 @@ void cancelPendingGroupAssemblies(String groupDni, Collection<String> playerIds,
 
 void finishPendingGroupAssembly(String groupDni, Map assembly, Boolean confirmed) {
   appMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY).remove(groupDni)
+  // Commands deferred behind this assembly are released (or dropped) whoever started it.
   finishAssemblyDeferredRequests(DEFERRED_GROUP_COMMANDS_STATE_KEY, assembly.token as String, confirmed)
   finishAssemblyDeferredRequests(DEFERRED_PLAYER_COMMANDS_STATE_KEY, assembly.token as String, confirmed)
+  if(assembly.presetToken != null) {
+    // A preset continues (or stops) from a new execution; it never touches a child from the assembly's execution.
+    runInMillis(1, 'presetAssemblyFinished', [overwrite: false,
+      data: [dni: groupDni, token: assembly.presetToken, confirmed: confirmed, superseded: assembly.superseded == true]])
+    scheduleDeferredGroupCommandDrains()
+    return
+  }
   Map queue = appMemoryMap(GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY)[groupDni]
   if(queue?.pending) {
     if(confirmed) {
@@ -8642,7 +8798,11 @@ void updatePendingGroupAssembly(String groupDni, Map assembly, Boolean timer) {
     if(groupAssemblyConfirmed(groupDevice, assembly.mode as String, (List<String>)assembly.finalPlayerIds)) {
       finishPendingGroupAssembly(groupDni, assembly, true)
     } else if(timer && now() >= (assembly.confirmBy as Long)) {
-      logWarn("Group assembly for ${groupDni} was not confirmed; discarding deferred playback")
+      // A preset logs its own warning with the same detail (presetAssemblyFinished).
+      if(assembly.presetToken == null) {
+        logWarn("Group '${groupDevice.getLabel() ?: groupDni}' was not confirmed; discarding deferred playback. " +
+            describeGroupingFailure(groupDevice, assembly.mode as String, assembly.startedAt as Long, (List<String>)(assembly.absentPlayerIds ?: [])))
+      }
       finishPendingGroupAssembly(groupDni, assembly, false)
     } else if(timer) {
       scheduleGroupAssemblyCheck(groupDni, assembly)
@@ -10363,6 +10523,7 @@ void publishZgtPlayerAttributes() {
       if(appMemory().get(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)) {
         runInMillis(1, 'evaluatePendingGroupAssemblies', [overwrite: true])
       }
+      scheduleEvaluatePresets()
     }
   }
 }
@@ -10605,23 +10766,73 @@ void putAvtEvents(String dni, List<Map> events, Object epoch, Object sequence) {
   // The sequence check and the cache merge share one lock, so an older report that stalls after
   // passing the check can never overwrite values a newer report already stored.
   synchronized(appLock('avt')) {
-    Set<String> accepted = namesPassingSequence(SEQUENCE_ACCEPTED_MEMORY_KEY, "${dni}:avt".toString(),
-        candidates.collect { Map event -> event.name.toString() }, epoch, sequence, false)
+    Set<String> accepted = avtNamesPassingSequence(SEQUENCE_ACCEPTED_MEMORY_KEY, dni, candidates, epoch, sequence, false)
     Map<String, Map> store = appMemoryMap(AVT_EVENTS_BY_DNI_STATE_KEY)
     // AVT LastChange payloads are deltas, so the cache keeps the latest value per event name.
     Map<String, Map> latestByName = new LinkedHashMap<String, Map>()
     ((List<Map>)(store[dni] ?: [])).each { Map event -> latestByName[event.name.toString()] = event }
     candidates.each { Map event ->
       if(!accepted.contains(event.name.toString())) { return }
-      Map copy = new LinkedHashMap(event)
-      latestByName[event.name.toString()] = copy
-      incoming << copy
+      // The callback gates by the event's own sequence; memory keeps only name and value.
+      incoming << new LinkedHashMap(event)
+      Map stored = new LinkedHashMap(event)
+      stored.remove('sequence')
+      latestByName[event.name.toString()] = stored
     }
     store[dni] = new ArrayList<Map>(latestByName.values())
   }
   if(incoming.isEmpty()) { return }
+  // Scheduled job data is written to the hub database, so it carries only what the callback publishes. The classified
+  // playback source and the trackData fields (raw DIDL) stay in the memory above: the source is never published, and
+  // the callback reads the trackData fields from memory, only when a destination has trackData enabled.
+  List<Map> carried = incoming.findAll { Map event ->
+    String name = event.name.toString()
+    name != PLAYBACK_SOURCE_AVT_EVENT && name != TRACK_DATA_FIELDS_AVT_EVENT
+  }
+  Map trackDataEvent = incoming.find { Map event -> event.name.toString() == TRACK_DATA_FIELDS_AVT_EVENT }
+  Boolean deliverTrackData = trackDataEvent != null && isTrackDataWantedForCoordinator(dni)
+  if(carried.isEmpty() && !deliverTrackData) { return }
   advanceAvtDestinationOwner(dni, dni)
-  runInMillis(1, 'applyAvtCallback', [overwrite: false, data: [dni: dni, events: incoming, epoch: epoch, sequence: sequence]])
+  Map<String, Object> data = [dni: dni, events: carried, epoch: epoch, sequence: sequence]
+  // Only the sequence travels; the callback reads the fields from memory.
+  if(deliverTrackData) { data.trackDataSequence = trackDataEvent.containsKey('sequence') ? trackDataEvent.sequence : sequence }
+  runInMillis(1, 'applyAvtCallback', [overwrite: false, data: data])
+}
+
+/**
+ * The AVT event names that pass a sequence gate. An event may carry its own sequence (values the player derived from
+ * its merged snapshot, stamped when derived); the rest use the payload's sequence.
+ */
+Set<String> avtNamesPassingSequence(String memoryKey, String dni, List<Map> events, Object epoch, Object sequence,
+    Boolean allowEqual) {
+  Map<Object, List<String>> namesBySequence = new LinkedHashMap<Object, List<String>>()
+  (events ?: []).each { Map event ->
+    Object eventSequence = event.containsKey('sequence') ? event.sequence : sequence
+    if(!namesBySequence.containsKey(eventSequence)) { namesBySequence[eventSequence] = [] }
+    namesBySequence[eventSequence] << event.name.toString()
+  }
+  Set<String> passing = new LinkedHashSet<String>()
+  namesBySequence.each { Object eventSequence, List<String> names ->
+    passing.addAll(namesPassingSequence(memoryKey, "${dni}:avt".toString(), names, epoch, eventSequence, allowEqual))
+  }
+  return passing
+}
+
+/**
+ * Whether any destination of this coordinator's AVT publishes trackData: the coordinator (and its group devices, which
+ * use its preferences) or a follower. Reads app data only; with trackData disabled on every player (the default) it
+ * returns without looking up the group.
+ */
+Boolean isTrackDataWantedForCoordinator(String coordinatorDni) {
+  Map snapshots = atomicState[PLAYER_PREFERENCES_BY_DNI_STATE_KEY] instanceof Map
+      ? (Map)atomicState[PLAYER_PREFERENCES_BY_DNI_STATE_KEY] : [:]
+  Boolean anyEnabled = snapshots.values().any { Object snapshot ->
+    snapshot instanceof Map && !toBooleanPreference(((Map)snapshot).containsKey('disableTrackDataEvents')
+        ? ((Map)snapshot).disableTrackDataEvents : true, true)
+  }
+  if(!anyEnabled) { return false }
+  if(!isPlayerAttributeDisabledByDni(coordinatorDni, 'trackData')) { return true }
+  return getGroupMemberDnis(coordinatorDni).any { String dni -> !isPlayerAttributeDisabledByDni(dni, 'trackData') }
 }
 
 // =============================================================================
@@ -10858,9 +11069,15 @@ void applyAvtCallback(Map data) {
   synchronized(appLock("publish:${dni}:avt".toString())) {
     if(data.events instanceof List) {
       // Skip event names a newer AVT delta already applied.
-      Set<String> current = namesPassingSequence(SEQUENCE_APPLIED_MEMORY_KEY, "${dni}:avt".toString(),
-          ((List<Map>)data.events).collect { Map event -> event.name.toString() }, data.epoch, data.sequence, true)
+      List<Map> gated = new ArrayList<Map>((List<Map>)data.events)
+      if(data.trackDataSequence != null) { gated << [name: TRACK_DATA_FIELDS_AVT_EVENT, sequence: data.trackDataSequence] }
+      Set<String> current = avtNamesPassingSequence(SEQUENCE_APPLIED_MEMORY_KEY, dni, gated, data.epoch, data.sequence, true)
       events = ((List<Map>)data.events).findAll { Map event -> current.contains(event.name.toString()) }
+      if(current.contains(TRACK_DATA_FIELDS_AVT_EVENT)) {
+        // Memory holds the newest accepted fields (latest wins); the job data never carries them.
+        Map stored = getStoredAvtEvents(dni).find { Map event -> event?.name?.toString() == TRACK_DATA_FIELDS_AVT_EVENT }
+        if(stored != null) { events = events + [new LinkedHashMap(stored)] }
+      }
     } else {
       events = getStoredAvtEvents(dni)
     }
@@ -10874,6 +11091,11 @@ void applyAvtCallback(Map data) {
  */
 void applyAvtEvents(String coordinatorDni, List<Map> events, List<String> targetDnis = null, Long replayGeneration = null) {
   if(!coordinatorDni || !events) { return }
+  // Preset match IDs are internal typed data for the preset switches; they never become attributes or events.
+  events = capturePresetMatchEvents(coordinatorDni, events)
+  // The classified playback source stays in the AVT memory for announcement policy; it is never published.
+  events = events.findAll { Map event -> event?.name?.toString() != PLAYBACK_SOURCE_AVT_EVENT }
+  if(!events) { return }
   List<String> playerTargets = targetDnis ?: getGroupMemberDnis(coordinatorDni)
   playerTargets.each { String dni -> sendAvtEventsToDni(dni, events, false, coordinatorDni, replayGeneration) }
   if(targetDnis == null) {
@@ -10955,10 +11177,14 @@ void sendAvtEventsToDni(String dni, List<Map> events, Boolean groupDevice, Strin
     List<Map> deliverable = events
     if(isGroupGuardEnabled(group) && group.currentValue('switch', true)?.toString() != 'on') {
       // An inactive group takes no playback attributes, so skip formatting and artwork work; activation republishes.
-      deliverable = (events ?: []).findAll { Map event -> !GROUP_PLAYBACK_ATTRIBUTES.contains(event?.name?.toString()) }
+      deliverable = (events ?: []).findAll { Map event ->
+        String name = event?.name?.toString()
+        !GROUP_PLAYBACK_ATTRIBUTES.contains(name) && name != TRACK_DATA_FIELDS_AVT_EVENT
+      }
     }
     if(!deliverable) { return }
-    formatUpnpEventsForDni(deliverable, null, dni, true).each { Map event ->
+    // A group device's trackData follows its coordinator's trackData preferences, as group reconstruction does.
+    formatUpnpEventsForDni(deliverable, null, dni, true, sourceDni).each { Map event ->
       String name = event.name.toString()
       if(sendChildEventByDniResult(dni, name, event.value) == 'failed') {
         refusedNames << (event.sourceName ?: name).toString()
@@ -11429,6 +11655,24 @@ Boolean isPlayerAttributeDisabled(ChildDeviceWrapper player, String attributeNam
   return isPlayerAttributeDisabledByDni(player?.getDeviceNetworkId()?.toString(), attributeName)
 }
 
+/** trackData JSON in 0.11.7 field order; the raw metaData and trackMetaData DIDL only when included. */
+@CompileStatic
+String formatTrackDataJson(Object fields, Boolean includeMetaData) {
+  if(!(fields instanceof Map) || ((Map)fields).isEmpty()) { return '{}' }
+  Map<String, Object> json = new LinkedHashMap<String, Object>((Map<String, Object>)fields)
+  if(!includeMetaData) {
+    json.remove('metaData')
+    json.remove('trackMetaData')
+  }
+  return JsonOutput.toJson(json)
+}
+
+Boolean isTrackDataMetaDataIncludedByDni(String dni) {
+  if(!dni) { return false }
+  Map<String, Object> snapshot = getPreferenceSnapshotByDni(PLAYER_PREFERENCES_BY_DNI_STATE_KEY, dni)
+  return toBooleanPreference(snapshot.includeTrackDataMetaData, false)
+}
+
 Boolean isPlayerAttributeDisabledByDni(String dni, String attributeName) {
   if(!dni || !attributeName) { return false }
   Map<String, Object> snapshot = getPreferenceSnapshotByDni(PLAYER_PREFERENCES_BY_DNI_STATE_KEY, dni)
@@ -11447,10 +11691,17 @@ Map<String, Object> getPreferenceSnapshotByDni(String stateKey, String dni) {
   return snapshots[dni] instanceof Map ? (Map<String, Object>)snapshots[dni] : [:]
 }
 
-/** Preferences come from the app-held DNI snapshots, so this never needs a child device handle. */
-List<Map> formatUpnpEventsForDni(List<Map> events, String artworkSourceId, String targetDni, Boolean groupDevice) {
+/**
+ * Turn stored AVT events into the attribute events one destination receives. trackDataFields becomes trackData JSON
+ * built with the trackData preferences of preferenceDni (the destination player, or a group device's coordinator), and
+ * is dropped without building JSON when that player disables trackData. Preferences come from the app-held DNI
+ * snapshots, so this never needs a child device handle.
+ */
+List<Map> formatUpnpEventsForDni(List<Map> events, String artworkSourceId, String targetDni, Boolean groupDevice,
+    String preferenceDni = null) {
   List<Map> formatted = []
   Boolean disableArtEvents = isAlbumArtEventsDisabledByDni(targetDni, groupDevice)
+  String trackDataPreferenceDni = preferenceDni ?: targetDni
   (events ?: []).each { Map event ->
     String name = event?.name?.toString()
     if(!name || !event.containsKey('value')) { return }
@@ -11459,6 +11710,10 @@ List<Map> formatUpnpEventsForDni(List<Map> events, String artworkSourceId, Strin
       art.each { String attributeName, Object value ->
         formatted << [name: attributeName, value: value, sourceName: name]
       }
+    } else if(name == TRACK_DATA_FIELDS_AVT_EVENT) {
+      if(isPlayerAttributeDisabledByDni(trackDataPreferenceDni, 'trackData')) { return }
+      formatted << [name: 'trackData', sourceName: name,
+        value: formatTrackDataJson(event.value, isTrackDataMetaDataIncludedByDni(trackDataPreferenceDni))]
     } else if(name == 'nextTrackAlbumArtURI') {
       String uri = event.value?.toString()
       String resolved = resolveAlbumArtUrl(uri, artworkSourceId)
@@ -12203,7 +12458,8 @@ Map<String, Object> buildGroupPlaybackAttributes(ChildDeviceWrapper groupDevice,
   ['status', 'transportStatus', 'trackData', 'trackDescription', 'currentTrackDuration',
    'trackPosition', 'trackPositionUpdated',
    'currentArtistName', 'albumArtURI', 'albumArtSmall', 'albumArtMedium', 'albumArtLarge',
-   'audioSource', 'currentAlbumName', 'currentTrackName', 'currentFavorite', 'currentPlaylist',
+   'audioSource', 'transportURI', 'currentStationName', 'currentAlbumName', 'currentTrackName', 'currentFavorite',
+   'currentPlaylist',
    'currentTrackNumber', 'nextArtistName', 'nextAlbumName', 'nextTrackName', 'nextTrackAlbumArtURI',
    'queueTrackTotal', 'queueTrackPosition', 'currentRepeatOneMode', 'currentRepeatAllMode',
    'currentCrossfadeMode', 'currentShuffleMode'].each { String name ->
@@ -12241,11 +12497,13 @@ void refreshGroupDeviceState(ChildDeviceWrapper groupDevice, ChildDeviceWrapper 
   mergeGroupVolumePreferences(groupDevice.getDeviceNetworkId(), args)
   seedPlayerReadings(players)
   attributes.putAll(calculateGroupDeviceVolumeState(groupDevice, buildVolumeCalculationContext()))
-
-  attributes.putAll(buildGroupPlaybackAttributes(groupDevice, coordinator))
   if(!attributes.isEmpty()) {
     queueGroupDeviceState(groupDevice.getDeviceNetworkId(), attributes)
   }
+  // Playback is read and sent under the coordinator's AVT publish lock (republishGroupPlayback), never through the
+  // one-second drain, where a copy taken before a trackData clear could land after it. This runs under
+  // appLock('work'), so the publish lock is taken in its own execution.
+  runInMillis(1, 'republishGroupPlaybackCallback', [overwrite: false, data: [dni: groupDevice.getDeviceNetworkId()?.toString()]])
   // A new or refreshed group device takes its membership from the stored topology instead of waiting for the next one.
   seedGroupDeviceMembership(groupDevice)
 }
@@ -12322,7 +12580,8 @@ List<ChildDeviceWrapper> getCurrentGroupDevices() {
   List<ChildDeviceWrapper> currentGroupDevs = []
   app.getChildDevices().each{child ->
     String dni = child.getDeviceNetworkId()?.toString() ?: ''
-    if(child.getDataValue('id') == null && !dni.contains(ALARM_MANAGER_DNI_MARKER)) {
+    if(child.getDataValue('id') == null && !dni.contains(ALARM_MANAGER_DNI_MARKER) &&
+        !dni.contains(PRESET_DEVICE_DNI_MARKER)) {
       currentGroupDevs.add(child)
     }
   }
@@ -13360,4 +13619,977 @@ void performScheduledInstall() {
 
   logInfo("Performing scheduled automatic update installation...")
   installUpdate()
+}
+
+// =============================================================================
+// Sonos Presets
+// A preset is one Sonos Advanced Preset switch. Its validated configuration is kept in the device's versioned data
+// (presetSchema, presetConfig); the live preset children are the authoritative list, so a device deleted by hand is
+// gone and is never recreated. The Sonos Presets child app edits presets through savePreset/deletePreset below.
+//
+// Switch rule: a preset is On exactly when its coordinator leads a group made of exactly its configured speakers
+// (a preset with no followers means the coordinator stands alone), its source is the loaded content and it is
+// playing. Volume, mute and play-mode changes are ignored. Several presets can be On at once.
+//
+// Activation runs in callbacks only. Transient work (token, phase, queued Off) lives in app memory under
+// appLock('work'); every asynchronous boundary rechecks that its token is still current and that the device still
+// exists. Child calls are never made while that lock is held.
+// =============================================================================
+
+// ---- Configuration (pure) ---------------------------------------------------
+@CompileStatic
+static Boolean presetBoolean(Object value, Boolean defaultValue) {
+  if(value == null) { return defaultValue }
+  if(value instanceof Boolean) { return (Boolean)value }
+  String text = value.toString().trim().toLowerCase(Locale.ROOT)
+  if(text in ['true', 'on', 'yes', '1']) { return true }
+  if(text in ['false', 'off', 'no', '0']) { return false }
+  return defaultValue
+}
+
+@CompileStatic
+static List<String> presetIdList(Object value) {
+  List<String> ids = new ArrayList<String>()
+  if(value instanceof Collection) {
+    for(Object item : (Collection)value) {
+      String id = item?.toString()?.trim()
+      if(id && !ids.contains(id)) { ids.add(id) }
+    }
+  } else if(value != null) {
+    for(String piece : value.toString().split(',')) {
+      String id = piece.trim()
+      if(id && !ids.contains(id)) { ids.add(id) }
+    }
+  }
+  return ids
+}
+
+/**
+ * Validate and normalize a preset configuration; the Presets child app validates the same rules in the browser, but
+ * this is the authority. Returns [valid, errors, config]. knownPlayerIds, when given, are the speakers that exist.
+ */
+@CompileStatic
+static Map validatePresetConfig(Map raw, Collection<String> knownPlayerIds) {
+  List<String> errors = new ArrayList<String>()
+  Map<String, Object> config = new LinkedHashMap<String, Object>()
+  Object rawName = raw?.get('name')
+  String name = rawName == null ? '' : rawName.toString().trim()
+  if(name.isEmpty()) { errors.add('Enter a preset name.') }
+  else if(name.length() > PRESET_NAME_MAX_LENGTH) { errors.add("The preset name can be at most ${PRESET_NAME_MAX_LENGTH} characters.".toString()) }
+  Object rawCoordinator = raw?.get('coordinatorId')
+  String coordinatorId = rawCoordinator == null ? '' : rawCoordinator.toString().trim()
+  if(coordinatorId.isEmpty()) { errors.add('Choose one coordinator.') }
+  List<String> followerIds = presetIdList(raw?.get('followerIds'))
+  if(!coordinatorId.isEmpty() && followerIds.contains(coordinatorId)) { errors.add('The coordinator cannot also be a follower.') }
+  if(knownPlayerIds != null) {
+    List<String> everyone = new ArrayList<String>(followerIds)
+    if(!coordinatorId.isEmpty()) { everyone.add(0, coordinatorId) }
+    for(String id : everyone) {
+      if(!knownPlayerIds.contains(id)) { errors.add("Speaker ${id} is not available.".toString()) }
+    }
+  }
+  Object rawType = raw?.get('sourceType')
+  String sourceType = rawType == null ? '' : rawType.toString().trim().toLowerCase(Locale.ROOT)
+  if(sourceType == 'favorites') { sourceType = 'favorite' }
+  if(sourceType == 'playlists') { sourceType = 'playlist' }
+  if(sourceType != 'favorite' && sourceType != 'playlist') { errors.add('Choose Favorites or Playlist.') }
+  Object rawSourceId = raw?.get('sourceId')
+  String sourceId = rawSourceId == null ? '' : rawSourceId.toString().trim()
+  if(sourceId.isEmpty()) { errors.add('Choose a favorite or playlist.') }
+  else if(sourceId.length() > 256) { errors.add('The selected source ID is too long.') }
+  Boolean repeatAll = presetBoolean(raw?.get('repeatAll'), true)
+  Boolean repeatOne = presetBoolean(raw?.get('repeatOne'), false)
+  if(repeatAll && repeatOne) { errors.add('Repeat All and Repeat One cannot both be on.') }
+  Map<String, Integer> volumes = new LinkedHashMap<String, Integer>()
+  Object rawVolumes = raw?.get('volumes')
+  if(rawVolumes instanceof Map) {
+    Set<String> scope = new LinkedHashSet<String>(followerIds)
+    if(!coordinatorId.isEmpty()) { scope.add(coordinatorId) }
+    for(Object entryObject : ((Map)rawVolumes).entrySet()) {
+      Map.Entry entry = (Map.Entry)entryObject
+      String speakerId = entry.key?.toString()?.trim()
+      String text = entry.value == null ? '' : entry.value.toString().trim()
+      // A blank volume leaves volume and mute untouched; an explicit 0 counts.
+      if(!speakerId || text.isEmpty() || !scope.contains(speakerId)) { continue }
+      if(!(text ==~ /\d{1,3}/) || Integer.parseInt(text) > 100) {
+        errors.add("The volume for ${speakerId} must be a whole number from 0 to 100, or blank.".toString())
+        continue
+      }
+      volumes.put(speakerId, Integer.valueOf(Integer.parseInt(text)))
+    }
+  }
+  List<String> sortedFollowers = new ArrayList<String>(new TreeSet<String>(followerIds))
+  config.put('v', PRESET_SCHEMA_VERSION)
+  config.put('name', name)
+  config.put('coordinatorId', coordinatorId)
+  config.put('followerIds', sortedFollowers)
+  config.put('sourceType', sourceType)
+  config.put('sourceId', sourceId)
+  config.put('crossfade', presetBoolean(raw?.get('crossfade'), true))
+  config.put('repeatAll', repeatAll)
+  config.put('repeatOne', repeatOne)
+  config.put('shuffle', presetBoolean(raw?.get('shuffle'), false))
+  config.put('volumes', volumes)
+  Map<String, Object> result = new LinkedHashMap<String, Object>()
+  result.put('valid', errors.isEmpty())
+  result.put('errors', errors)
+  result.put('config', config)
+  return result
+}
+
+/** Display name: the live label with one leading standard prefix removed. */
+@CompileStatic
+static String presetDisplayName(String label, String fallback) {
+  String text = label?.trim()
+  if(!text) { return fallback ?: '' }
+  if(text.startsWith(PRESET_LABEL_PREFIX)) { text = text.substring(PRESET_LABEL_PREFIX.length()) }
+  return text ?: (fallback ?: '')
+}
+
+List<ChildDeviceWrapper> getPresetDevices() {
+  return (app.getChildDevices() ?: []).findAll { ChildDeviceWrapper child ->
+    child.getDeviceNetworkId()?.toString()?.contains(PRESET_DEVICE_DNI_MARKER)
+  } as List<ChildDeviceWrapper>
+}
+
+String presetDeviceDisplayName(DeviceWrapper presetDevice) {
+  Map loaded = loadPresetConfig(presetDevice)
+  String fallback = loaded.config instanceof Map ? ((Map)loaded.config).name?.toString() : null
+  return presetDisplayName(presetDevice?.getLabel()?.toString(), fallback ?: 'Preset')
+}
+
+/** Read and validate the stored configuration; an unreadable or newer-schema value is reported, never guessed at. */
+Map loadPresetConfig(DeviceWrapper presetDevice) {
+  String json = presetDevice?.getDataValue(PRESET_CONFIG_DATA_KEY)
+  if(!json) { return [valid: false, errors: ['This preset has no stored configuration.'], config: null] }
+  Object parsed
+  try { parsed = new JsonSlurper().parseText(json) }
+  catch(Exception e) { return [valid: false, errors: ['The stored preset configuration cannot be read.'], config: null] }
+  if(!(parsed instanceof Map)) { return [valid: false, errors: ['The stored preset configuration cannot be read.'], config: null] }
+  Map stored = new LinkedHashMap((Map)parsed)
+  Object version = stored.v
+  if(version instanceof Number && ((Number)version).intValue() > PRESET_SCHEMA_VERSION) {
+    return [valid: false, errors: ['This preset was saved by a newer version.'], config: null]
+  }
+  Map result = validatePresetConfig(stored, null)
+  return result
+}
+
+List<String> presetPlayerIds(Map config) {
+  List<String> ids = [config.coordinatorId?.toString()]
+  ids.addAll(presetIdList(config.followerIds))
+  return new TreeSet<String>(ids.findAll { String id -> id }).toList()
+}
+
+/** The exact-topology target of a preset; the group assembly machinery reads it like a group device's data. */
+Map presetExactTarget(DeviceWrapper presetDevice) {
+  Map loaded = loadPresetConfig(presetDevice)
+  if(loaded.valid != true) { return [coordinatorId: null, requiredPlayerIds: [], followerIds: []] }
+  Map config = (Map)loaded.config
+  String coordinatorId = config.coordinatorId?.toString()
+  List<String> followers = new TreeSet<String>(presetIdList(config.followerIds)).toList()
+  return [coordinatorId: coordinatorId, requiredPlayerIds: [coordinatorId] + followers, followerIds: followers]
+}
+
+// ---- Catalog and snapshot for the Presets child app -------------------------
+/** Records of one catalog ('favorite' or 'playlist') as [ready, records]; ready is false until a catalog has loaded. */
+Map presetCatalog(String sourceType) {
+  String catalogType = sourceType == 'favorite' ? 'favorites' : 'playlists'
+  for(ChildDeviceWrapper player : getCurrentPlayerDevices()) {
+    try {
+      if(player.isCatalogLoaded(catalogType) != true) { continue }
+      Map<String, Map> entries = (sourceType == 'favorite' ? player.getFavoritesMap() : player.getPlaylistsMap()) as Map<String, Map>
+      List<Map> records = entries.values().collect { Map entry ->
+        [id: entry.id?.toString(), name: entry.name?.toString() ?: '', imageUrl: entry.imageUrl?.toString() ?: '']
+      }.findAll { Map record -> record.id }
+      records.sort { Map a, Map b -> a.name.toString().toLowerCase(Locale.ROOT) <=> b.name.toString().toLowerCase(Locale.ROOT) }
+      return [ready: true, records: records]
+    } catch(Exception e) {
+      logDebug("Could not read the ${catalogType} catalog from ${player.getDeviceNetworkId()}: ${e.message}")
+    }
+  }
+  Map snapshot = memoryMapCopy(CATALOG_SNAPSHOTS_MEMORY_KEY)[catalogType]
+  if(snapshot?.records instanceof List) {
+    return [ready: true, records: new ArrayList<Map>((List<Map>)snapshot.records)]
+  }
+  return [ready: false, records: []]
+}
+
+/** Everything the Presets child app renders: speakers, catalogs and each preset with its health. */
+Map getPresetSnapshot() {
+  Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
+  Map<String, String> playerNames = [:]
+  getCurrentPlayerDevices().each { ChildDeviceWrapper player ->
+    String id = player.getDataValue('id')?.toString()
+    if(id) { playerNames[id] = player.getDataValue('name')?.toString() ?: player.label?.toString() ?: id }
+  }
+  Map favorites = presetCatalog('favorite')
+  Map playlists = presetCatalog('playlist')
+  List<Map> presets = []
+  getPresetDevices().each { ChildDeviceWrapper device ->
+    Map loaded = loadPresetConfig(device)
+    Map config = loaded.valid == true ? (Map)loaded.config : null
+    Map catalog = config?.sourceType == 'favorite' ? favorites : playlists
+    String sourceStatus = 'invalid'
+    String sourceName = null
+    if(config != null) {
+      Map record = ((List<Map>)catalog.records).find { Map candidate -> candidate.id?.toString() == config.sourceId?.toString() }
+      sourceName = record?.name?.toString()
+      sourceStatus = record != null ? 'present' : (catalog.ready == true ? 'missing' : 'unready')
+    }
+    List<String> missingPlayers = config != null ? presetPlayerIds(config).findAll { String id -> rinconMap[id] == null } : []
+    presets << [dni: device.getDeviceNetworkId()?.toString(), deviceId: device.id?.toString(),
+      label: device.getLabel()?.toString(), name: presetDeviceDisplayName(device),
+      valid: config != null, errors: loaded.errors ?: [], config: config,
+      sourceStatus: sourceStatus, sourceName: sourceName, missingPlayers: missingPlayers]
+  }
+  presets.sort { Map a, Map b -> a.name.toString().toLowerCase(Locale.ROOT) <=> b.name.toString().toLowerCase(Locale.ROOT) }
+  return [players: playerNames, favorites: favorites, playlists: playlists, presets: presets]
+}
+
+/** Create or update a preset from the Presets child app. Returns [ok, errors, dni, deviceId, deleted]. */
+Map savePreset(Map request) {
+  Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
+  Map validated = validatePresetConfig(request ?: [:], rinconMap.keySet())
+  List<String> errors = new ArrayList<String>((List<String>)validated.errors)
+  Map config = (Map)validated.config
+  if(errors.isEmpty()) {
+    Map catalog = presetCatalog(config.sourceType.toString())
+    Boolean known = ((List<Map>)catalog.records).any { Map record -> record.id?.toString() == config.sourceId.toString() }
+    if(catalog.ready == true && !known) {
+      errors.add("The selected ${config.sourceType} no longer exists. Choose another source.".toString())
+    }
+  }
+  String dni = request?.dni?.toString()
+  ChildDeviceWrapper device = null
+  if(dni) {
+    device = dni.contains(PRESET_DEVICE_DNI_MARKER) ? getChildDevice(dni) : null
+    // A preset deleted by hand stays deleted; saving it never recreates it.
+    if(device == null) { return [ok: false, deleted: true, errors: ['This preset no longer exists. Create a new preset instead.']] }
+  }
+  if(!errors.isEmpty()) { return [ok: false, errors: errors] }
+  String name = config.name.toString()
+  Boolean created = false
+  if(device == null) {
+    dni = "${app.id}${PRESET_DEVICE_DNI_MARKER}${UUID.randomUUID()}".toString()
+    try {
+      device = app.addChildDevice('dwinks', PRESET_DEVICE_TYPE, dni, [name: 'Sonos Preset', label: "${PRESET_LABEL_PREFIX}${name}".toString()])
+      created = true
+    } catch(UnknownDeviceTypeException e) {
+      logError("Sonos Advanced Preset driver not found: ${e.message}")
+      return [ok: false, errors: ['The Sonos Advanced Preset driver is not installed.']]
+    }
+  } else if(name != presetDeviceDisplayName(device)) {
+    // A rename updates the existing device, so its identity and automation references are kept. A save that does
+    // not change the name leaves any custom label alone.
+    device.setLabel("${PRESET_LABEL_PREFIX}${name}".toString())
+  }
+  device.updateDataValue(PRESET_SCHEMA_DATA_KEY, PRESET_SCHEMA_VERSION.toString())
+  device.updateDataValue(PRESET_CONFIG_DATA_KEY, JsonOutput.toJson(config))
+  if(!created) { cancelPresetWork(dni, 'the preset was edited') }
+  logInfo("${created ? 'Created' : 'Saved'} preset '${name}'")
+  markPresetsPresent()
+  scheduleEvaluatePresets(true)
+  return [ok: true, dni: dni, deviceId: device.id?.toString()]
+}
+
+/** Delete only the preset device; playback and grouping are left alone. */
+Map deletePreset(String dni) {
+  ChildDeviceWrapper device = dni && dni.contains(PRESET_DEVICE_DNI_MARKER) ? getChildDevice(dni) : null
+  if(device == null) { return [ok: false, errors: ['This preset no longer exists.']] }
+  String name = presetDeviceDisplayName(device)
+  cancelPresetWork(dni, 'the preset was deleted')
+  try { app.deleteChildDevice(dni) }
+  catch(Exception e) {
+    logWarn("Could not delete preset '${name}': ${e.message}")
+    return [ok: false, errors: ['The preset device could not be deleted.']]
+  }
+  withMemoryMap(PRESET_PLAYBACK_MEMORY_KEY) { Map<String, Map> records -> records.remove("requested:${dni}".toString()) }
+  logInfo("Deleted preset '${name}'")
+  return [ok: true]
+}
+
+// ---- Commands from the preset switches --------------------------------------
+/**
+ * Child entry point: the switch driver forwards on()/off() here. It checks the stamp and schedules the real work in
+ * its own execution; it never touches a child device.
+ */
+Boolean presetCommandRequest(Map request) {
+  checkCodeRevision()
+  String dni = request?.presetDni?.toString()
+  String command = request?.command?.toString()
+  if(request?.channel != 'presetRequest' || !dni || !dni.contains(PRESET_DEVICE_DNI_MARKER) ||
+      !(command in ['on', 'off']) || getChildDevice(dni) == null) {
+    logDebug("Ignoring invalid preset request ${request?.command ?: 'unknown'} for ${dni ?: 'unknown'}")
+    return false
+  }
+  if(!acceptSequence("${dni}:preset".toString(), request.epoch, request.sequence)) {
+    logDebug("Dropping superseded preset ${command} (${request.requestId ?: 'unknown'}) for ${dni}")
+    return true
+  }
+  runInMillis(1, 'processPresetCommand', [overwrite: false,
+    data: [dni: dni, command: command, epoch: request.epoch, sequence: request.sequence, receivedAt: now(),
+      arrival: PRESET_ARRIVAL_COUNTER.incrementAndGet().longValue()]])
+  return true
+}
+
+void processPresetCommand(Map data) {
+  String dni = data?.dni?.toString()
+  if(!dni || !applySequence("${dni}:preset".toString(), data.epoch, data.sequence)) { return }
+  if(getChildDevice(dni) == null) { return }
+  if(data.command == 'on') { startPresetActivation(dni, data.receivedAt as Long, data.epoch, data.sequence, data.arrival as Long) }
+  else if(data.command == 'off') { handlePresetOff(dni, data.epoch, data.sequence) }
+}
+
+// ---- Transient work ----------------------------------------------------------
+Map<String, Map> presetWorkMap() { return appMemoryMap(PRESET_WORK_MEMORY_KEY) }
+
+/** Copies of every preset's work, taken under the same work lock that guards every change to it. */
+Map<String, Map> presetWorkSnapshot() {
+  synchronized(appLock('work')) {
+    Map<String, Map> copy = new LinkedHashMap<String, Map>()
+    presetWorkMap().each { String dni, Map work -> copy[dni] = new LinkedHashMap(work) }
+    return copy
+  }
+}
+
+/** A copy of the preset's work when this token is still the current one, otherwise null. */
+Map presetWorkCurrent(String dni, String token) {
+  if(!dni || !token) { return null }
+  synchronized(appLock('work')) {
+    Map work = presetWorkMap()[dni]
+    return work != null && work.token == token ? new LinkedHashMap(work) : null
+  }
+}
+
+/** Move to a new phase only from one of the given phases; exactly one caller wins a contested step. */
+Boolean claimPresetPhase(String dni, String token, List<String> from, String to, Map extra = [:]) {
+  synchronized(appLock('work')) {
+    Map work = presetWorkMap()[dni]
+    if(work == null || work.token != token || !from.contains(work.phase)) { return false }
+    work.phase = to
+    work.putAll(extra)
+    return true
+  }
+}
+
+/** A preset's name for a log line; its device network ID once the device is gone. */
+String presetLogName(String dni) {
+  ChildDeviceWrapper device = getChildDevice(dni)
+  return device != null ? presetDeviceDisplayName(device) : dni
+}
+
+/** Drop a preset's unfinished work and its pending topology assembly (edit, delete, supersession). */
+void cancelPresetWork(String dni, String reason) {
+  Boolean had = false
+  synchronized(appLock('work')) {
+    had = presetWorkMap().remove(dni) != null
+    cancelPendingGroupAssemblies(dni, [], true)
+  }
+  if(had) { logInfo("Cancelled the activation of preset '${presetLogName(dni)}': ${reason}") }
+}
+
+void failPresetWork(String dni, String token, String name, String reason) {
+  Boolean current = false
+  synchronized(appLock('work')) {
+    Map work = presetWorkMap()[dni]
+    if(work != null && work.token == token) {
+      presetWorkMap().remove(dni)
+      current = true
+      cancelPendingGroupAssemblies(dni, [], true)
+    }
+  }
+  if(!current) { return }
+  // No rollback: steps already sent to the speakers cannot be recalled.
+  logWarn("Preset '${name}' was not completed: ${reason}")
+  scheduleEvaluatePresets()
+}
+
+// ---- Activation --------------------------------------------------------------
+Long presetCatalogWaitMillis(ChildDeviceWrapper coordinator) {
+  try {
+    Object value = coordinator?.getCatalogBrowseClaimTimeoutMillis()
+    if(value instanceof Number) { return ((Number)value).longValue() }
+  } catch(Exception ignored) { }
+  return PRESET_CATALOG_WAIT_DEFAULT_MS
+}
+
+void startPresetActivation(String dni, Long requestedAt, Object epoch = null, Object sequence = null, Long arrival = null) {
+  ChildDeviceWrapper device = getChildDevice(dni)
+  if(device == null) { return }
+  String name = presetDeviceDisplayName(device)
+  Map loaded = loadPresetConfig(device)
+  if(loaded.valid != true) {
+    logWarn("Preset '${name}' was not activated: ${((List<String>)loaded.errors).join(' ')}")
+    return
+  }
+  Map config = (Map)loaded.config
+  List<String> playerIds = presetPlayerIds(config)
+  Long catalogWait = presetCatalogWaitMillis(buildRinconMap()[config.coordinatorId?.toString()])
+  String token = UUID.randomUUID().toString()
+  Long startedAt = requestedAt ?: now()
+  List<String> superseded = []
+  Boolean stale = false
+  synchronized(appLock('work')) {
+    Map<String, Map> works = presetWorkMap()
+    // The reads above ran outside the lock, so another command for this preset may have been applied since: this On
+    // is then the older request and must not replace newer work or run after a newer Off.
+    Map<String, Long> newest = (Map<String, Long>)appMemoryMap(PRESET_ARRIVAL_MEMORY_KEY)
+    stale = !presetCommandIsLatest(dni, epoch, sequence) ||
+        (arrival != null && playerIds.any { String id -> (newest[id] ?: 0L) > arrival })
+    if(!stale) {
+      if(arrival != null) { playerIds.each { String id -> newest[id] = arrival } }
+      new ArrayList<String>(works.keySet()).each { String otherDni ->
+        Map other = works[otherDni]
+        // A newer On supersedes this preset's own earlier work and any overlapping preset's, queued Off included.
+        if(otherDni == dni || !Collections.disjoint((List<String>)other.playerIds, playerIds)) {
+          superseded.add(otherDni)
+          works.remove(otherDni)
+        }
+      }
+      works[dni] = [token: token, dni: dni, startedAt: startedAt, catalogDeadlineAt: startedAt + catalogWait,
+        phase: 'preflight', queuedOff: false, playerIds: playerIds, catalogRequested: false, arrival: arrival]
+      // Inside the lock: this is still the current work, so it cannot cancel a newer activation's grouping.
+      cancelPendingGroupAssemblies(dni, playerIds, true)
+    }
+  }
+  if(stale) {
+    logDebug("Ignoring a superseded On for preset '${name}'")
+    return
+  }
+  superseded.each { String otherDni -> if(otherDni != dni) { logInfo("Preset '${presetLogName(otherDni)}' was superseded by '${name}'") } }
+  logInfo("Activating preset '${name}'")
+  advancePresetActivation([dni: dni, token: token])
+}
+
+/** True when no newer command than this stamp has been applied to the preset (an unstamped command always is). */
+Boolean presetCommandIsLatest(String dni, Object epochRaw, Object sequenceRaw) {
+  Long epoch = sequenceNumber(epochRaw)
+  Long sequence = sequenceNumber(sequenceRaw)
+  if(epoch == null || sequence == null) { return true }
+  synchronized(appLock('sequence')) {
+    Map mark = appMemoryMap(SEQUENCE_APPLIED_MEMORY_KEY)["${dni}:preset".toString()]
+    return mark == null || ((Long)mark.epoch == epoch && (Long)mark.sequence <= sequence)
+  }
+}
+
+/** The reason a preset cannot run now (a missing or unreachable speaker), or null when every speaker is present. */
+String presetPreflightFailure(Map config, Map<String, ChildDeviceWrapper> rinconMap) {
+  List<String> ids = presetPlayerIds(config)
+  List<String> noDevice = ids.findAll { String id -> rinconMap[id] == null }
+  if(noDevice) { return "no Sonos Advanced Player device exists for ${noDevice.collect { String id -> getPlayerNameForRincon(id) }.join(', ')}" }
+  Object stored = atomicState[ZGT_PAYLOAD_STATE_KEY]
+  List<String> absent = absentGroupMembers(ids, config.coordinatorId?.toString(), stored instanceof Map ? (Map)stored : null)
+  if(absent) {
+    return "Sonos does not currently list ${absent.collect { String id -> describeSpeaker(id, rinconMap) }.join(', ')}. " +
+        "Check that each speaker listed is powered on and connected to the network, then turn the preset on again."
+  }
+  return null
+}
+
+String readPresetSourceStatus(ChildDeviceWrapper coordinator, Map config) {
+  try { return coordinator.getPresetSourceStatus(config.sourceType?.toString(), config.sourceId?.toString())?.toString() ?: 'unready' }
+  catch(Exception e) { return 'unready' }
+}
+
+/** First step, and the catalog wait: runs again on every poll and when a catalog snapshot is delivered. */
+void advancePresetActivation(Map data) {
+  String dni = data?.dni?.toString()
+  String token = data?.token?.toString()
+  Map work = presetWorkCurrent(dni, token)
+  if(work == null || !(work.phase in ['preflight', 'catalog'])) { return }
+  ChildDeviceWrapper device = getChildDevice(dni)
+  if(device == null) { cancelPresetWork(dni, 'its device was deleted'); return }
+  Map loaded = loadPresetConfig(device)
+  String name = presetDeviceDisplayName(device)
+  if(loaded.valid != true) { failPresetWork(dni, token, name, ((List<String>)loaded.errors).join(' ')); return }
+  Map config = (Map)loaded.config
+  Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
+  String failure = presetPreflightFailure(config, rinconMap)
+  if(failure) { failPresetWork(dni, token, name, failure); return }
+  ChildDeviceWrapper coordinator = rinconMap[config.coordinatorId.toString()]
+  String sourceStatus = readPresetSourceStatus(coordinator, config)
+  if(sourceStatus == 'missing') {
+    failPresetWork(dni, token, name, "its ${config.sourceType} (${config.sourceId}) no longer exists in Sonos; edit the preset and choose another source")
+    return
+  }
+  if(sourceStatus != 'present') {
+    // A poll and a catalog delivery can run together; the one that saw the catalog unloaded must not rewind the other.
+    if(!claimPresetPhase(dni, token, ['preflight', 'catalog'], 'catalog', [catalogRequested: true])) { return }
+    if(now() >= (work.catalogDeadlineAt as Long)) {
+      failPresetWork(dni, token, name, "the Sonos ${config.sourceType == 'favorite' ? 'favorites' : 'playlists'} were not loaded within ${(((work.catalogDeadlineAt as Long) - (work.startedAt as Long)).intdiv(1000L))} seconds of the request")
+      return
+    }
+    Boolean firstWait = work.catalogRequested != true
+    if(firstWait) {
+      try { coordinator.requestPresetCatalog(config.sourceType.toString()) }
+      catch(Exception e) { logDebug("Could not request the ${config.sourceType} catalog: ${e.message}") }
+    }
+    Long untilDeadline = Math.max(1L, (work.catalogDeadlineAt as Long) - now())
+    runInMillis(Math.min(PRESET_CATALOG_POLL_MS, untilDeadline), 'advancePresetActivation', [overwrite: false, data: [dni: dni, token: token]])
+    return
+  }
+  List<String> volumeIds = presetVolumeIds(config)
+  if(!claimPresetPhase(dni, token, ['preflight', 'catalog'], 'volumes', [volumesPending: volumeIds])) { return }
+  Map match = presetMatchState(config, rinconMap)
+  // A Stop this app just sent may not be reflected in the coordinator's transport attribute yet, so playing is not
+  // trusted for a few seconds after it; the source is reloaded instead.
+  Boolean recentlyStopped = presetRecentlyStopped(coordinator)
+  if(match.topology == true && match.sourceLoaded == true && match.playing == true && !recentlyStopped) {
+    // Already playing this preset: reapply the settings without reloading or interrupting playback.
+    String problem = applyPresetSettings(config, rinconMap)
+    if(problem) { failPresetWork(dni, token, name, problem); return }
+    finishPresetActivation(dni, token)
+    return
+  }
+  // Volumes come before grouping: a speaker left loud would be heard as soon as it joins a group that is playing.
+  if(volumeIds.isEmpty()) { groupPresetSpeakers([dni: dni, token: token]); return }
+  String problem = applyPresetVolumes(config, rinconMap, volumeIds, [presetDni: dni, token: token, attempt: 1])
+  if(problem) { failPresetWork(dni, token, name, problem); return }
+  runInMillis(PRESET_VOLUME_CONFIRM_MS, 'checkPresetVolumes', [overwrite: false, data: [dni: dni, token: token]])
+}
+
+/**
+ * Child entry point: Sonos accepted a preset volume, or error says why not. The last speaker to confirm lets the
+ * activation continue, in its own execution; errors are kept for the warning.
+ */
+void presetVolumeResult(Map result) {
+  String dni = result?.presetDni?.toString()
+  Boolean allConfirmed = false
+  synchronized(appLock('work')) {
+    Map work = dni ? presetWorkMap()[dni] : null
+    if(work == null || work.token != result.token || work.phase != 'volumes') { return }
+    if(result.error) {
+      work.volumeErrors = (Map)(work.volumeErrors ?: [:]) + [("${result.playerId}:${result.attempt}".toString()): result.error.toString()]
+      return
+    }
+    List<String> pending = (List<String>)work.volumesPending
+    work.volumesPending = pending.findAll { String id -> id != result.playerId }
+    allConfirmed = !pending.isEmpty() && ((List)work.volumesPending).isEmpty()
+  }
+  if(allConfirmed) { runInMillis(1, 'groupPresetSpeakers', [overwrite: false, data: [dni: dni, token: result.token]]) }
+}
+
+/** Repeat the volumes not confirmed in time, once; after that the preset ends without starting playback. */
+void checkPresetVolumes(Map data) {
+  String dni = data?.dni?.toString()
+  String token = data?.token?.toString()
+  Map work = presetWorkCurrent(dni, token)
+  List<String> pending = work?.phase == 'volumes' ? (List<String>)work.volumesPending : []
+  if(pending.isEmpty()) { return }
+  ChildDeviceWrapper device = getChildDevice(dni)
+  if(device == null) { cancelPresetWork(dni, 'its device was deleted'); return }
+  Map config = (Map)loadPresetConfig(device).config
+  Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
+  String name = presetDeviceDisplayName(device)
+  if(data.repeated == true) {
+    List<String> confirmed = presetVolumeIds(config).findAll { String id -> !pending.contains(id) }.collect { String id -> getPlayerNameForRincon(id) }
+    failPresetWork(dni, token, name, ("playback was not started, because a speaker that has not confirmed its preset volume could play too loud. " +
+        "${describeUnconfirmedVolumes(work, config, rinconMap, 2)} Confirmed: ${confirmed ? confirmed.join(', ') : 'none'}. " +
+        "The speakers were not regrouped, and volumes already confirmed were kept. Check that each speaker listed is powered on and " +
+        "connected to the network, then turn the preset on again.").toString())
+    return
+  }
+  logWarn("Preset '${name}' is holding playback and sending the volume once more. ${describeUnconfirmedVolumes(work, config, rinconMap, 1)}")
+  String problem = applyPresetVolumes(config, rinconMap, pending, [presetDni: dni, token: token, attempt: 2])
+  if(problem) { failPresetWork(dni, token, name, problem); return }
+  runInMillis(PRESET_VOLUME_CONFIRM_MS, 'checkPresetVolumes', [overwrite: false, data: [dni: dni, token: token, repeated: true]])
+}
+
+/** One sentence per speaker that has not confirmed: the volume wanted, its last known state, and why each attempt failed. */
+String describeUnconfirmedVolumes(Map work, Map config, Map<String, ChildDeviceWrapper> rinconMap, Integer attempts) {
+  Map errors = (Map)(work.volumeErrors ?: [:])
+  return ((List<String>)work.volumesPending).collect { String id ->
+    ChildDeviceWrapper player = rinconMap[id]
+    Object volume = getGroupOperationChildValue(player, 'volume')
+    String reasons = (1..attempts).collect { Integer attempt ->
+      "attempt ${attempt}: ${errors["${id}:${attempt}".toString()] ?: "no answer within ${PRESET_VOLUME_CONFIRM_MS.intdiv(1000L)} seconds"}"
+    }.join('; ')
+    "${describeSpeaker(id, rinconMap)} did not confirm volume ${((Map)config.volumes)[id]}; " +
+        "it last reported volume ${volume != null ? volume : 'unknown'}, ${getGroupOperationChildValue(player, 'mute') ?: 'mute unknown'} (${reasons})."
+  }.join(' ')
+}
+
+/** Every configured volume is confirmed: group the speakers. */
+void groupPresetSpeakers(Map data) {
+  String dni = data?.dni?.toString()
+  String token = data?.token?.toString()
+  if(!claimPresetPhase(dni, token, ['volumes'], 'topology')) { return }
+  Map work = presetWorkCurrent(dni, token)
+  ChildDeviceWrapper device = getChildDevice(dni)
+  if(device == null) { cancelPresetWork(dni, 'its device was deleted'); return }
+  String name = presetDeviceDisplayName(device)
+  String assembly = startPresetAssembly(device, token)
+  if(assembly == 'failed') { failPresetWork(dni, token, name, presetGroupingFailure(device, work)); return }
+  if(assembly == 'satisfied') { presetAfterTopology([dni: dni, token: token]) }
+}
+
+/**
+ * Start the exact-topology assembly for a preset using the same machinery as an explicit group. Returns
+ * 'satisfied' (already exact), 'pending' (finishes through presetAssemblyFinished) or 'failed'.
+ */
+String startPresetAssembly(ChildDeviceWrapper presetDevice, String token) {
+  synchronized(appLock('work')) {
+    String dni = presetDevice.getDeviceNetworkId()
+    // A newer activation may have replaced this one since its phase was claimed; it must not cancel that one's grouping.
+    if(presetWorkMap()[dni]?.token != token) { return 'superseded' }
+    List<String> requiredIds = (List<String>)getDeviceDataExactTarget(presetDevice).requiredPlayerIds
+    cancelPendingGroupAssemblies(dni, requiredIds)
+    Map assembly = [token: UUID.randomUUID().toString(), presetToken: token, mode: GROUPING_MODE_EXPLICIT, startedAt: now(),
+      requiredPlayerIds: requiredIds, absentPlayerIds: [], preservedPlayerIds: [], detachSentAt: [:], detachRequests: 0]
+    Boolean waitingForDetach = advanceGroupAssembly(presetDevice, assembly, false)
+    if(!waitingForDetach && !assembly.finalPlayerIds) {
+      return groupAssemblyConfirmed(presetDevice, GROUPING_MODE_EXPLICIT, requiredIds) ? 'satisfied' : 'failed'
+    }
+    appMemoryMap(PENDING_GROUP_ASSEMBLIES_MEMORY_KEY)[dni] = assembly
+    scheduleGroupAssemblyCheck(dni, assembly)
+    return 'pending'
+  }
+}
+
+/** Why the speakers of a preset are not grouped as configured, and what to check. */
+String presetGroupingFailure(ChildDeviceWrapper presetDevice, Map work) {
+  return ("playback was not started, because its speakers could not be grouped as configured. " +
+      "${describeGroupingFailure(presetDevice, GROUPING_MODE_EXPLICIT, (work?.startedAt ?: 0L) as Long)} " +
+      "Check that each speaker listed is powered on and connected to the network, then turn the preset on again.").toString()
+}
+
+/** The assembly ended (from a new execution): continue when its topology was confirmed, otherwise stop. */
+void presetAssemblyFinished(Map data) {
+  String dni = data?.dni?.toString()
+  String token = data?.token?.toString()
+  Map work = presetWorkCurrent(dni, token)
+  if(work == null) { return }
+  ChildDeviceWrapper device = getChildDevice(dni)
+  if(device == null) { cancelPresetWork(dni, 'its device was deleted'); return }
+  if(data.confirmed != true) {
+    failPresetWork(dni, token, presetDeviceDisplayName(device), data.superseded == true
+        ? 'playback was not started, because a newer grouping command for one of its speakers replaced it'
+        : presetGroupingFailure(device, work))
+    return
+  }
+  presetAfterTopology([dni: dni, token: token])
+}
+
+/** Volumes and topology are confirmed: verify the topology, then load the source with replace and autoplay. */
+void presetAfterTopology(Map data) {
+  String dni = data?.dni?.toString()
+  String token = data?.token?.toString()
+  Map work = presetWorkCurrent(dni, token)
+  if(work == null) { return }
+  ChildDeviceWrapper device = getChildDevice(dni)
+  if(device == null) { cancelPresetWork(dni, 'its device was deleted'); return }
+  String name = presetDeviceDisplayName(device)
+  Map loaded = loadPresetConfig(device)
+  if(loaded.valid != true) { failPresetWork(dni, token, name, ((List<String>)loaded.errors).join(' ')); return }
+  Map config = (Map)loaded.config
+  Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
+  String failure = presetPreflightFailure(config, rinconMap)
+  if(failure) { failPresetWork(dni, token, name, failure); return }
+  Map match = presetMatchState(config, rinconMap)
+  if(match.topology != true) {
+    failPresetWork(dni, token, name, presetGroupingFailure(device, work))
+    return
+  }
+  ChildDeviceWrapper coordinator = rinconMap[config.coordinatorId.toString()]
+  String sourceStatus = readPresetSourceStatus(coordinator, config)
+  if(sourceStatus != 'present') {
+    failPresetWork(dni, token, name, "its ${config.sourceType} is ${sourceStatus == 'missing' ? 'missing from Sonos' : 'not available yet'}")
+    return
+  }
+  if(!claimPresetPhase(dni, token, ['topology'], 'loading')) { return }
+  String repeatMode = config.repeatAll == true ? 'repeat all' : (config.repeatOne == true ? 'repeat one' : 'off')
+  String shuffleMode = config.shuffle == true ? 'on' : 'off'
+  String crossfadeMode = config.crossfade == true ? 'on' : 'off'
+  try {
+    if(config.sourceType == 'favorite') {
+      coordinator.loadFavoriteFull(config.sourceId.toString(), repeatMode, 'replace', shuffleMode, 'true', crossfadeMode)
+    } else {
+      coordinator.loadPlaylistFull(config.sourceId.toString(), repeatMode, 'replace', shuffleMode, 'true', crossfadeMode)
+    }
+  } catch(Exception e) {
+    failPresetWork(dni, token, name, "the ${config.sourceType} could not be started: ${e.message}")
+    return
+  }
+  Long confirmBy = now() + GROUP_ASSEMBLY_DEADLINE_MS
+  if(!claimPresetPhase(dni, token, ['loading'], 'confirming', [confirmBy: confirmBy])) { return }
+  runInMillis(GROUP_ASSEMBLY_DEADLINE_MS, 'presetConfirmDeadline', [overwrite: false, data: [dni: dni, token: token]])
+  scheduleEvaluatePresets()
+}
+
+/** The preset's speakers with a volume. A blank volume leaves that speaker's volume and mute alone; 0 counts. */
+List<String> presetVolumeIds(Map config) {
+  return presetPlayerIds(config).findAll { String id -> config.volumes instanceof Map && ((Map)config.volumes).containsKey(id) }
+}
+
+/**
+ * Send the volumes of the given speakers, each unmuted once its volume is accepted. With confirm, each speaker reports
+ * through presetVolumeResult whether Sonos accepted it. Returns a failure text or null; the first failure stops.
+ */
+String applyPresetVolumes(Map config, Map<String, ChildDeviceWrapper> rinconMap, List<String> ids, Map confirm = null) {
+  Map volumes = (Map)config.volumes
+  for(String id : ids) {
+    ChildDeviceWrapper player = rinconMap[id]
+    if(player == null) { return "speaker ${getPlayerNameForRincon(id)} is no longer available" }
+    try {
+      BigDecimal level = new BigDecimal(volumes[id].toString())
+      // A muted speaker set to 0 stays muted: unmuting at 0 would let the AirPlay unmute fix restore its last volume.
+      // Any other speaker is always unmuted: after a speaker restarts, Hubitat does not see a mute until its event
+      // subscriptions are renewed, so the mute attribute cannot decide this.
+      Boolean unmute = level > 0
+      // Not setLevel: a grouped player's setLevel is staggered, so playback could start at the old volume.
+      player.setPresetLevel(level, unmute, confirm != null ? confirm + [playerId: id] : null)
+    } catch(Exception e) {
+      return "the volume of ${getPlayerNameForRincon(id)} could not be set: ${e.message}"
+    }
+  }
+  return null
+}
+
+/** Reapply the volumes and play modes of a preset that is already playing. Returns a failure text or null. */
+String applyPresetSettings(Map config, Map<String, ChildDeviceWrapper> rinconMap) {
+  String problem = applyPresetVolumes(config, rinconMap, presetVolumeIds(config))
+  if(problem) { return problem }
+  ChildDeviceWrapper coordinator = rinconMap[config.coordinatorId.toString()]
+  try {
+    coordinator.setRepeatMode(config.repeatAll == true ? 'repeat all' : (config.repeatOne == true ? 'repeat one' : 'off'))
+    coordinator.setShuffle(config.shuffle == true ? 'on' : 'off')
+    coordinator.setCrossfade(config.crossfade == true ? 'on' : 'off')
+  } catch(Exception e) {
+    return "the play modes could not be applied: ${e.message}"
+  }
+  return null
+}
+
+/** Playback was not observed in time: discard the work and any queued Off. */
+void presetConfirmDeadline(Map data) {
+  String dni = data?.dni?.toString()
+  String token = data?.token?.toString()
+  Map work = presetWorkCurrent(dni, token)
+  if(work == null || work.phase != 'confirming') { return }
+  ChildDeviceWrapper device = getChildDevice(dni)
+  if(device == null) { cancelPresetWork(dni, 'its device was deleted'); return }
+  failPresetWork(dni, token, presetDeviceDisplayName(device), presetPlaybackFailure(device, work))
+}
+
+/** What was still missing when the time to start playback ran out. */
+String presetPlaybackFailure(ChildDeviceWrapper presetDevice, Map work) {
+  Map config = (Map)loadPresetConfig(presetDevice).config
+  if(config == null) { return 'its stored configuration can no longer be read' }
+  Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
+  Map match = presetMatchState(config, rinconMap)
+  String coordinatorId = config.coordinatorId.toString()
+  String coordinator = describeSpeaker(coordinatorId, rinconMap)
+  List<String> problems = []
+  if(match.topology != true) { problems << describeGroupingFailure(presetDevice, GROUPING_MODE_EXPLICIT, (work?.startedAt ?: 0L) as Long) }
+  if(match.sourceLoaded != true) { problems << "${coordinator} has not reported the preset's ${config.sourceType} (${config.sourceId}) as its source.".toString() }
+  if(match.playing != true) {
+    problems << "${coordinator} reports '${getGroupOperationChildValue(rinconMap[coordinatorId], 'transportStatus') ?: 'unknown'}' instead of playing.".toString()
+  }
+  return ("the ${config.sourceType} was sent to ${coordinator}, but it was not playing as configured within ${GROUP_ASSEMBLY_DEADLINE_MS.intdiv(1000L)} seconds. " +
+      "${problems.join(' ')}").trim().toString()
+}
+
+/** The preset is observed playing (or was already): end the work and run a queued Off, rechecking the match. */
+void finishPresetActivation(String dni, String token) {
+  Boolean queuedOff = false
+  Boolean current = false
+  synchronized(appLock('work')) {
+    Map work = presetWorkMap()[dni]
+    if(work != null && work.token == token) {
+      queuedOff = work.queuedOff == true
+      presetWorkMap().remove(dni)
+      current = true
+    }
+  }
+  if(!current) { return }
+  ChildDeviceWrapper device = getChildDevice(dni)
+  if(device == null) { return }
+  logInfo("Preset '${presetDeviceDisplayName(device)}' is active")
+  scheduleEvaluatePresets()
+  if(queuedOff) { stopPresetIfActive(dni, device) }
+}
+
+// ---- Off ---------------------------------------------------------------------
+/**
+ * Before the speakers are grouped, Off cancels the activation; volumes already sent are kept. From grouping on it is
+ * queued until playback is observed. Without an activation it stops the preset if it is active.
+ */
+void handlePresetOff(String dni, Object epoch = null, Object sequence = null) {
+  ChildDeviceWrapper device = getChildDevice(dni)
+  if(device == null) { return }
+  Boolean queued = false
+  Boolean cancelled = false
+  Boolean stale = false
+  synchronized(appLock('work')) {
+    // A newer command for this preset may have been applied since this Off passed its sequence check; it must
+    // not queue itself onto that command's work.
+    stale = !presetCommandIsLatest(dni, epoch, sequence)
+    Map work = stale ? null : presetWorkMap()[dni]
+    if(work?.phase in PRESET_UNGROUPED_PHASES) { presetWorkMap().remove(dni); cancelled = true }
+    else if(work != null) { work.queuedOff = true; queued = true }
+  }
+  if(stale) { logDebug("Ignoring a superseded Off for preset '${presetDeviceDisplayName(device)}'"); return }
+  if(queued) {
+    logInfo("Preset '${presetDeviceDisplayName(device)}' is still activating; Off is queued until its playback is observed")
+    return
+  }
+  if(cancelled) { logInfo("Preset '${presetDeviceDisplayName(device)}' was turned off before its speakers were grouped; its activation was cancelled") }
+  // Also after a cancelled activation: On may have been repeated while the preset was already playing.
+  stopPresetIfActive(dni, device)
+}
+
+/** Stop the coordinator only when the preset matches exactly right now. */
+void stopPresetIfActive(String dni, ChildDeviceWrapper device) {
+  String name = presetDeviceDisplayName(device)
+  Map loaded = loadPresetConfig(device)
+  Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
+  Map match = loaded.valid == true ? presetMatchState((Map)loaded.config, rinconMap) : [on: false]
+  if(match.on != true) {
+    logInfo("Preset '${name}' is not active; nothing to stop")
+    return
+  }
+  ChildDeviceWrapper coordinator = rinconMap[((Map)loaded.config).coordinatorId.toString()]
+  try {
+    String coordinatorDni = coordinator.getDeviceNetworkId()?.toString()
+    withMemoryMap(PRESET_PLAYBACK_MEMORY_KEY) { Map<String, Map> records -> records["stopped:${coordinatorDni}".toString()] = [at: now()] }
+    coordinator.stop()
+    logInfo("Stopped preset '${name}'")
+  } catch(Exception e) {
+    logWarn("Could not stop preset '${name}': ${e.message}")
+  }
+}
+
+// ---- Live state --------------------------------------------------------------
+/** Exact coordinator, exact members (a lone coordinator is standalone), source loaded and playing. */
+Map presetMatchState(Map config, Map<String, ChildDeviceWrapper> rinconMap) {
+  String coordinatorId = config.coordinatorId?.toString()
+  ChildDeviceWrapper coordinator = coordinatorId ? rinconMap[coordinatorId] : null
+  if(coordinator == null) { return [topology: false, sourceLoaded: false, playing: false, playbackKnown: true, on: false] }
+  List<String> expected = normalizeGroupPlayerIds([coordinatorId] + presetIdList(config.followerIds))
+  Boolean topology = isSonosCoordinator(coordinator) &&
+      normalizeGroupPlayerIds(getGroupOperationChildValue(coordinator, 'groupPlayerIds')) == expected
+  Map record = (Map)withMemoryMap(PRESET_PLAYBACK_MEMORY_KEY) { Map<String, Map> records ->
+    records[coordinator.getDeviceNetworkId()?.toString()] as Map
+  }
+  Boolean playbackKnown = record != null
+  List<String> ids = presetIdList(record?.get(config.sourceType == 'favorite' ? 'presetFavoriteIds' : 'presetPlaylistIds'))
+  Boolean sourceLoaded = ids.contains(config.sourceId?.toString())
+  Boolean playing = getGroupOperationChildValue(coordinator, 'transportStatus')?.toString()?.toLowerCase(Locale.ROOT) == 'playing'
+  return [topology: topology, sourceLoaded: sourceLoaded, playing: playing, playbackKnown: playbackKnown,
+    on: topology && sourceLoaded && playing]
+}
+
+/**
+ * Take the typed favorite/playlist match IDs out of a coordinator's AVT events and keep them in app memory. They are
+ * internal data for the preset switches, so they never reach a child as an attribute or event. Returns the events
+ * that remain to be published.
+ */
+List<Map> capturePresetMatchEvents(String coordinatorDni, List<Map> events) {
+  List<Map> matches = events.findAll { Map event -> PRESET_MATCH_EVENT_NAMES.contains(event?.name?.toString()) }
+  Boolean transportChanged = events.any { Map event -> event?.name?.toString() in ['status', 'transportStatus'] }
+  if(matches.isEmpty()) {
+    if(transportChanged) { scheduleEvaluatePresets() }
+    return events
+  }
+  withMemoryMap(PRESET_PLAYBACK_MEMORY_KEY) { Map<String, Map> records ->
+    Map record = records[coordinatorDni] instanceof Map ? new LinkedHashMap((Map)records[coordinatorDni]) : new LinkedHashMap()
+    matches.each { Map event -> record[event.name.toString()] = presetIdList(event.value) }
+    records[coordinatorDni] = record
+  }
+  scheduleEvaluatePresets()
+  return events.findAll { Map event -> !PRESET_MATCH_EVENT_NAMES.contains(event?.name?.toString()) }
+}
+
+/**
+ * Latest-wins and debounced: the evaluation reads current state, so one pending job covers every trigger. Once an
+ * evaluation has found no presets, playback and topology triggers schedule nothing, so a hub without presets writes no
+ * job per playback change. A save and configure() pass force and always schedule one.
+ */
+void scheduleEvaluatePresets(Boolean force = false) {
+  if(!force && appMemory().get(PRESETS_PRESENT_MEMORY_KEY) == false) { return }
+  runInMillis(PRESET_EVALUATE_DELAY_MS, 'evaluatePresetSwitches', [overwrite: true])
+}
+
+/** A preset was saved: it exists, whatever an evaluation that read the device list earlier concludes. */
+void markPresetsPresent() {
+  synchronized(appLock(PRESETS_PRESENT_MEMORY_KEY)) {
+    ConcurrentHashMap<String, Object> memory = appMemory()
+    Long saves = memory.get(PRESET_SAVES_MEMORY_KEY) instanceof Number ? ((Number)memory.get(PRESET_SAVES_MEMORY_KEY)).longValue() : 0L
+    memory.put(PRESET_SAVES_MEMORY_KEY, saves + 1L)
+    memory.put(PRESETS_PRESENT_MEMORY_KEY, true)
+  }
+}
+
+/** Record whether presets exist, unless a save happened after the device list was read (savesBefore). */
+void recordPresetsPresent(Object savesBefore, Boolean present) {
+  synchronized(appLock(PRESETS_PRESENT_MEMORY_KEY)) {
+    ConcurrentHashMap<String, Object> memory = appMemory()
+    if(memory.get(PRESET_SAVES_MEMORY_KEY) == savesBefore) { memory.put(PRESETS_PRESENT_MEMORY_KEY, present) }
+  }
+}
+
+/** Publish each preset's switch from live state, and complete activations whose playback is now observed. */
+void evaluatePresetSwitches() {
+  Object savesBefore = appMemory().get(PRESET_SAVES_MEMORY_KEY)
+  List<ChildDeviceWrapper> devices = getPresetDevices()
+  recordPresetsPresent(savesBefore, !devices.isEmpty())
+  if(devices.isEmpty()) { return }
+  Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
+  Map<String, Map> works = presetWorkSnapshot()
+  List<Map> confirmed = []
+  devices.each { ChildDeviceWrapper device ->
+    String dni = device.getDeviceNetworkId()?.toString()
+    Map loaded = loadPresetConfig(device)
+    Boolean on = false
+    if(loaded.valid == true) {
+      Map config = (Map)loaded.config
+      Map match = presetMatchState(config, rinconMap)
+      on = match.on == true
+      if(match.playbackKnown != true) { requestPresetPlaybackSnapshot(rinconMap[config.coordinatorId?.toString()]) }
+      Map work = works[dni]
+      if(on && work != null && work.phase == 'confirming') { confirmed << work }
+    }
+    sendChildEventIfChanged(device, 'switch', on ? 'on' : 'off')
+  }
+  confirmed.each { Map work -> finishPresetActivation(work.dni.toString(), work.token.toString()) }
+}
+
+/** True when a preset Stop was sent to this coordinator within the last PRESET_STOP_TRUST_MS. */
+Boolean presetRecentlyStopped(ChildDeviceWrapper coordinator) {
+  String dni = coordinator?.getDeviceNetworkId()?.toString()
+  if(!dni) { return false }
+  return (Boolean)withMemoryMap(PRESET_PLAYBACK_MEMORY_KEY) { Map<String, Map> records ->
+    Map mark = records["stopped:${dni}".toString()]
+    return mark != null && now() - (mark.at as Long) < PRESET_STOP_TRUST_MS
+  }
+}
+
+/** After an app restart the coordinator's last AVT is unknown: ask for it once a minute at most. */
+void requestPresetPlaybackSnapshot(ChildDeviceWrapper coordinator) {
+  String dni = coordinator?.getDeviceNetworkId()?.toString()
+  if(!dni) { return }
+  Boolean due = (Boolean)withMemoryMap(PRESET_PLAYBACK_MEMORY_KEY) { Map<String, Map> records ->
+    Map mark = records["requested:${dni}".toString()]
+    if(mark != null && now() - (mark.at as Long) < 60000L) { return false }
+    records["requested:${dni}".toString()] = [at: now()]
+    return true
+  }
+  if(due) { runInMillis(1, 'requestAvtSnapshotCallback', [overwrite: false, data: [dni: dni]]) }
+}
+
+/** A catalog snapshot was delivered: resume activations waiting for it (each revalidates its own token). */
+void resumePresetCatalogWaiters() {
+  // Only the player that browsed rematches itself, so the other preset coordinators match against the new catalog here.
+  Map<String, ChildDeviceWrapper> rinconMap = buildRinconMap()
+  getPresetDevices().collect { ChildDeviceWrapper device -> ((Map)loadPresetConfig(device).config)?.coordinatorId?.toString() }.unique().each { String id ->
+    try { rinconMap[id]?.rematchLatestUpnpPlaybackSnapshot() }
+    catch(Exception e) { logDebug("Could not rematch ${id} against the new catalog: ${e.message}") }
+  }
+  presetWorkSnapshot().each { String dni, Map work ->
+    if(work.phase == 'catalog') {
+      runInMillis(1, 'advancePresetActivation', [overwrite: false, data: [dni: dni, token: work.token]])
+    }
+  }
+  scheduleEvaluatePresets()
 }

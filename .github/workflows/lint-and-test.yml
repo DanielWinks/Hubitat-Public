@@ -145,6 +145,18 @@ jobs:
                   'Drivers/Component/SonosAdvPlaylist.groovy',
                   'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvPlaylistSpec.groovy',
               ],
+              'dwinks.hubitat.functional.SonosAdvPresetSpec': [
+                  'Drivers/Component/SonosAdvPreset.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvPresetSpec.groovy',
+              ],
+              'dwinks.hubitat.functional.SonosAdvancedPresetsAppSpec': [
+                  'Apps/SonosAdvancedPresetsApp.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvancedPresetsAppSpec.groovy',
+              ],
+              'dwinks.hubitat.functional.SonosAdvancedPresetsParentSpec': [
+                  'Apps/SonosAdvancedApp.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvancedPresetsParentSpec.groovy',
+              ],
               'dwinks.hubitat.functional.SonosAdvancedAppSpec': [
                   'Apps/SonosAdvancedApp.groovy',
                   'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvancedAppSpec.groovy',

@@ -253,6 +253,16 @@ class MockApp {
   void updateSetting(String name, Object value) { updatedSettings[name] = value }
   void removeSetting(String name) { updatedSettings.remove(name) }
   void sendEvent(Map event) { events << event }
+  /** Records the properties of each created child device, like HubitatScriptHarness.addChildDevice. */
+  List<Map> addedChildProperties = []
+  MockDevice addChildDevice(String namespace, String typeName, String dni, Map props = [:]) {
+    addedChildProperties << new LinkedHashMap(props)
+    MockDevice device = new MockDevice(deviceNetworkId: dni, displayName: props.label ?: typeName, label: props.label ?: typeName,
+        name: props.name ?: typeName)
+    device.deviceNetworkId = dni
+    children << device
+    return device
+  }
   MockInstalledApp addChildApp(String namespace, String name, String childLabel, Map properties = [:]) {
     MockInstalledApp existing = childApps.find { MockInstalledApp child -> child.name == name }
     if(existing) { return existing }

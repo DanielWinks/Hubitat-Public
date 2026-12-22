@@ -1492,7 +1492,9 @@ class SonosAdvancedAppSpec extends Specification {
 
     when:
     appScript.processGroupCommandRequest([request: request('refresh')])
-    appScript.drainGroupStateUpdates()
+    appScript.scheduled.findAll { List job -> job[1] == 'republishGroupPlaybackCallback' }.each { List job ->
+      appScript.republishGroupPlaybackCallback((Map)job[2].data)
+    }
 
     then:
     group.emittedAttributes().status == 'playing'
@@ -4909,7 +4911,7 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.settings.groupAnnouncementMode = 'automatic'
     coordinator.currentValues.status = 'playing'
     coordinator.currentValues.transportStatus = 'playing'
-    coordinator.currentValues.audioSource = 'x-sonos-http:active-track'
+    coordinator.currentValues.transportURI = 'x-sonos-http:active-track'
     follower.currentValues.groupId = 'OTHER-GROUP'
     follower.currentValues.groupCoordinatorId = 'RINCON_FOLLOW'
     follower.currentValues.groupPlayerIds = 'RINCON_FOLLOW'
@@ -4927,6 +4929,527 @@ class SonosAdvancedAppSpec extends Specification {
     ![coordinator, follower, extra].any { SonosAppPlayerDouble player ->
       player.commands.any { it.name in ['playerCreateGroup', 'playerModifyGroupMembers', 'playerGetGroupsFull'] }
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Internal playback source: group announcement policy follows the source the coordinator classified (AVT memory),
+  // never what the published audioSource attribute shows.
+  // ---------------------------------------------------------------------------
+
+  void reportClassifiedSource(String uri, Long sequence = 1L) {
+    appScript.putAvtEvents(coordinator.deviceNetworkId, [[name: 'playbackSourceUri', value: uri]], 1L, sequence)
+  }
+
+  def "automatic group policy follows the classified #kind source when the audioSource attribute disagrees"() {
+    given:
+    makeAnnouncementRosterExact()
+    coordinator.currentValues.status = status
+    coordinator.currentValues.transportStatus = status == 'playing' ? 'playing' : 'stopped'
+    coordinator.currentValues.audioSourceSignalStatus = signal
+    coordinator.currentValues.audioSource = conflictingAttribute
+    coordinator.currentValues.transportURI = conflictingAttribute
+    reportClassifiedSource(classified)
+
+    when:
+    Map delivery = appScript.resolveGroupAnnouncementDelivery('automatic', [coordinator, follower], coordinator)
+
+    then:
+    delivery.exactTopology == true
+    delivery.currentAudioSource == classified
+    delivery.playing == playing
+    delivery.policyWantsClip == wantsClip
+
+    where:
+    kind               | classified                            | signal      | status    | conflictingAttribute                  || playing | wantsClip
+    'AirPlay'          | 'x-sonos-vli:RINCON_COORD:1,airplay:x' | 'not-ht'    | 'paused'  | 'x-rincon-queue:RINCON_COORD#0'       || false   | true
+    'queue'            | 'x-rincon-queue:RINCON_COORD#0'       | 'not-ht'    | 'paused'  | 'x-sonos-vli:RINCON_COORD:1,airplay:x' || false   | false
+    'HDMI with signal' | 'x-sonos-htastream:RINCON_COORD:spdif' | 'signal'    | 'stopped' | 'x-rincon-queue:RINCON_COORD#0'       || true    | true
+    'HDMI no signal'   | 'x-sonos-htastream:RINCON_COORD:spdif' | 'no-signal' | 'playing' | 'x-rincon-queue:RINCON_COORD#0'       || false   | false
+    'queue, HDMI attr' | 'x-rincon-queue:RINCON_COORD#0'       | 'no-signal' | 'playing' | 'x-sonos-htastream:RINCON_COORD:spdif' || true    | true
+  }
+
+  def "the coordinator's own previous announcement stream is recognized from the classified source"() {
+    given:
+    makeAnnouncementRosterExact()
+    coordinator.currentValues.status = 'playing'
+    coordinator.currentValues.transportStatus = 'playing'
+    Map queue = [ownStreamUri: 'http://example.test/first.mp3', pending: []]
+
+    when: 'the classified source is the previous announcement but the attribute shows a track URI'
+    coordinator.currentValues.transportURI = 'https://music.example.test/track.mp3'
+    reportClassifiedSource('http://example.test/first.mp3', 1L)
+    Map delivery = appScript.resolveGroupAnnouncementDelivery('automatic', [coordinator, follower], coordinator, queue)
+
+    then: 'the coordinator is treated as idle, so the next announcement stays on the coordinator stream'
+    !delivery.playing
+    !delivery.policyWantsClip
+
+    when: 'an external source replaced it while the attribute still shows the announcement'
+    coordinator.currentValues.transportURI = 'http://example.test/first.mp3'
+    reportClassifiedSource('https://music.example.test/external.mp3', 2L)
+    delivery = appScript.resolveGroupAnnouncementDelivery('automatic', [coordinator, follower], coordinator, queue)
+
+    then:
+    delivery.playing
+    delivery.policyWantsClip
+  }
+
+  def "before a classified source arrives, group policy falls back to the persisted transportURI attribute"() {
+    given:
+    makeAnnouncementRosterExact()
+    coordinator.currentValues.status = 'paused'
+    coordinator.currentValues.transportStatus = 'stopped'
+    coordinator.currentValues.transportURI = 'x-sonos-vli:RINCON_COORD:1,airplay:x'
+
+    expect:
+    appScript.getStoredAvtEvents(coordinator.deviceNetworkId).isEmpty()
+    appScript.getPlayerPlaybackSourceUri(coordinator) == 'x-sonos-vli:RINCON_COORD:1,airplay:x'
+    appScript.resolveGroupAnnouncementDelivery('automatic', [coordinator, follower], coordinator).policyWantsClip
+  }
+
+  def "the classified source is kept in AVT memory and ordered, and nothing is scheduled for it alone"() {
+    when:
+    reportClassifiedSource('x-rincon-queue:RINCON_COORD#0', 5L)
+    reportClassifiedSource('x-sonos-vli:RINCON_COORD:1,airplay:stale', 4L)
+
+    then:
+    appScript.getPlayerPlaybackSourceUri(coordinator) == 'x-rincon-queue:RINCON_COORD#0'
+    !appScript.scheduled.any { List job -> job[1] == 'applyAvtCallback' }
+    appScript.childEvents.isEmpty()
+  }
+
+  def "the classified source is never published to players, followers or group devices"() {
+    given:
+    seedAvtRegistry()
+    group.currentValues.switch = 'on'
+
+    when: 'it arrives with ordinary AVT events, live or replayed'
+    appScript.applyAvtEvents('DNI-RINCON_COORD', [[name: 'playbackSourceUri', value: 'x-rincon-queue:RINCON_COORD#0'],
+      [name: 'trackDescription', value: 'Song by Artist']])
+    appScript.applyAvtEvents('DNI-RINCON_COORD', [[name: 'playbackSourceUri', value: 'x-rincon-queue:RINCON_COORD#0']],
+      [follower.deviceNetworkId])
+
+    then:
+    !appScript.childEvents.any { Map event -> event.name == 'playbackSourceUri' }
+    appScript.childEvents.any { Map event -> event.name == 'trackDescription' }
+  }
+
+  def "source attributes reach the coordinator, its followers and an active group device"() {
+    given:
+    seedAvtRegistry()
+    group.currentValues.switch = 'on'
+    Closure attrs = { String dni -> childEventsFor(dni).collectEntries { Map event -> [(event.name): event.value] } }
+    Map expected = [audioSource: 'aac://jazz/live', transportURI: 'x-sonosapi-stream:s1', currentStationName: 'JAZZ.FM91']
+
+    when:
+    appScript.applyAvtEvents('DNI-RINCON_COORD', expected.collect { String name, Object value -> [name: name, value: value] } +
+      [[name: 'playbackSourceUri', value: 'x-sonosapi-stream:s1']])
+
+    then:
+    ['DNI-RINCON_COORD', 'DNI-RINCON_FOLLOW', 'GROUP-DNI'].every { String dni ->
+      attrs(dni).subMap(expected.keySet()) == expected && !attrs(dni).containsKey('playbackSourceUri')
+    }
+  }
+
+  def "group devices treat the source attributes as coordinator playback"() {
+    expect:
+    appScript.GROUP_PLAYBACK_ATTRIBUTES.containsAll(['audioSource', 'transportURI', 'currentStationName'])
+    appScript.SOAP_EVENT_OWNED_ATTRIBUTES.containsAll(['audioSource', 'transportURI', 'currentStationName'])
+    appScript.GROUP_PLAYBACK_RESET_ATTRIBUTES.subMap(['audioSource', 'transportURI', 'currentStationName']) ==
+      [audioSource: 'n/a', transportURI: 'n/a', currentStationName: 'n/a']
+  }
+
+  def "group reconstruction copies the coordinator's source attributes"() {
+    given:
+    coordinator.currentValues.putAll([audioSource: 'aac://jazz/live', transportURI: 'x-sonosapi-stream:s1',
+      currentStationName: 'JAZZ.FM91'])
+
+    when:
+    Map attributes = appScript.buildGroupPlaybackAttributes(group, coordinator)
+
+    then:
+    attributes.audioSource == 'aac://jazz/live'
+    attributes.transportURI == 'x-sonosapi-stream:s1'
+    attributes.currentStationName == 'JAZZ.FM91'
+  }
+
+  def "revision 7 asks each player once to seed transportURI on a hub that already applied revision 6"() {
+    given:
+    appScript.state.codeRevisionApplied = 6
+
+    when:
+    appScript.runCodeRevisionMigration()
+
+    then:
+    [coordinator, follower, extra].every { SonosAppPlayerDouble player -> player.codeRevisionMigrations == 1 }
+    group.codeRevisionMigrations == 0
+    appScript.state.codeRevisionApplied == 7
+  }
+
+  // ---------------------------------------------------------------------------
+  // trackData: formatted from the coordinator's trackDataFields with each destination's preferences.
+  // ---------------------------------------------------------------------------
+
+  Map<String, Object> sampleTrackDataFields() {
+    Map<String, Object> fields = new LinkedHashMap<String, Object>()
+    fields.audioSource = 'Radio'
+    fields.station = 'JAZZ.FM91'
+    fields.name = 'Take Five'
+    fields.artist = 'Dave Brubeck Quartet'
+    fields.album = 'Time Out'
+    fields.albumArtUrl = 'http://192.0.2.10:1400/getaa?s=1'
+    fields.trackNumber = '1'
+    fields.status = 'playing'
+    fields.uri = 'x-sonosapi-stream:s1'
+    fields.trackUri = 'aac://jazz/live'
+    fields.transportUri = 'x-sonosapi-stream:s1'
+    fields.enqueuedUri = 'x-sonosapi-stream:s1'
+    fields.metaData = '<DIDL-Lite>station</DIDL-Lite>'
+    fields.trackMetaData = '<DIDL-Lite>track</DIDL-Lite>'
+    return fields
+  }
+
+  List<Object> trackDataFor(String dni) {
+    childEventsFor(dni).findAll { Map event -> event.name == 'trackData' }*.value
+  }
+
+  def "trackData JSON keeps the 0.11.7 field order and includes the raw DIDL only on request"() {
+    when:
+    Map withMeta = new groovy.json.JsonSlurper().parseText(appScript.formatTrackDataJson(sampleTrackDataFields(), true)) as Map
+    Map withoutMeta = new groovy.json.JsonSlurper().parseText(appScript.formatTrackDataJson(sampleTrackDataFields(), false)) as Map
+
+    then:
+    withMeta.keySet() as List == ['audioSource', 'station', 'name', 'artist', 'album', 'albumArtUrl', 'trackNumber', 'status',
+      'uri', 'trackUri', 'transportUri', 'enqueuedUri', 'metaData', 'trackMetaData']
+    withMeta.trackMetaData == '<DIDL-Lite>track</DIDL-Lite>'
+    withoutMeta.keySet() as List == (withMeta.keySet() as List) - ['metaData', 'trackMetaData']
+    withoutMeta.station == 'JAZZ.FM91'
+    appScript.formatTrackDataJson([:], true) == '{}'
+    appScript.formatTrackDataJson(null, false) == '{}'
+  }
+
+  def "each player gets trackData with its own preferences and the fields are never published as is"() {
+    given:
+    seedAvtRegistry()
+    appScript.atomicState['playerPreferencesByDni'] = [
+      'DNI-RINCON_COORD': [disableTrackDataEvents: false, includeTrackDataMetaData: true],
+      'DNI-RINCON_FOLLOW': [disableTrackDataEvents: false, includeTrackDataMetaData: false]
+    ]
+
+    when:
+    appScript.applyAvtEvents('DNI-RINCON_COORD', [[name: 'trackDataFields', value: sampleTrackDataFields()]])
+    Map coordinatorJson = new groovy.json.JsonSlurper().parseText(trackDataFor('DNI-RINCON_COORD').last().toString()) as Map
+    Map followerJson = new groovy.json.JsonSlurper().parseText(trackDataFor('DNI-RINCON_FOLLOW').last().toString()) as Map
+
+    then:
+    coordinatorJson.metaData == '<DIDL-Lite>station</DIDL-Lite>'
+    !followerJson.containsKey('metaData')
+    followerJson.name == 'Take Five'
+    !appScript.childEvents.any { Map event -> event.name == 'trackDataFields' }
+  }
+
+  def "a player that disables trackData receives none, which is the default"() {
+    given:
+    seedAvtRegistry()
+    appScript.atomicState['playerPreferencesByDni'] = [
+      'DNI-RINCON_COORD': [disableTrackDataEvents: true],
+      'DNI-RINCON_FOLLOW': [:]
+    ]
+
+    when:
+    appScript.applyAvtEvents('DNI-RINCON_COORD', [[name: 'trackDataFields', value: sampleTrackDataFields()],
+      [name: 'currentTrackName', value: 'Take Five']])
+
+    then:
+    trackDataFor('DNI-RINCON_COORD').isEmpty()
+    trackDataFor('DNI-RINCON_FOLLOW').isEmpty()
+    childEventsFor('DNI-RINCON_FOLLOW').any { Map event -> event.name == 'currentTrackName' }
+  }
+
+  def "an active group device formats trackData with its coordinator's preferences; an inactive one gets none"() {
+    given:
+    seedAvtRegistry()
+    group.currentValues.switch = groupSwitch
+    appScript.atomicState['playerPreferencesByDni'] = [
+      'DNI-RINCON_COORD': [disableTrackDataEvents: false, includeTrackDataMetaData: false],
+      'DNI-RINCON_FOLLOW': [disableTrackDataEvents: true]
+    ]
+
+    when:
+    appScript.applyAvtEvents('DNI-RINCON_COORD', [[name: 'trackDataFields', value: sampleTrackDataFields()]])
+
+    then:
+    trackDataFor('GROUP-DNI').size() == expectedCount
+    trackDataFor('GROUP-DNI').every { Object json -> !json.toString().contains('metaData') && json.toString().contains('JAZZ.FM91') }
+
+    where:
+    groupSwitch || expectedCount
+    'on'        || 1
+    'off'       || 0
+  }
+
+  def "the playerPreferencesUpdated republish formats stored trackData fields again"() {
+    given:
+    seedAvtRegistry()
+    appScript.atomicState['playerPreferencesByDni'] = ['DNI-RINCON_COORD': [disableTrackDataEvents: true]]
+    appScript.putAvtEvents('DNI-RINCON_COORD', [[name: 'trackDataFields', value: sampleTrackDataFields()]], 1L, 1L)
+    appScript.applyAvtEvents('DNI-RINCON_COORD', appScript.getStoredAvtEvents('DNI-RINCON_COORD'))
+    assert trackDataFor('DNI-RINCON_COORD').isEmpty()
+
+    when: 'the user enables trackData and the driver asks for the current states'
+    appScript.atomicState['playerPreferencesByDni'] = ['DNI-RINCON_COORD': [disableTrackDataEvents: false]]
+    appScript.republishCurrentlyPlayingStates([playerDni: 'DNI-RINCON_COORD'])
+
+    then:
+    trackDataFor('DNI-RINCON_COORD').size() == 1
+    trackDataFor('DNI-RINCON_COORD')[0].toString().contains('Take Five')
+  }
+
+  def "turning trackData off on a coordinator clears it on its group devices from a callback"() {
+    given:
+    appScript.state.groupDeviceCoordinatorsByDni = [(group.deviceNetworkId): coordinator.getDataValue('id')]
+    appScript.playerPreferencesUpdated([deviceDni: coordinator.deviceNetworkId, preferences: [disableTrackDataEvents: false]])
+    appScript.scheduled.clear()
+    appScript.childEvents.clear()
+
+    when:
+    appScript.playerPreferencesUpdated([deviceDni: coordinator.deviceNetworkId, preferences: [disableTrackDataEvents: true]])
+
+    then: 'the entry point only schedules the clear'
+    appScript.scheduled*.getAt(1) == ['clearDisabledTrackDataCallback']
+    appScript.childEvents.isEmpty()
+
+    when:
+    appScript.clearDisabledTrackDataCallback(appScript.scheduled[0][2].data)
+
+    then: 'the player and its group device are cleared under the publish lock'
+    childEventsFor(group.deviceNetworkId).collect { Map event -> [event.name, event.value] } == [['trackData', '{}']]
+    childEventsFor(coordinator.deviceNetworkId).collect { Map event -> [event.name, event.value] } == [['trackData', '{}']]
+  }
+
+  def "trackData saves that do not turn it off schedule no group clear"() {
+    given:
+    appScript.state.groupDeviceCoordinatorsByDni = [(group.deviceNetworkId): coordinator.getDataValue('id')]
+    if(before != null) {
+      appScript.playerPreferencesUpdated([deviceDni: coordinator.deviceNetworkId, preferences: [disableTrackDataEvents: before]])
+    }
+    appScript.scheduled.clear()
+
+    when:
+    appScript.playerPreferencesUpdated([deviceDni: coordinator.deviceNetworkId, preferences: [disableTrackDataEvents: after]])
+
+    then:
+    !appScript.scheduled.any { List job -> job[1] == 'clearDisabledTrackDataCallback' }
+
+    where:
+    before | after
+    null   | true
+    true   | true
+    true   | false
+    false  | false
+  }
+
+  def "the group clear is skipped when trackData was turned back on before it ran"() {
+    given:
+    appScript.state.groupDeviceCoordinatorsByDni = [(group.deviceNetworkId): coordinator.getDataValue('id')]
+    appScript.playerPreferencesUpdated([deviceDni: coordinator.deviceNetworkId, preferences: [disableTrackDataEvents: false]])
+    appScript.childEvents.clear()
+
+    when:
+    appScript.clearDisabledTrackDataCallback([dni: coordinator.deviceNetworkId])
+
+    then:
+    childEventsFor(group.deviceNetworkId).isEmpty()
+  }
+
+  def "a group refresh just before trackData is turned off cannot restore the cleared trackData"() {
+    given:
+    appScript.state.groupDeviceCoordinatorsByDni = [(group.deviceNetworkId): coordinator.getDataValue('id')]
+    appScript.playerPreferencesUpdated([deviceDni: coordinator.deviceNetworkId, preferences: [disableTrackDataEvents: false]])
+    coordinator.currentValues.trackData = '{"name":"Take Five"}'
+    group.currentValues.switch = 'on'
+
+    when: 'a refresh runs, then trackData is turned off and cleared before the group drain'
+    appScript.refreshGroupDeviceState(group, coordinator, [coordinator, follower], [:])
+    Map republish = (Map)appScript.scheduled.find { List job -> job[1] == 'republishGroupPlaybackCallback' }[2].data
+    if(republishFirst) { appScript.republishGroupPlaybackCallback(republish) }
+    appScript.playerPreferencesUpdated([deviceDni: coordinator.deviceNetworkId, preferences: [disableTrackDataEvents: true]])
+    appScript.clearDisabledTrackDataCallback([dni: coordinator.deviceNetworkId])
+    if(!republishFirst) { appScript.republishGroupPlaybackCallback(republish) }
+    appScript.drainGroupStateUpdates()
+
+    then: 'the last trackData the group device receives is the clear'
+    childEventsFor(group.deviceNetworkId).findAll { Map event -> event.name == 'trackData' }*.value == expected
+
+    where:
+    republishFirst || expected
+    true           || ['{"name":"Take Five"}', '{}']
+    false          || ['{}']
+  }
+
+  List<Map> avtJobData() {
+    appScript.scheduled.findAll { List job -> job[1] == 'applyAvtCallback' }.collect { List job -> (Map)job[2].data }
+  }
+
+  def "scheduled AVT jobs never carry the trackData fields or the classified source"() {
+    given:
+    seedAvtRegistry()
+    appScript.atomicState['playerPreferencesByDni'] = ['DNI-RINCON_COORD': [disableTrackDataEvents: trackDataDisabled]]
+    appScript.scheduled.clear()
+
+    when:
+    appScript.putAvtEvents('DNI-RINCON_COORD', [[name: 'trackDataFields', value: sampleTrackDataFields()],
+      [name: 'playbackSourceUri', value: 'x-sonosapi-stream:s1'], [name: 'audioSource', value: 'aac://jazz/live']], 1L, 1L)
+
+    then:
+    avtJobData().size() == 1
+    avtJobData()[0].events == [[name: 'audioSource', value: 'aac://jazz/live']]
+    !groovy.json.JsonOutput.toJson(avtJobData()[0]).contains('DIDL')
+    (avtJobData()[0].trackDataSequence != null) == !trackDataDisabled
+    appScript.getStoredAvtEvents('DNI-RINCON_COORD')*.name.containsAll(['trackDataFields', 'playbackSourceUri', 'audioSource'])
+
+    where:
+    trackDataDisabled << [true, false]
+  }
+
+  def "a trackData-only change schedules nothing while every player has trackData disabled"() {
+    given:
+    seedAvtRegistry()
+    appScript.atomicState['playerPreferencesByDni'] = ['DNI-RINCON_COORD': [disableTrackDataEvents: true],
+      'DNI-RINCON_FOLLOW': [:]]
+    appScript.scheduled.clear()
+
+    when:
+    appScript.putAvtEvents('DNI-RINCON_COORD', [[name: 'trackDataFields', value: sampleTrackDataFields()]], 1L, 1L)
+
+    then:
+    appScript.scheduled.isEmpty()
+    appScript.getStoredAvtEvents('DNI-RINCON_COORD').find { Map event -> event.name == 'trackDataFields' }.value.name == 'Take Five'
+  }
+
+  def "a follower with trackData enabled gets it from memory even when its coordinator has it disabled"() {
+    given:
+    seedAvtRegistry()
+    appScript.atomicState['playerPreferencesByDni'] = ['DNI-RINCON_COORD': [disableTrackDataEvents: true],
+      'DNI-RINCON_FOLLOW': [disableTrackDataEvents: false]]
+    appScript.scheduled.clear()
+
+    when:
+    appScript.putAvtEvents('DNI-RINCON_COORD', [[name: 'trackDataFields', value: sampleTrackDataFields()]], 1L, 1L)
+    Map job = avtJobData()[0]
+    appScript.applyAvtCallback(job)
+
+    then:
+    job.events == []
+    job.trackDataSequence != null
+    trackDataFor('DNI-RINCON_FOLLOW').size() == 1
+    trackDataFor('DNI-RINCON_FOLLOW')[0].toString().contains('Take Five')
+    trackDataFor('DNI-RINCON_COORD').isEmpty()
+  }
+
+  def "one AVT payload with derived values makes one job, and each event is gated by its own sequence"() {
+    given:
+    seedAvtRegistry()
+    appScript.scheduled.clear()
+
+    when: 'a notification at sequence 5 carries values derived at sequence 7'
+    appScript.putAvtEvents('DNI-RINCON_COORD', [[name: 'status', value: 'playing'],
+      [name: 'audioSource', value: 'aac://newer', sequence: 7L]], 1L, 5L)
+
+    and: 'a notification at 6 arrives later, with values derived at 6'
+    appScript.putAvtEvents('DNI-RINCON_COORD', [[name: 'status', value: 'paused'],
+      [name: 'audioSource', value: 'aac://older', sequence: 6L]], 1L, 6L)
+
+    then: 'one job per payload; the older derived value is not accepted, the newer status is'
+    avtJobData().size() == 2
+    avtJobData()[0].events*.name == ['status', 'audioSource']
+    avtJobData()[1].events*.name == ['status']
+    appScript.getStoredAvtEvents('DNI-RINCON_COORD').collectEntries { Map event -> [(event.name): event.value] } ==
+      [status: 'paused', audioSource: 'aac://newer']
+    !appScript.getStoredAvtEvents('DNI-RINCON_COORD').any { Map event -> event.containsKey('sequence') }
+
+    when: 'the callbacks run newest first'
+    appScript.applyAvtCallback(avtJobData()[1])
+    appScript.applyAvtCallback(avtJobData()[0])
+
+    then: 'the stale status from sequence 5 is skipped; the derived value from 7 is applied'
+    childEventsFor('DNI-RINCON_COORD').collect { Map event -> [event.name, event.value] } ==
+      [['status', 'paused'], ['audioSource', 'aac://newer']]
+  }
+
+  def "before transportURI is published, group policy reads the transport URI the previous version kept in audioSource"() {
+    given:
+    coordinator.currentValues.remove('transportURI')
+    coordinator.currentValues.audioSource = 'x-sonos-vli:RINCON_COORD:1,airplay:x'
+
+    expect:
+    appScript.getPersistedPlayerPlaybackSourceUri(coordinator) == 'x-sonos-vli:RINCON_COORD:1,airplay:x'
+  }
+
+  def "an older trackData report that arrives late never replaces a newer one"() {
+    given:
+    seedAvtRegistry()
+    appScript.atomicState['playerPreferencesByDni'] = ['DNI-RINCON_COORD': [disableTrackDataEvents: false]]
+    Map newer = sampleTrackDataFields() + [name: 'Newer track']
+    Map older = sampleTrackDataFields() + [name: 'Older track']
+
+    when: 'the newer report is accepted first, then the older one arrives'
+    appScript.putAvtEvents('DNI-RINCON_COORD', [[name: 'trackDataFields', value: newer],
+      [name: 'audioSource', value: 'aac://newer']], 1L, 5L)
+    appScript.putAvtEvents('DNI-RINCON_COORD', [[name: 'trackDataFields', value: older],
+      [name: 'audioSource', value: 'aac://older']], 1L, 4L)
+    runScheduledCallbacks()
+
+    then:
+    appScript.getStoredAvtEvents('DNI-RINCON_COORD').find { Map event -> event.name == 'trackDataFields' }.value.name == 'Newer track'
+    trackDataFor('DNI-RINCON_COORD').every { Object json -> json.toString().contains('Newer track') }
+    childEventsFor('DNI-RINCON_COORD').findAll { Map event -> event.name == 'audioSource' }*.value == ['aac://newer']
+  }
+
+  def "callbacks applied out of order leave the newest trackData published"() {
+    given:
+    seedAvtRegistry()
+    appScript.atomicState['playerPreferencesByDni'] = ['DNI-RINCON_COORD': [disableTrackDataEvents: false]]
+    appScript.putAvtEvents('DNI-RINCON_COORD', [[name: 'trackDataFields', value: sampleTrackDataFields() + [name: 'First']]], 1L, 1L)
+    appScript.putAvtEvents('DNI-RINCON_COORD', [[name: 'trackDataFields', value: sampleTrackDataFields() + [name: 'Second']]], 1L, 2L)
+    List<Map> callbacks = appScript.scheduled.findAll { List job -> job[1] == 'applyAvtCallback' }.collect { List job -> job[2].data }
+
+    when: 'the second callback runs before the first'
+    appScript.applyAvtCallback(callbacks[1])
+    appScript.applyAvtCallback(callbacks[0])
+
+    then:
+    trackDataFor('DNI-RINCON_COORD').size() == 1
+    trackDataFor('DNI-RINCON_COORD')[0].toString().contains('"name":"Second"')
+  }
+
+  def "a joining follower's replay carries the source attributes and trackData with its own preferences"() {
+    given:
+    seedAvtRegistry()
+    appScript.atomicState['playerPreferencesByDni'] = [
+      'DNI-RINCON_COORD': [disableTrackDataEvents: true],
+      'DNI-RINCON_EXTRA': [disableTrackDataEvents: false, includeTrackDataMetaData: false]
+    ]
+    appScript.putAvtEvents('DNI-RINCON_COORD', [[name: 'audioSource', value: 'aac://jazz/live'],
+      [name: 'transportURI', value: 'x-sonosapi-stream:s1'], [name: 'currentStationName', value: 'JAZZ.FM91'],
+      [name: 'playbackSourceUri', value: 'x-sonosapi-stream:s1'],
+      [name: 'trackDataFields', value: sampleTrackDataFields()]], 1L, 1L)
+    appScript.scheduled.clear()
+    appScript.childEvents.clear()
+
+    when:
+    appScript.requestCoordinatorEvents('RINCON_COORD', 'DNI-RINCON_EXTRA')
+    appScript.applyAvtCallback(appScript.scheduled[0][2].data)
+    Map<String, Object> replayed = childEventsFor('DNI-RINCON_EXTRA').collectEntries { Map event -> [(event.name): event.value] }
+
+    then:
+    replayed.subMap(['audioSource', 'transportURI', 'currentStationName']) ==
+      [audioSource: 'aac://jazz/live', transportURI: 'x-sonosapi-stream:s1', currentStationName: 'JAZZ.FM91']
+    replayed.trackData.toString().contains('"station":"JAZZ.FM91"')
+    !replayed.trackData.toString().contains('metaData')
+    !replayed.containsKey('playbackSourceUri')
+    !replayed.containsKey('trackDataFields')
+    childEventsFor('DNI-RINCON_COORD').isEmpty()
   }
 
   def "always standard stream does not automatically change group membership"() {
@@ -4965,7 +5488,7 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.processGroupCommandRequest([request: firstRequest])
     coordinator.currentValues.status = 'playing'
     coordinator.currentValues.transportStatus = 'playing'
-    coordinator.currentValues.audioSource = 'http://example.test/first.mp3'
+    coordinator.currentValues.transportURI = 'http://example.test/first.mp3'
     Map queue = appScript.appMemoryMap('groupAnnouncementQueues')['GROUP-DNI'] as Map
     queue.pending = [[correlationId: 'second-announcement', command: 'playAudioClip',
       uri: 'http://example.test/second.mp3', volume: '15', duration: 42,
@@ -5318,7 +5841,7 @@ class SonosAdvancedAppSpec extends Specification {
     makeAnnouncementRosterExact()
     coordinator.currentValues.status = 'playing'
     coordinator.currentValues.transportStatus = 'playing'
-    coordinator.currentValues.audioSource = 'https://music.example.test/external.mp3'
+    coordinator.currentValues.transportURI = 'https://music.example.test/external.mp3'
     appScript.appMemory()['groupAnnouncementQueues'] = ['GROUP-DNI': [ownStreamUri: 'http://example.test/first.mp3', pending: [[
       correlationId: 'external-source-announcement', command: 'playAudioClip',
       uri: 'http://example.test/next.mp3', volume: '15', duration: 42,
@@ -5339,7 +5862,7 @@ class SonosAdvancedAppSpec extends Specification {
     makeAnnouncementRosterExact()
     coordinator.currentValues.status = 'playing'
     coordinator.currentValues.transportStatus = 'playing'
-    coordinator.currentValues.audioSource = 'http://example.test/first.mp3'
+    coordinator.currentValues.transportURI = 'http://example.test/first.mp3'
     appScript.appMemory()['groupAnnouncementQueues'] = ['GROUP-DNI': [ownStreamUri: 'http://example.test/first.mp3',
       active: [correlationId: 'first', mode: 'COORDINATOR_STREAM', coordinatorId: 'RINCON_COORD',
         playerIds: ['RINCON_COORD', 'RINCON_FOLLOW']], pending: [[
@@ -6214,7 +6737,7 @@ class SonosAdvancedAppSpec extends Specification {
 
     then:
     page.title == 'Sonos Advanced Controller'
-    appScript.app.childApps.size() == 3
+    appScript.app.childApps.size() == 4
     appScript.pageHrefs.any { List args ->
       args[0] instanceof Map && args[0].url == '/installedapp/configure/134/discoveryPage'
     }
@@ -6235,7 +6758,7 @@ class SonosAdvancedAppSpec extends Specification {
     then:
     page.title == 'Sonos Advanced Controller'
     reopenedPage.title == 'Sonos Advanced Controller'
-    appScript.app.childApps.size() == 3
+    appScript.app.childApps.size() == 4
     appScript.pageHrefs.count { List args -> args[0] instanceof Map && args[0].url == '/installedapp/configure/134/discoveryPage' } == 2
   }
 
@@ -6251,7 +6774,7 @@ class SonosAdvancedAppSpec extends Specification {
 
     then:
     appScript.app.childApps*.name.sort() == ['Sonos Advanced Controller - Discovery & Management',
-      'Sonos Advanced Controller - Favorites', 'Sonos Advanced Controller - Playlists']
+      'Sonos Advanced Controller - Favorites', 'Sonos Advanced Controller - Playlists', 'Sonos Advanced Controller - Presets']
     appScript.app.childApps.findAll { it.name.endsWith(' - Favorites') || it.name.endsWith(' - Playlists') }.every { it.label == it.name }
     appScript.pageHrefs.any { List args -> args[0] instanceof Map && args[0].url?.endsWith('/mainPage') && args[0].title == 'Sonos Favorites' }
     appScript.pageHrefs.any { List args -> args[0] instanceof Map && args[0].url?.endsWith('/mainPage') && args[0].title == 'Sonos Playlists' }

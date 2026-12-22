@@ -1260,7 +1260,7 @@ class SonosAdvPlayerSpec extends Specification {
   def "external transport replacement reports correlated interruption of active group announcement"() {
     given:
     driver.device.currentValues.playbackState = 'PLAYBACK_STATE_PLAYING'
-    driver.device.currentValues.audioSource = 'http://example.test/announcement.mp3'
+    driver.device.currentValues.transportURI = 'http://example.test/announcement.mp3'
     driver.runtimeState.groupAnnouncementStream = [correlationId: 'announcement-guid',
       phase: 'ACTIVE', activeObserved: true]
 
@@ -1406,7 +1406,7 @@ class SonosAdvPlayerSpec extends Specification {
     if(newAnnouncement) {
       driver.runtimeState.announcementPlaybackSnapshot = [correlationId: 'new', currentUri: 'new-source']
     } else {
-      driver.device.currentValues.audioSource = 'new-source'
+      driver.device.currentValues.transportURI = 'new-source'
       driver.runtimeState.playbackState = 'PLAYBACK_STATE_PLAYING'
     }
     driver.retryAnnouncementPlaybackUri(retry)
@@ -1911,7 +1911,7 @@ class SonosAdvPlayerSpec extends Specification {
     given:
     Map original = [currentUri: 'x-rincon-queue:RINCON_TEST#0', trackUri: 'x-sonos-http:song-a.mp4']
     driver.runtimeState.playbackState = 'PLAYBACK_STATE_PLAYING'
-    driver.device.currentValues.audioSource = 'https://music.example.test/stale.mp3'
+    driver.device.currentValues.transportURI = 'https://music.example.test/stale.mp3'
 
     when: 'the queued track of the pre-announcement source is playing'
     driver.runtimeState.lastTransportPlaybackSnapshot = [currentUri: original.currentUri, trackUri: original.trackUri]
@@ -2052,7 +2052,7 @@ class SonosAdvPlayerSpec extends Specification {
       correlationId: 'external-guid', currentUri: 'x-rincon-queue:RINCON_TEST#0',
       announcementUri: 'http://example.test/tts.mp3', transportState: 'PLAYING'
     ]
-    driver.device.currentValues.audioSource = 'https://music.example.test/new-track.mp3'
+    driver.device.currentValues.transportURI = 'https://music.example.test/new-track.mp3'
     driver.runtimeState.playbackState = 'PLAYBACK_STATE_PLAYING'
 
     when:
@@ -2537,11 +2537,12 @@ class SonosAdvPlayerSpec extends Specification {
     driver.runtimeState.lastTransportPlaybackSnapshot = snapshot
 
     when:
-    driver.observeUpnpPlaybackSource(snapshot)
+    String classified = driver.observeUpnpPlaybackSource(snapshot)
     driver.handleHtControlPayload('<propertyset><property><TOSLinkConnected>0</TOSLinkConnected></property></propertyset>')
 
     then:
-    driver.events.any { Map event -> event.name == 'audioSource' && event.value == 'x-sonos-htastream:RINCON_TEST:spdif' }
+    classified == 'x-sonos-htastream:RINCON_TEST:spdif'
+    !driver.events.any { Map event -> event.name == 'audioSource' }
     driver.events.any { Map event -> event.name == 'audioSourceSignalStatus' && event.value == 'no-signal' }
     driver.device.currentValues.htControlTosLinkConnected == '0'
     playerStateMessages().isEmpty()
@@ -5895,6 +5896,7 @@ class SonosAdvPlayerSpec extends Specification {
 
   def "AVT transport source drives the audio source attributes through the recorded snapshot"() {
     given:
+    List<Map> sent = captureParentAvtEvents()
     String didl = '<DIDL-Lite xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/">' +
       '<item><upnp:class>object.item.audioItem.linein.homeTheater</upnp:class></item></DIDL-Lite>'
 
@@ -5902,9 +5904,20 @@ class SonosAdvPlayerSpec extends Specification {
     driver.handleAvtNotification(avtBody('<AVTransportURI val="x-sonos-htastream:RINCON_TEST:spdif"/>' +
       '<AVTransportURIMetaData val="' + StringEscapeUtils.escapeXml10(didl) + '"/>'))
 
-    then:
-    driver.events.any { Map event -> event.name == 'audioSource' && event.value == 'x-sonos-htastream:RINCON_TEST:spdif' }
+    then: 'the source attributes travel to the app; only the input signal status is published locally'
+    sent.any { Map event -> event.name == 'audioSource' && event.value == 'x-sonos-htastream:RINCON_TEST:spdif' }
+    sent.any { Map event -> event.name == 'transportURI' && event.value == 'x-sonos-htastream:RINCON_TEST:spdif' }
+    !driver.events.any { Map event -> event.name in ['audioSource', 'transportURI'] }
     driver.events.any { Map event -> event.name == 'audioSourceSignalStatus' }
+    driver.getPlaybackSourceUri() == 'x-sonos-htastream:RINCON_TEST:spdif'
+  }
+
+  List<Map> captureParentAvtEvents() {
+    List<Map> sent = []
+    driver.metaClass.getParent = { -> new Expando(putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence ->
+      sent.addAll(events.collect { Map event -> new LinkedHashMap(event) })
+    }) }
+    return sent
   }
 
   def "AVT URI #sourceUri replaces #previousSource with #metadata metadata"() {
@@ -5912,12 +5925,15 @@ class SonosAdvPlayerSpec extends Specification {
     String didlStart = '<DIDL-Lite xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/">'
     String previousDidl = didlStart + '<item><upnp:class>object.item.audioItem.linein.' + previousClass +
       '</upnp:class></item></DIDL-Lite>'
+    List<Map> sent = captureParentAvtEvents()
     driver.runtimeState.htControlTosLinkConnected = '1'
     driver.handleAvtNotification(avtBody('<AVTransportURI val="' + previousSource + '"/>' +
       '<AVTransportURIMetaData val="' + StringEscapeUtils.escapeXml10(previousDidl) + '"/>'))
-    assert driver.events.any { Map event -> event.name == 'audioSource' && event.value == previousSource }
+    assert sent.any { Map event -> event.name == 'transportURI' && event.value == previousSource }
+    assert driver.getPlaybackSourceUri() == previousSource
     assert driver.events.any { Map event -> event.name == 'audioSourceSignalStatus' && event.value == previousStatus }
     driver.events.clear()
+    sent.clear()
     String didl = metadata == 'container' ? didlStart + '<container/></DIDL-Lite>' :
       (metadata == 'stale' ? previousDidl : '')
     String metadataXml = metadata == 'omitted' ? '' :
@@ -5927,7 +5943,9 @@ class SonosAdvPlayerSpec extends Specification {
     driver.handleAvtNotification(avtBody('<AVTransportURI val="' + sourceUri + '"/>' + metadataXml))
 
     then:
-    driver.events.any { Map event -> event.name == 'audioSource' && event.value == sourceUri }
+    sent.any { Map event -> event.name == 'audioSource' && event.value == sourceUri }
+    sent.any { Map event -> event.name == 'transportURI' && event.value == sourceUri }
+    driver.getPlaybackSourceUri() == sourceUri
     driver.events.any { Map event -> event.name == 'audioSourceSignalStatus' && event.value == 'not-ht' }
 
     where:
@@ -5996,7 +6014,25 @@ class SonosAdvPlayerSpec extends Specification {
 
     then:
     received.size() == 2
-    received[1]*.name == ['currentPlaylist']
+    received[1]*.name == ['currentPlaylist', 'presetPlaylistIds']
+    received[1].find { Map event -> event.name == 'presetPlaylistIds' }.value == '3'
+    received[0].find { Map event -> event.name == 'presetFavoriteIds' }.value == '7'
+  }
+
+  def "a new transport URI without its own enqueued identifiers clears the previous favorite match"() {
+    given:
+    seedUpnpFavorite('7', 'x-sonos-http:song%3a7.mp4?sid=204&flags=8232&sn=9')
+    List<Map> sent = captureParentAvtEvents()
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-rincon-queue:RINCON_TEST#0"/>' +
+      '<EnqueuedTransportURI val="x-sonos-http:song%3a7.mp4?sid=204&amp;flags=8232&amp;sn=9"/>'))
+    assert sent.findAll { Map event -> event.name == 'presetFavoriteIds' }*.value.last() == '7'
+
+    when: 'the user switches to line-in and Sonos reports only the new transport URI'
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-rincon-stream:RINCON_LINEIN"/>'))
+
+    then:
+    sent.findAll { Map event -> event.name == 'presetFavoriteIds' }*.value.last() == ''
+    sent.findAll { Map event -> event.name == 'currentFavorite' }*.value.last() == 'No favorite playing'
   }
 
   def "ZGT notification logs header values with SEQ 0"() {
@@ -6750,11 +6786,15 @@ class SonosAdvPlayerSpec extends Specification {
     driver.device.currentValues.groupCoordinatorId = 'RINCON_TEST'
     driver.device.dataValues.id = 'RINCON_TEST'
     driver.zgtMemberHostByPlayerId.clear()
+    List<Map> results = []
+    driver.metaClass.getParent = { -> new Expando(playerGroupRequestResult: { Map result -> results << result }) }
 
     when:
     driver.playerModifyGroupMembers(['RINCON_B'], [])
 
     then:
+    results*.playerId == ['RINCON_B']
+    results[0].error.contains('has not reported an address')
     driver.asyncCalls.any { Map call -> call.params.headers.SOAPAction.endsWith('#GetZoneGroupState') }
     driver.scheduled.any { List job -> job[1] == 'retryGroupMemberTopologyMutation' &&
       job[2].data.playerIdsToAdd == ['RINCON_B'] && job[2].data.retryAttempt == 1 }
@@ -6774,6 +6814,25 @@ class SonosAdvPlayerSpec extends Specification {
     driver.asyncCalls[0].params.uri == 'http://192.168.1.51:1400/MediaRenderer/AVTransport/Control'
     driver.asyncCalls[0].params.headers.SOAPAction.endsWith('#SetAVTransportURI')
     driver.asyncCalls[0].params.body.contains('<CurrentURI>x-rincon:RINCON_TEST</CurrentURI>')
+  }
+
+  def "the parent is told whether a speaker accepted a grouping request (HTTP #status)"() {
+    given:
+    List<Map> results = []
+    driver.metaClass.getParent = { -> new Expando(playerGroupRequestResult: { Map result -> results << result }) }
+
+    when:
+    driver.groupControlSoapCallback(new AsyncResponse(status: status), [operation: 'detachMember', playerId: 'RINCON_B'])
+
+    then:
+    results.size() == 1
+    results[0].playerId == 'RINCON_B'
+    accepted ? results[0].error == null : results[0].error.contains('HTTP 408')
+
+    where:
+    status || accepted
+    200    || true
+    408    || false
   }
 
   def "group removal makes a follower a standalone coordinator over UPnP"() {
@@ -7800,6 +7859,142 @@ class SonosAdvPlayerSpec extends Specification {
     driver.metaClass.respondsTo(driver, 'acknowledgeParentCommand', String).isEmpty()
   }
 
+  def "a muted grouped player gets its volume sent before the unmute, not after the stagger"() {
+    given:
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.device.currentValues.isGrouped = 'on'
+    driver.device.currentValues.groupPlayerIds = 'RINCON_FIRST,RINCON_TEST,RINCON_THIRD'
+    driver.pendingGroupedPlayerVolumes.clear()
+    driver.asyncCalls.clear()
+
+    when:
+    driver.setPresetLevel(12G, true)
+
+    then: 'only the volume is sent; the unmute waits for it'
+    driver.pendingGroupedPlayerVolumes.isEmpty()
+    driver.asyncCalls*.params*.headers*.SOAPAction.collect { it.toString().split('#').last() } == ['SetVolume']
+
+    when:
+    driver."${driver.asyncCalls[0].cb}"(new AsyncResponse(status: status), driver.asyncCalls[0].data)
+
+    then:
+    driver.asyncCalls*.params*.headers*.SOAPAction.collect { it.toString().split('#').last() } == expected
+
+    where:
+    status || expected
+    200    || ['SetVolume', 'SetMute']
+    500    || ['SetVolume']
+  }
+
+  def "a late preset volume response does not unmute after a newer #newer"() {
+    given:
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.device.currentValues.isGrouped = 'on'
+    driver.device.currentValues.groupPlayerIds = 'RINCON_FIRST,RINCON_TEST'
+    driver.metaClass.getLocalUpnpHostForGroupOperation = { -> '192.168.1.50' }
+    driver.asyncCalls.clear()
+    driver.setPresetLevel(20G, true)
+    Map first = driver.asyncCalls[0]
+
+    when: 'the newer command is sent before Sonos answers the preset volume'
+    command(driver)
+    driver.asyncCalls.clear()
+    driver."${first.cb}"(new AsyncResponse(status: 200), first.data)
+
+    then:
+    driver.asyncCalls.isEmpty()
+
+    where:
+    newer                 | command
+    'mute'                | { d -> d.mute() }
+    'group mute'          | { d -> d.playerSetGroupMute(true) }
+    'group volume 0'      | { d -> d.setGroupVolume(0G) }
+    'volume 0'            | { d -> d.setLevel(0G) }
+    'preset volume 0'     | { d -> d.setPresetLevel(0G, false) }
+    'preset with unmute'  | { d -> d.setPresetLevel(5G, true) }
+  }
+
+  def "group volume 0 on the coordinator cancels a follower's pending preset unmute"() {
+    given: 'this player coordinates a follower whose preset volume is unanswered'
+    driver.device.currentValues.isGrouped = 'on'
+    driver.device.currentValues.groupPlayerIds = 'RINCON_TEST,RINCON_FOLLOWER'
+    driver.metaClass.isGroupedAndCoordinator = { -> true }
+    driver.metaClass.isGroupedAndNotCoordinator = { -> false }
+    driver.pendingPresetUnmutes.put('RINCON_FOLLOWER', 'token')
+
+    when:
+    driver.setGroupVolume(level)
+
+    then:
+    driver.pendingPresetUnmutes.containsKey('RINCON_FOLLOWER') == stillPending
+
+    cleanup:
+    driver.pendingPresetUnmutes.clear()
+
+    where:
+    level || stillPending
+    0G    || false
+    10G   || true
+  }
+
+  def "a preset volume for an unmuted grouped player is sent at once"() {
+    given:
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    driver.device.currentValues.isGrouped = 'on'
+    driver.device.currentValues.groupPlayerIds = 'RINCON_FIRST,RINCON_TEST'
+    driver.asyncCalls.clear()
+
+    when:
+    driver.setPresetLevel(5G, false)
+    driver."${driver.asyncCalls[0].cb}"(new AsyncResponse(status: 200), driver.asyncCalls[0].data)
+
+    then: 'nothing is staggered, and the mute is left alone'
+    driver.asyncCalls*.params*.headers*.SOAPAction.collect { it.toString().split('#').last() } == ['SetVolume']
+  }
+
+  def "a preset volume that cannot be sent tells the parent why"() {
+    given:
+    List<Map> results = []
+    driver.metaClass.getParent = { -> new Expando(presetVolumeResult: { Map result -> results << result }) }
+    driver.metaClass.getLocalUpnpHost = { -> null }
+    driver.asyncCalls.clear()
+
+    when:
+    driver.setPresetLevel(5G, false, [token: 't'])
+
+    then:
+    driver.asyncCalls.isEmpty()
+    results*.error == ['the volume was not sent because this player has no known IP address']
+  }
+
+  def "the parent is told whether Sonos accepted a preset volume (HTTP #status)"() {
+    given:
+    driver.device.dataValues.deviceIp = '192.168.1.50'
+    List<Map> results = []
+    driver.metaClass.getParent = { -> new Expando(presetVolumeResult: { Map result -> results << result }) }
+    Map confirm = [presetDni: 'preset', token: 't', playerId: 'RINCON_TEST']
+    driver.asyncCalls.clear()
+
+    when:
+    driver.setPresetLevel(5G, false, confirm)
+
+    then: 'sending it confirms nothing'
+    results.isEmpty()
+
+    when:
+    driver."${driver.asyncCalls[0].cb}"(new AsyncResponse(status: status), driver.asyncCalls[0].data)
+
+    then:
+    results.size() == 1
+    results[0].subMap(['presetDni', 'token', 'playerId']) == confirm
+    accepted ? results[0].error == null : results[0].error.contains('HTTP 500')
+
+    where:
+    status || accepted
+    200    || true
+    500    || false
+  }
+
   def "grouped player volume is staggered without issuing playback commands"() {
     given:
     driver.device.dataValues.deviceIp = '192.168.1.50'
@@ -8076,7 +8271,7 @@ class SonosAdvPlayerSpec extends Specification {
   def "automatic announcement policy reads current playback and HDMI signal attributes"() {
     given:
     driver.device.dataValues.announcementCommandModes = JsonOutput.toJson([speak: 'automatic'])
-    driver.device.currentValues.audioSource = 'x-sonos-http:active-track'
+    driver.device.currentValues.transportURI = 'x-sonos-http:active-track'
     driver.device.currentValues.status = 'paused'
     driver.device.currentValues.transportStatus = 'stopped'
 
@@ -8090,7 +8285,7 @@ class SonosAdvPlayerSpec extends Specification {
     driver.shouldUseAnnouncementAudioClip('speak')
 
     when:
-    driver.device.currentValues.audioSource = 'x-sonos-htastream:RINCON_TEST:spdif'
+    driver.device.currentValues.transportURI = 'x-sonos-htastream:RINCON_TEST:spdif'
     driver.device.currentValues.audioSourceSignalStatus = 'no-signal'
 
     then:
@@ -8111,7 +8306,7 @@ class SonosAdvPlayerSpec extends Specification {
       [uri: 'http://example.test/airplay.mp3', duration: 2] as LinkedHashMap
     }
     driver.device.currentValues.putAll([isGrouped: 'on', isGroupCoordinator: 'off'])
-    driver.device.currentValues.audioSource = 'airplay:current-stream'
+    driver.device.currentValues.transportURI = 'airplay:current-stream'
     driver.device.dataValues.capabilities = 'AUDIO_CLIP'
     driver.device.dataValues.announcementCommandModes = JsonOutput.toJson([speak: 'automatic'])
     driver.device.currentValues.status = 'paused'
@@ -8125,23 +8320,738 @@ class SonosAdvPlayerSpec extends Specification {
     request.args.priority == 'REGULAR'
   }
 
-  def "AirPlay detection uses only the current audioSource attribute"() {
+  def "before any transport is observed, AirPlay detection falls back to the persisted transportURI attribute"() {
     given:
-    driver.device.currentValues.audioSource = 'Not Available'
+    driver.device.currentValues.transportURI = 'Not Available'
     driver.device.currentValues.status = 'stopped'
     driver.device.currentValues.transportStatus = 'stopped'
     driver.device.dataValues.announcementCommandModes = JsonOutput.toJson([speak: 'automatic'])
 
     expect:
-    !driver.isAirPlayAudioSource(driver.device.currentValue('audioSource')?.toString())
+    !driver.isAirPlayAudioSource(driver.device.currentValue('transportURI')?.toString())
     !driver.shouldUseAnnouncementAudioClip('speak')
 
     when:
-    driver.device.currentValues.audioSource = 'airplay:current-stream'
+    driver.device.currentValues.transportURI = 'airplay:current-stream'
 
     then:
-    driver.isAirPlayAudioSource(driver.device.currentValue('audioSource')?.toString())
+    driver.isAirPlayAudioSource(driver.device.currentValue('transportURI')?.toString())
     driver.shouldUseAnnouncementAudioClip('speak')
+  }
+
+  // ---------------------------------------------------------------------------
+  // Internal playback source: announcement policy follows the AVTransport source this player classified, never what
+  // the published audioSource attribute shows.
+  // ---------------------------------------------------------------------------
+
+  String sourceClassDidl(String upnpClass) {
+    String didl = '<DIDL-Lite xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/">' +
+      "<item><upnp:class>object.item.audioItem.${upnpClass}</upnp:class></item></DIDL-Lite>"
+    return StringEscapeUtils.escapeXml10(didl)
+  }
+
+  void observeTransportSource(String transportUri, String upnpClass = null, String trackUri = null) {
+    String body = '<AVTransportURI val="' + StringEscapeUtils.escapeXml10(transportUri) + '"/>'
+    if(upnpClass) { body += '<AVTransportURIMetaData val="' + sourceClassDidl(upnpClass) + '"/>' }
+    if(trackUri) { body += '<CurrentTrackURI val="' + StringEscapeUtils.escapeXml10(trackUri) + '"/>' }
+    driver.handleAvtNotification(avtBody(body))
+  }
+
+  def "automatic announcement policy follows the classified #kind source when the audioSource attribute disagrees"() {
+    given:
+    driver.metaClass.getParent = { -> new Expando(putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence -> }) }
+    driver.device.dataValues.announcementCommandModes = JsonOutput.toJson([speak: 'automatic'])
+    if(tosLink != null) { driver.runtimeState.htControlTosLinkConnected = tosLink }
+    observeTransportSource(transportUri, upnpClass)
+    // Script-level sendEvent is captured, not applied; publish the observed signal status like the hub would.
+    driver.device.currentValues.audioSourceSignalStatus =
+        driver.events.findAll { Map event -> event.name == 'audioSourceSignalStatus' }.last().value
+    driver.device.currentValues.audioSource = conflictingAttribute
+    driver.device.currentValues.transportURI = conflictingAttribute
+    driver.device.currentValues.status = status
+    driver.device.currentValues.transportStatus = status == 'playing' ? 'playing' : 'stopped'
+
+    expect:
+    driver.getPlaybackSourceUri() == transportUri
+    driver.isCurrentAirPlayAudioSource() == airPlay
+    driver.shouldUseAnnouncementAudioClip('speak') == useClip
+
+    where:
+    kind               | transportUri                          | upnpClass                | tosLink | status    | conflictingAttribute                     || airPlay | useClip
+    'AirPlay'          | 'x-sonos-vli:RINCON_TEST:1,airplay:x' | 'linein.airplay'         | null    | 'paused'  | 'x-rincon-queue:RINCON_TEST#0'           || true    | true
+    'queue'            | 'x-rincon-queue:RINCON_TEST#0'        | null                     | null    | 'paused'  | 'x-sonos-vli:RINCON_TEST:1,airplay:x'    || false   | false
+    'HDMI with signal' | 'x-sonos-htastream:RINCON_TEST:spdif' | 'linein.homeTheater'     | '1'     | 'stopped' | 'x-rincon-queue:RINCON_TEST#0'           || false   | true
+    'HDMI no signal'   | 'x-sonos-htastream:RINCON_TEST:spdif' | 'linein.homeTheater'     | '0'     | 'playing' | 'x-rincon-queue:RINCON_TEST#0'           || false   | false
+    'radio'            | 'x-sonosapi-stream:s123?sid=254'      | null                     | null    | 'playing' | 'x-sonos-htastream:RINCON_TEST:spdif'    || false   | true
+  }
+
+  def "derived source values ride in the notification's own parent call, each under a newer stamp"() {
+    given:
+    List<Map> received = []
+    driver.metaClass.getParent = { -> new Expando(putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence ->
+      received << [events: events.collect { Map event -> new LinkedHashMap(event) }, sequence: sequence as Long]
+    }) }
+    Closure derived = { Map payload -> payload.events.findAll { Map event -> event.containsKey('sequence') } }
+    Closure sourceReports = { -> received.findAll { Map payload -> payload.events.any { Map event -> event.name == 'playbackSourceUri' } } }
+
+    when: 'a radio station starts and Sonos reports its track URI separately from the transport URI'
+    observeTransportSource('x-sonosapi-stream:r%3a407457?sid=268&flags=8232&sn=27', null, 'aac://stream.example.test/jazzfm91')
+    Map report = sourceReports()[0]
+
+    then: 'one parent call; the derived values carry a sequence newer than the notification that carried them'
+    received.size() == 1
+    derived(report).collect { Map event -> [name: event.name, value: event.value] } == [
+      [name: 'audioSource', value: 'aac://stream.example.test/jazzfm91'],
+      [name: 'transportURI', value: 'x-sonosapi-stream:r%3a407457?sid=268&flags=8232&sn=27'],
+      [name: 'currentStationName', value: 'Not Available'],
+      [name: 'playbackSourceUri', value: 'x-sonosapi-stream:r%3a407457?sid=268&flags=8232&sn=27']
+    ]
+    derived(report).every { Map event -> (event.sequence as Long) > report.sequence }
+    report.events.findAll { Map event -> !event.containsKey('sequence') }.every { Map event -> !(event.name in ['audioSource', 'playbackSourceUri']) }
+
+    when: 'the next track plays on the same station'
+    driver.handleAvtNotification(avtBody('<CurrentTrackURI val="aac://stream.example.test/jazzfm91?next"/>'))
+
+    then: 'one call, and only the changed track URI is resent; the unchanged source is not'
+    received.size() == 2
+    derived(received.last()).collect { Map event -> [name: event.name, value: event.value] } ==
+      [[name: 'audioSource', value: 'aac://stream.example.test/jazzfm91?next']]
+
+    when: 'the user switches to the queue'
+    observeTransportSource('x-rincon-queue:RINCON_TEST#0')
+
+    then:
+    sourceReports().size() == 2
+    sourceReports()[1].events.find { Map event -> event.name == 'playbackSourceUri' }.value == 'x-rincon-queue:RINCON_TEST#0'
+    driver.getPlaybackSourceUri() == 'x-rincon-queue:RINCON_TEST#0'
+  }
+
+  def "derived values from a notification that a follower transition overtook never reach the app"() {
+    given: 'a coordinator notification has merged and derived its values but has not sent them yet'
+    List<Map> sent = []
+    driver.metaClass.getParent = { -> new Expando(
+      putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence -> sent.addAll(events) },
+      requestCoordinatorEvents: { String rincon, String dni -> }) }
+    Map stamp = driver.stampParentPayload([:])
+    Map followerStamp = driver.stampParentPayload([:])
+    Map derivedStamp = driver.stampParentPayload([:])
+
+    and: 'the follower notification, observed after it but before its values were derived, is processed first'
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-rincon:RINCON_COORD01400"/>'), followerStamp)
+    sent.clear()
+
+    when: 'the stalled coordinator notification finally sends'
+    driver.sendAvtToParent([[name: 'status', value: 'playing']], [:], false, stamp,
+      [[name: 'audioSource', value: 'aac://old/coordinator-era']], derivedStamp)
+
+    then:
+    sent.isEmpty()
+  }
+
+  def "a follower forgets its classified source and falls back to the persisted attribute"() {
+    given:
+    driver.metaClass.getParent = { -> new Expando(putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence -> },
+      requestCoordinatorEvents: { String rincon, String dni -> }) }
+    observeTransportSource('x-sonos-vli:RINCON_TEST:1,airplay:x', 'linein.airplay')
+    driver.device.currentValues.transportURI = 'x-rincon-queue:RINCON_TEST#0'
+    assert driver.getPlaybackSourceUri() == 'x-sonos-vli:RINCON_TEST:1,airplay:x'
+
+    when:
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-rincon:RINCON_COORD01400"/>'))
+
+    then:
+    driver.runtimeState.playbackSourceUri == null
+    driver.getPlaybackSourceUri() == 'x-rincon-queue:RINCON_TEST#0'
+  }
+
+  def "player initialization clears the classified source so the next transport is resent"() {
+    given:
+    driver.runtimeState.playbackSourceUri = 'x-rincon-queue:RINCON_TEST#0'
+
+    when:
+    driver.preparePlayerInitializationTimed(false)
+
+    then:
+    driver.runtimeState.playbackSourceUri == null
+  }
+
+  def "with no transport observed, takeover detection falls back to the persisted source for a playing player"() {
+    given:
+    driver.runtimeState.remove('lastTransportPlaybackSnapshot')
+    driver.runtimeState.playbackState = 'PLAYBACK_STATE_PLAYING'
+
+    when:
+    driver.device.currentValues.transportURI = 'http://example.test/tts.mp3'
+
+    then: 'the announcement itself is not a takeover'
+    !driver.isExternalPlaybackActive('http://example.test/tts.mp3')
+
+    when:
+    driver.device.currentValues.transportURI = 'https://music.example.test/external.mp3'
+
+    then:
+    driver.isExternalPlaybackActive('http://example.test/tts.mp3')
+
+    when: 'the player is idle'
+    driver.runtimeState.playbackState = 'PLAYBACK_STATE_IDLE'
+
+    then:
+    !driver.isExternalPlaybackActive('http://example.test/tts.mp3')
+  }
+
+  def "takeover fallback prefers the classified source over a conflicting persisted transportURI"() {
+    given: 'the source is known but no transport snapshot is held'
+    driver.runtimeState.remove('lastTransportPlaybackSnapshot')
+    driver.runtimeState.playbackState = 'PLAYBACK_STATE_PLAYING'
+    driver.runtimeState.playbackSourceUri = 'http://example.test/tts.mp3'
+    driver.device.currentValues.transportURI = 'https://music.example.test/track-uri.mp3'
+
+    expect:
+    !driver.isExternalPlaybackActive('http://example.test/tts.mp3')
+  }
+
+  // ---------------------------------------------------------------------------
+  // Public source attributes: audioSource (track URI, as in 0.11.7), transportURI and currentStationName, derived from
+  // the merged transport snapshot and delivered through the app like the other AVT attributes.
+  // ---------------------------------------------------------------------------
+
+  String radioDidl(String title, String upnpClass = 'object.item.audioItem.audioBroadcast') {
+    String didl = '<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" ' +
+      'xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"><item id="R:0/0/0">' +
+      "<dc:title>${title}</dc:title><upnp:class>${upnpClass}</upnp:class></item></DIDL-Lite>"
+    return StringEscapeUtils.escapeXml10(didl)
+  }
+
+  Map<String, Object> latestSourceValues(List<Map> sent) {
+    Map<String, Object> values = [:]
+    sent.each { Map event -> if(event.name in ['audioSource', 'transportURI', 'currentStationName']) { values[event.name] = event.value } }
+    return values
+  }
+
+  def "radio playback publishes the stream URI as audioSource, the Sonos URI as transportURI and the station name"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+
+    when:
+    driver.handleAvtNotification(avtBody(
+      '<AVTransportURI val="x-sonosapi-stream:r%3a407457?sid=268&amp;flags=8232&amp;sn=27"/>' +
+      '<AVTransportURIMetaData val="' + radioDidl('JAZZ.FM91') + '"/>' +
+      '<CurrentTrackURI val="aac://https://stream.example.test/jazzfm91.aac"/>'))
+
+    then:
+    latestSourceValues(sent) == [
+      audioSource: 'aac://https://stream.example.test/jazzfm91.aac',
+      transportURI: 'x-sonosapi-stream:r%3a407457?sid=268&flags=8232&sn=27',
+      currentStationName: 'JAZZ.FM91'
+    ]
+    !driver.events.any { Map event -> event.name in ['audioSource', 'transportURI', 'currentStationName'] }
+  }
+
+  def "the station name stays through song changes and clears when the transport leaves the station"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-sonosapi-stream:s1"/>' +
+      '<AVTransportURIMetaData val="' + radioDidl('JAZZ.FM91') + '"/>' + '<CurrentTrackURI val="aac://jazz/1"/>'))
+    sent.clear()
+
+    when: 'the next song plays on the same station'
+    driver.handleAvtNotification(avtBody('<CurrentTrackURI val="aac://jazz/2"/>'))
+
+    then: 'only the track URI changed'
+    sent*.name.findAll { it in ['audioSource', 'transportURI', 'currentStationName'] } == ['audioSource']
+
+    when: 'Sonos repeats the same transport URI without its metadata'
+    sent.clear()
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-sonosapi-stream:s1"/>'))
+
+    then: 'the station is kept'
+    !sent.any { Map event -> event.name == 'currentStationName' }
+
+    when: 'a new station is reported before its metadata'
+    sent.clear()
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-sonosapi-stream:s2"/>'))
+
+    then: 'the previous station metadata is not reused for it'
+    latestSourceValues(sent).currentStationName == 'Not Available'
+    latestSourceValues(sent).transportURI == 'x-sonosapi-stream:s2'
+
+    when: 'its metadata arrives'
+    sent.clear()
+    driver.handleAvtNotification(avtBody('<AVTransportURIMetaData val="' + radioDidl('Classic 96') + '"/>'))
+
+    then:
+    latestSourceValues(sent).currentStationName == 'Classic 96'
+
+    when: 'the user switches to the queue'
+    sent.clear()
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-rincon-queue:RINCON_TEST#0"/>' +
+      '<AVTransportURIMetaData val=""/>' + '<CurrentTrackURI val="x-sonos-http:song-a.mp4"/>'))
+
+    then:
+    latestSourceValues(sent) == [audioSource: 'x-sonos-http:song-a.mp4', transportURI: 'x-rincon-queue:RINCON_TEST#0',
+      currentStationName: 'Not Available']
+  }
+
+  def "the station name comes from enqueued radio metadata when the transport metadata has no title"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+
+    when:
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-sonosapi-hls:station-7"/>' +
+      '<AVTransportURIMetaData val=""/>' + '<EnqueuedTransportURI val="x-sonosapi-hls:station-7"/>' +
+      '<EnqueuedTransportURIMetaData val="' + radioDidl('Station Seven', 'object.item.audioItem.audioBroadcast.#station') + '"/>'))
+
+    then:
+    latestSourceValues(sent).currentStationName == 'Station Seven'
+  }
+
+  def "older station metadata processed after a newer station URI is not attributed to the new station"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+    Map first = driver.stampParentPayload([:])
+    Map older = driver.stampParentPayload([:])
+    Map newer = driver.stampParentPayload([:])
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-sonosapi-stream:s1"/>' +
+      '<AVTransportURIMetaData val="' + radioDidl('JAZZ.FM91') + '"/>'), first)
+
+    when: 'the newer station URI is processed first, then the older metadata for the first station'
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-sonosapi-stream:s2"/>'), newer)
+    driver.handleAvtNotification(avtBody('<AVTransportURIMetaData val="' + radioDidl('JAZZ.FM91 Late') + '"/>'), older)
+
+    then:
+    latestSourceValues(sent).transportURI == 'x-sonosapi-stream:s2'
+    latestSourceValues(sent).currentStationName == 'Not Available'
+  }
+
+  def "older track metadata processed after a newer track URI is not attributed to the new track"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+    Map first = driver.stampParentPayload([:])
+    Map older = driver.stampParentPayload([:])
+    Map newer = driver.stampParentPayload([:])
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-rincon-queue:RINCON_TEST#0"/>' +
+      '<CurrentTrackURI val="x-sonos-http:song-a.mp4"/>' +
+      '<CurrentTrackMetaData val="' + trackDataDidl('Song A', 'Artist A', 'Album A', '/art/a') + '"/>'), first)
+
+    when: 'the next track URI is processed first, then older metadata for the first track'
+    driver.handleAvtNotification(avtBody('<CurrentTrackURI val="x-sonos-http:song-b.mp4"/>'), newer)
+    driver.handleAvtNotification(avtBody('<CurrentTrackMetaData val="' +
+      trackDataDidl('Song A Late', 'Artist A', 'Album A', '/art/a') + '"/>'), older)
+
+    then:
+    trackDataFieldsSent(sent).last() == [:]
+  }
+
+  def "station metadata processed after a repeat of the same station URI still names the station"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+    Map uri = driver.stampParentPayload([:])
+    Map metadata = driver.stampParentPayload([:])
+    Map repeat = driver.stampParentPayload([:])
+
+    when:
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-sonosapi-stream:s1"/>'), uri)
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-sonosapi-stream:s1"/>'), repeat)
+    driver.handleAvtNotification(avtBody('<AVTransportURIMetaData val="' + radioDidl('JAZZ.FM91') + '"/>'), metadata)
+
+    then:
+    latestSourceValues(sent).currentStationName == 'JAZZ.FM91'
+  }
+
+  def "track metadata processed after a repeat of the same track URI is still used"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+    Map uri = driver.stampParentPayload([:])
+    Map metadata = driver.stampParentPayload([:])
+    Map repeat = driver.stampParentPayload([:])
+
+    when:
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-rincon-queue:RINCON_TEST#0"/>' +
+      '<CurrentTrackURI val="x-sonos-http:song-a.mp4"/>'), uri)
+    driver.handleAvtNotification(avtBody('<CurrentTrackURI val="x-sonos-http:song-a.mp4"/>'), repeat)
+    driver.handleAvtNotification(avtBody('<CurrentTrackMetaData val="' +
+      trackDataDidl('Song A', 'Artist A', 'Album A', '/art/a') + '"/>'), metadata)
+
+    then:
+    trackDataFieldsSent(sent).last().name == 'Song A'
+  }
+
+  def "station name is #expected for title #title, class #upnpClass on #transportUri"() {
+    expect:
+    driver.stationTitleFromMetadata([title: title, class: upnpClass], transportUri) == expected
+
+    where:
+    title                    | upnpClass                                  | transportUri                    || expected
+    'JAZZ.FM91'              | 'object.item.audioItem.audioBroadcast'     | 'x-sonosapi-stream:s1'          || 'JAZZ.FM91'
+    'JAZZ.FM91'              | null                                       | 'x-rincon-mp3radio://jazz/live' || 'JAZZ.FM91'
+    'Radio: Hits'            | 'object.item.audioItem.audioBroadcast'     | 'x-sonosapi-stream:s1'          || 'Radio: Hits'
+    'x-sonosapi-stream:s1'   | 'object.item.audioItem.audioBroadcast'     | 'x-sonosapi-stream:s1'          || null
+    'aac://jazz/live'        | 'object.item.audioItem.audioBroadcast'     | 'x-sonosapi-stream:s1'          || null
+    'Greatest Hits'          | 'object.container.album.musicAlbum'        | 'x-rincon-queue:RINCON_TEST#0'  || null
+    'Song Title'             | 'object.item.audioItem.musicTrack'         | 'x-sonos-http:song.mp4'         || null
+    '  '                     | 'object.item.audioItem.audioBroadcast'     | 'x-sonosapi-stream:s1'          || null
+  }
+
+  def "audioSource is the track URI, made absolute when relative, else the transport URI"() {
+    expect:
+    driver.deriveAudioSource(snapshot, 'http://192.0.2.10:1400') == expected
+    driver.deriveTransportUri(snapshot) == transport
+
+    where:
+    snapshot                                                          || expected                                   | transport
+    [currentUri: 'x-sonosapi-stream:s1', trackUri: 'aac://jazz/live'] || 'aac://jazz/live'                          | 'x-sonosapi-stream:s1'
+    [currentUri: 'x-file-cifs://nas/a.mp3', trackUri: '/getaa?u=a']  || 'http://192.0.2.10:1400/getaa?u=a'         | 'x-file-cifs://nas/a.mp3'
+    [currentUri: 'x-sonos-htastream:RINCON_TEST:spdif']               || 'x-sonos-htastream:RINCON_TEST:spdif'      | 'x-sonos-htastream:RINCON_TEST:spdif'
+    [currentUri: 'x-rincon-queue:RINCON_TEST#0', trackUri: '']        || 'x-rincon-queue:RINCON_TEST#0'             | 'x-rincon-queue:RINCON_TEST#0'
+    [currentUri: '', trackUri: '']                                    || 'Not Available'                            | 'Not Available'
+    [trackUri: 'x-sonos-http:song.mp4']                               || 'x-sonos-http:song.mp4'                    | null
+    [transportState: 'PLAYING']                                       || null                                       | null
+  }
+
+  def "a notification without transport fields after a code save publishes nothing it has not observed"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+
+    when:
+    driver.handleAvtNotification(avtBody('<CurrentTrackURI val="x-sonos-http:song-b.mp4"/>'))
+
+    then:
+    latestSourceValues(sent) == [audioSource: 'x-sonos-http:song-b.mp4']
+  }
+
+  def "the upgrade copies the old transport-oriented audioSource into transportURI once"() {
+    given:
+    driver.device.currentValues.audioSource = 'x-sonos-vli:RINCON_TEST:1,airplay:x'
+
+    when:
+    driver.seedTransportUriFromAudioSource()
+
+    then:
+    driver.device.currentValues.transportURI == 'x-sonos-vli:RINCON_TEST:1,airplay:x'
+    driver.isCurrentAirPlayAudioSource()
+
+    when: 'an existing transportURI is never overwritten'
+    driver.device.currentValues.audioSource = 'aac://jazz/live'
+    driver.seedTransportUriFromAudioSource()
+
+    then:
+    driver.device.currentValues.transportURI == 'x-sonos-vli:RINCON_TEST:1,airplay:x'
+  }
+
+  def "the upgrade seed skips a player whose audioSource already carries the new meaning"() {
+    given:
+    driver.device.currentValues.audioSource = audioSource
+    driver.runtimeState.lastTransportPlaybackSnapshot = [trackUri: 'aac://jazz/live']
+
+    when:
+    driver.seedTransportUriFromAudioSource()
+
+    then:
+    driver.device.currentValues.transportURI == null
+
+    where:
+    audioSource << ['aac://jazz/live', 'x-sonos-vli:RINCON_TEST:1,airplay:x']
+  }
+
+  def "the persistence prune keeps the new source attributes"() {
+    expect:
+    driver.ACTIVE_PLAYER_CURRENT_STATE_ATTRIBUTES.containsAll(['audioSource', 'transportURI', 'currentStationName'])
+  }
+
+  // ---------------------------------------------------------------------------
+  // trackData: the 0.11.7 fields, derived from the merged snapshot and handed to the app as internal data.
+  // ---------------------------------------------------------------------------
+
+  String trackDataDidl(String title, String creator, String album, String art) {
+    String didl = '<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" ' +
+      'xmlns:r="urn:schemas-rinconnetworks-com:metadata-1-0/" xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/">' +
+      "<item id=\"-1\"><dc:title>${title}</dc:title><dc:creator>${creator}</dc:creator><upnp:album>${album}</upnp:album>" +
+      "<upnp:albumArtURI>${StringEscapeUtils.escapeXml10(art)}</upnp:albumArtURI><upnp:class>object.item</upnp:class></item></DIDL-Lite>"
+    return StringEscapeUtils.escapeXml10(didl)
+  }
+
+  List<Map> trackDataFieldsSent(List<Map> sent) {
+    sent.findAll { Map event -> event.name == 'trackDataFields' }*.value
+  }
+
+  def "trackData.audioSource labels #uri as #label"() {
+    expect:
+    driver.classifyTrackDataSource(uri) == label
+
+    where:
+    uri                                                         || label
+    null                                                        || 'None'
+    ''                                                          || 'None'
+    'x-file-cifs://nas/music/a.mp3'                             || 'Library'
+    'x-sonosapi-stream:r%3a407457?sid=268&flags=8232&sn=27'     || 'Radio'
+    'x-sonosapi-radio:station?sid=236'                          || 'Radio'
+    'x-sonosapi-hls:live?sid=303'                               || 'Radio'
+    'x-rincon-mp3radio://stream.example.test/live'              || 'Radio'
+    'aac://https://stream.example.test/jazz.aac'                || 'Radio'
+    'hls-radio://stream.example.test/live.m3u8'                 || 'Radio'
+    'x-sonos-http:sonos%3aradio.mp3?sid=303'                    || 'Radio'
+    'https://example.test/track.mp3'                            || 'File'
+    'x-rincon-stream:RINCON_TEST01400'                          || 'LineIn'
+    'x-sonos-htastream:RINCON_TEST01400:spdif'                  || 'TV'
+    'x-sonos-vli:RINCON_TEST01400:1,airplay:abc'                || 'Airplay'
+    'x-sonos-vli:RINCON_TEST01400:2,spotify:abc'                || 'Spotify'
+    'x-rincon-queue:RINCON_TEST01400#0'                         || 'Sonos Q'
+    'x-sonos-http:song%3a1.mp4?sid=204'                         || null
+  }
+
+  def "radio playback hands the app the 0.11.7 trackData fields in their original order"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+
+    when:
+    driver.handleAvtNotification(avtBody(
+      '<TransportState val="PLAYING"/><CurrentTrack val="1"/>' +
+      '<AVTransportURI val="x-sonosapi-stream:s1?sid=254"/>' +
+      '<AVTransportURIMetaData val="' + radioDidl('JAZZ.FM91') + '"/>' +
+      '<EnqueuedTransportURI val="x-sonosapi-stream:s1?sid=254"/>' +
+      '<EnqueuedTransportURIMetaData val="' + radioDidl('JAZZ.FM91') + '"/>' +
+      '<CurrentTrackURI val="aac://https://stream.example.test/jazzfm91.aac"/>' +
+      '<CurrentTrackMetaData val="' + trackDataDidl('Take Five', 'Dave Brubeck Quartet', 'Time Out', '/getaa?s=1&u=x') + '"/>'))
+    Map fields = trackDataFieldsSent(sent).last()
+
+    then:
+    fields.keySet() as List == ['audioSource', 'station', 'name', 'artist', 'album', 'albumArtUrl', 'trackNumber', 'status',
+      'uri', 'trackUri', 'transportUri', 'enqueuedUri', 'metaData', 'trackMetaData']
+    fields.subMap(['audioSource', 'station', 'name', 'artist', 'album', 'albumArtUrl', 'trackNumber', 'status', 'uri',
+      'trackUri', 'transportUri', 'enqueuedUri']) == [
+      audioSource: 'Radio', station: 'JAZZ.FM91', name: 'Take Five', artist: 'Dave Brubeck Quartet', album: 'Time Out',
+      albumArtUrl: 'http://192.168.1.50:1400/getaa?s=1&u=x', trackNumber: '1', status: 'playing',
+      uri: 'x-sonosapi-stream:s1?sid=254', trackUri: 'aac://https://stream.example.test/jazzfm91.aac',
+      transportUri: 'x-sonosapi-stream:s1?sid=254', enqueuedUri: 'x-sonosapi-stream:s1?sid=254']
+    fields.trackMetaData.contains('Take Five')
+    fields.metaData.contains('JAZZ.FM91')
+    !driver.events.any { Map event -> event.name in ['trackData', 'trackDataFields'] }
+  }
+
+  def "a transport state change updates only the trackData status"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+    driver.handleAvtNotification(avtBody('<TransportState val="PLAYING"/><AVTransportURI val="x-rincon-queue:RINCON_TEST#0"/>' +
+      '<CurrentTrackURI val="x-sonos-http:a.mp4"/><CurrentTrackMetaData val="' + trackDataDidl('A', 'B', 'C', 'https://art.test/a.jpg') + '"/>'))
+    Map before = trackDataFieldsSent(sent).last()
+    sent.clear()
+
+    when:
+    driver.handleAvtNotification(avtBody('<TransportState val="PAUSED_PLAYBACK"/>'))
+    Map after = trackDataFieldsSent(sent).last()
+
+    then:
+    after.status == 'paused'
+    after.findAll { String key, Object value -> key != 'status' } == before.findAll { String key, Object value -> key != 'status' }
+    after.albumArtUrl == 'https://art.test/a.jpg'
+    after.audioSource == 'Sonos Q'
+  }
+
+  def "previous track metadata never describes a new source"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-rincon-queue:RINCON_TEST#0"/>' +
+      '<CurrentTrackURI val="x-sonos-http:a.mp4"/><CurrentTrackMetaData val="' + trackDataDidl('A', 'B', 'C', '') + '"/>'))
+    sent.clear()
+
+    when: 'Sonos repeats the same track URI without its metadata'
+    driver.handleAvtNotification(avtBody('<CurrentTrackURI val="x-sonos-http:a.mp4"/>'))
+
+    then: 'the track is unchanged, so nothing is resent'
+    trackDataFieldsSent(sent).isEmpty()
+
+    when: 'the transport moves to another source before its track metadata arrives'
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-rincon-stream:RINCON_TEST01400"/>'))
+
+    then:
+    trackDataFieldsSent(sent).last() == [:]
+
+    when: 'the new source reports its track metadata'
+    sent.clear()
+    driver.handleAvtNotification(avtBody('<CurrentTrackURI val="x-rincon-stream:RINCON_TEST01400"/>' +
+      '<CurrentTrackMetaData val="' + trackDataDidl('Line-In', '', '', '') + '"/>'))
+
+    then:
+    trackDataFieldsSent(sent).last().name == 'Line-In'
+    trackDataFieldsSent(sent).last().audioSource == 'LineIn'
+  }
+
+  def "trackData fields are not sent before track metadata has been observed in this code load"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+
+    when:
+    driver.handleAvtNotification(avtBody('<TransportState val="PLAYING"/><AVTransportURI val="x-rincon-queue:RINCON_TEST#0"/>'))
+
+    then:
+    trackDataFieldsSent(sent).isEmpty()
+  }
+
+  def "a track change through TRANSITIONING sends the trackData fields once, keeping the last stable status"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+    driver.handleAvtNotification(avtBody('<TransportState val="PLAYING"/><AVTransportURI val="x-rincon-queue:RINCON_TEST#0"/>' +
+      '<CurrentTrackURI val="x-sonos-http:a.mp4"/><CurrentTrackMetaData val="' + trackDataDidl('A', 'B', 'C', '') + '"/>'))
+    sent.clear()
+
+    when: 'Sonos reports the next track while transitioning, then playing'
+    driver.handleAvtNotification(avtBody('<TransportState val="TRANSITIONING"/><CurrentTrackURI val="x-sonos-http:b.mp4"/>' +
+      '<CurrentTrackMetaData val="' + trackDataDidl('Next', 'B', 'C', '') + '"/>'))
+    driver.handleAvtNotification(avtBody('<TransportState val="PLAYING"/>'))
+
+    then:
+    trackDataFieldsSent(sent).size() == 1
+    trackDataFieldsSent(sent)[0].name == 'Next'
+    trackDataFieldsSent(sent)[0].status == 'playing'
+  }
+
+  def "Sonos connection-status tokens in the track metadata never produce another trackData"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+    Closure didl = { String streamContent ->
+      String raw = '<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" ' +
+        'xmlns:r="urn:schemas-rinconnetworks-com:metadata-1-0/" xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/">' +
+        "<item id=\"-1\"><r:streamContent>${streamContent}</r:streamContent><dc:title>Largo</dc:title>" +
+        '<upnp:class>object.item.audioItem.musicTrack</upnp:class></item></DIDL-Lite>'
+      StringEscapeUtils.escapeXml10(raw)
+    }
+    driver.handleAvtNotification(avtBody('<TransportState val="PLAYING"/><AVTransportURI val="x-rincon-queue:RINCON_TEST#0"/>' +
+      '<CurrentTrackURI val="x-sonos-http:b.mp4"/><CurrentTrackMetaData val="' + didl('') + '"/>'))
+    sent.clear()
+
+    when: 'Sonos flips the stream status while the track starts'
+    driver.handleAvtNotification(avtBody('<CurrentTrackMetaData val="' + didl('ZPSTR_CONNECTING') + '"/>'))
+    driver.handleAvtNotification(avtBody('<CurrentTrackMetaData val="' + didl('') + '"/>'))
+
+    then:
+    trackDataFieldsSent(sent).isEmpty()
+
+    when: 'radio now-playing text is real content'
+    driver.handleAvtNotification(avtBody('<CurrentTrackMetaData val="' + didl('Joel Bracken - We See') + '"/>'))
+
+    then:
+    trackDataFieldsSent(sent).size() == 1
+    trackDataFieldsSent(sent)[0].trackMetaData.contains('Joel Bracken - We See')
+  }
+
+  def "connection-status tokens are removed from the raw track metadata: #input"() {
+    expect:
+    driver.stripTransientStreamContent(input) == expected
+
+    where:
+    input                                                            || expected
+    null                                                             || null
+    '<r:streamContent>ZPSTR_CONNECTING</r:streamContent><x/>'        || '<r:streamContent></r:streamContent><x/>'
+    '<r:streamContent>ZPSTR_BUFFERING</r:streamContent>'             || '<r:streamContent></r:streamContent>'
+    '<r:streamContent>Artist - Song</r:streamContent>'               || '<r:streamContent>Artist - Song</r:streamContent>'
+    '<dc:title>ZPSTR_CONNECTING</dc:title>'                          || '<dc:title>ZPSTR_CONNECTING</dc:title>'
+  }
+
+  def "a metadata-only notification after a code save sends no trackData fields"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+
+    when: 'a radio title update arrives before any transport URI was observed in this code load'
+    driver.handleAvtNotification(avtBody('<CurrentTrackMetaData val="' + trackDataDidl('Song', 'Artist', '', '') + '"/>'))
+
+    then:
+    trackDataFieldsSent(sent).isEmpty()
+  }
+
+  def "before transportURI is published, the persisted source is the transport URI the previous version kept in audioSource"() {
+    given:
+    driver.runtimeState.remove('playbackSourceUri')
+    driver.device.currentValues.remove('transportURI')
+    driver.device.currentValues.audioSource = 'x-sonos-vli:RINCON_TEST:1,airplay:x'
+
+    expect:
+    driver.getPlaybackSourceUri() == 'x-sonos-vli:RINCON_TEST:1,airplay:x'
+    driver.isCurrentAirPlayAudioSource()
+
+    when:
+    driver.device.currentValues.transportURI = 'x-rincon-queue:RINCON_TEST#0'
+
+    then:
+    driver.getPlaybackSourceUri() == 'x-rincon-queue:RINCON_TEST#0'
+  }
+
+  def "empty current track metadata produces empty trackData fields"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+
+    when:
+    driver.handleAvtNotification(avtBody('<AVTransportURI val=""/><CurrentTrackURI val=""/><CurrentTrackMetaData val=""/>'))
+
+    then:
+    trackDataFieldsSent(sent).last() == [:]
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lifecycle: preference saves, resend after an app restart, follower transitions.
+  // ---------------------------------------------------------------------------
+
+  def "saving preferences hands the app the new preferences before asking it to republish, and clears disabled track data"() {
+    given:
+    List<String> calls = []
+    driver.metaClass.getParent = { -> new Expando(
+      playerPreferencesUpdated: { Map payload -> calls << "preferences:disableTrackDataEvents=${payload.preferences.disableTrackDataEvents}".toString() },
+      playerAppRequest: { Map payload -> calls << "request:${payload.action}".toString(); true }) }
+    driver.settings.disableTrackDataEvents = true
+    driver.device.currentValues.trackData = '{"name":"Old"}'
+
+    when:
+    driver.updated()
+
+    then:
+    calls.findAll { String call -> call.startsWith('preferences:') || call == 'request:needCurrentlyPlayingStates' } ==
+      ['preferences:disableTrackDataEvents=true', 'request:needCurrentlyPlayingStates']
+    driver.device.currentValues.trackData == '{}'
+  }
+
+  def "a resend for a restarted app includes the source attributes and the trackData fields"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+    driver.handleAvtNotification(avtBody('<TransportState val="PLAYING"/>' +
+      '<AVTransportURI val="x-sonosapi-stream:s1"/><AVTransportURIMetaData val="' + radioDidl('JAZZ.FM91') + '"/>' +
+      '<CurrentTrackURI val="aac://jazz/live"/><CurrentTrackMetaData val="' + trackDataDidl('Take Five', 'Brubeck', 'Time Out', '') + '"/>'))
+    sent.clear()
+
+    when:
+    driver.resendAvtSnapshot()
+
+    then:
+    sent*.name.containsAll(['audioSource', 'transportURI', 'currentStationName', 'trackDataFields', 'playbackSourceUri'])
+    latestSourceValues(sent) == [audioSource: 'aac://jazz/live', transportURI: 'x-sonosapi-stream:s1', currentStationName: 'JAZZ.FM91']
+    trackDataFieldsSent(sent).last().name == 'Take Five'
+  }
+
+  def "a player that joins a group forgets its station and track bindings and reports a full set when it leaves"() {
+    given:
+    List<Map> sent = captureParentAvtEvents()
+    driver.metaClass.getParent = { -> new Expando(
+      putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence -> sent.addAll(events.collect { new LinkedHashMap(it) }) },
+      requestCoordinatorEvents: { String rincon, String dni -> }) }
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-sonosapi-stream:s1"/><AVTransportURIMetaData val="' +
+      radioDidl('JAZZ.FM91') + '"/><CurrentTrackURI val="aac://jazz/live"/><CurrentTrackMetaData val="' +
+      trackDataDidl('Take Five', 'Brubeck', 'Time Out', '') + '"/>'))
+
+    when: 'it follows another coordinator'
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-rincon:RINCON_COORD01400"/>'))
+
+    then:
+    ['stationBinding', 'trackMetadataBinding', 'metadataParseCache', 'lastTransportPlaybackSnapshot', 'avtSentValues'].every { String key ->
+      !driver.runtimeState.containsKey(key)
+    }
+
+    when: 'it leaves the group and reports the same station again'
+    sent.clear()
+    driver.handleAvtNotification(avtBody('<AVTransportURI val="x-sonosapi-stream:s1"/><AVTransportURIMetaData val="' +
+      radioDidl('JAZZ.FM91') + '"/><CurrentTrackURI val="aac://jazz/live"/><CurrentTrackMetaData val="' +
+      trackDataDidl('Take Five', 'Brubeck', 'Time Out', '') + '"/>'))
+
+    then: 'every derived value is sent again, because the app showed the coordinator\'s values while it followed'
+    latestSourceValues(sent) == [audioSource: 'aac://jazz/live', transportURI: 'x-sonosapi-stream:s1', currentStationName: 'JAZZ.FM91']
+    trackDataFieldsSent(sent).last().station == 'JAZZ.FM91'
   }
 
   def "fallback announcements treat zero as omitted and minus one as explicit zero"() {
@@ -9978,7 +10888,7 @@ class SonosAdvPlayerSpec extends Specification {
     given:
     captureParentAudioClipRequests()
     driver.metaClass.textToSpeech = { String text, String voice -> [uri: 'http://example.test/tts.mp3', duration: 2] as LinkedHashMap }
-    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', audioSource: 'x-sonos-vli:RINCON_TEST:1,airplay:123'])
+    driver.device.currentValues.putAll([isGrouped: 'off', isGroupCoordinator: 'on', transportURI: 'x-sonos-vli:RINCON_TEST:1,airplay:123'])
     driver.device.dataValues.capabilities = 'AUDIO_CLIP'
     driver.device.dataValues.announcementCommandModes = JsonOutput.toJson([(command): 'alwaysCoordinatorStream'])
 

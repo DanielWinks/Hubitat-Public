@@ -23,10 +23,12 @@ below, so pointing the script at another hub starts with a full push.
 
 On startup the log is read back to decide what to push:
 
-- If the last recorded result for every SAC file is a success (or
-  there is no usable log yet), all 13 files are pushed.
-- If any file's last result is a failure (or is missing from the log),
-  only those files are attempted, so a failed run can be retried
+- If no SAC file's last recorded result is a failure (or there is no
+  usable log yet), every file is pushed. A file missing from the log,
+  such as a newly added one, always means a full push, so the files it
+  depends on are never skipped.
+- Otherwise, if any file's last result is a failure, only those are
+  attempted, so a failed run can be retried
   quickly. Once that retry makes every file successful, the following
   run goes back to a full push.
 
@@ -63,12 +65,14 @@ SAC_FILES = [
     ("Drivers/Component/SonosAdvBatteryStats.groovy", "driver"),
     ("Drivers/Component/SonosAdvFavorites.groovy", "driver"),
     ("Drivers/Component/SonosAdvPlaylist.groovy", "driver"),
+    ("Drivers/Component/SonosAdvPreset.groovy", "driver"),
     ("Drivers/Component/SonosAdvQueue.groovy", "driver"),
     ("Drivers/Component/SonosAdvSecondaries.groovy", "driver"),
     ("Drivers/Component/SonosAdvSleepTimer.groovy", "driver"),
     ("Drivers/Component/SonosAdvSnapshot.groovy", "driver"),
     ("Apps/SonosAdvancedFavoritesApp.groovy", "app"),
     ("Apps/SonosAdvancedPlaylistsApp.groovy", "app"),
+    ("Apps/SonosAdvancedPresetsApp.groovy", "app"),
     ("Apps/SonosAdvancedDiscoveryApp.groovy", "app"),
 ]
 
@@ -771,16 +775,19 @@ def select_targets(last_statuses):
     (relpath, code_type) to attempt this run and mode_line describes
     the decision for the terminal:
 
-    - No failures/missing in the log (or no log): full push.
-    - Otherwise: retry only the files whose last result was a failure
-      or that never appear in the log.
+    - No log, or any file missing from it (newly added): full push,
+      as a new file may depend on changes in files already pushed.
+    - No failures in the log: full push.
+    - Otherwise: retry only the files whose last result was a failure.
     """
-    retry = [(r, t) for (r, t) in SAC_FILES if last_statuses.get(r) != "success"]
+    retry = [(r, t) for (r, t) in SAC_FILES if last_statuses.get(r) == "failed"]
 
     if not last_statuses:
         return list(SAC_FILES), "Full publish (no prior log)"
+    if any(r not in last_statuses for (r, _) in SAC_FILES):
+        return list(SAC_FILES), "Full publish (new files not in the log)"
     if not retry:
-        return list(SAC_FILES), f"Full publish (last log shows {len(SAC_FILES)}/{len(SAC_FILES)} success)"
+        return list(SAC_FILES), "Full publish (no failures in the last log)"
     return retry, f"Retry {len(retry)} file(s) from last run (skipping {len(SAC_FILES) - len(retry)} already successful)"
 
 

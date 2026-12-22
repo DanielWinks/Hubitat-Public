@@ -820,6 +820,7 @@ metadata {
   attribute 'currentArtistName', 'string'
   attribute 'currentFavorite', 'string'
   attribute 'currentPlaylist', 'string'
+  attribute 'currentStationName', 'string'
   attribute 'currentTrackDuration', 'string'
   attribute 'currentTrackName', 'string'
   attribute 'currentTrackNumber', 'number'
@@ -827,6 +828,7 @@ metadata {
   attribute 'nextArtistName', 'string'
   attribute 'nextTrackAlbumArtURI', 'string'
   attribute 'nextTrackName', 'string'
+  attribute 'transportURI', 'string'
 
   // Playback state and modes
   attribute 'currentCrossfadeMode', 'enum', ['on', 'off']
@@ -1046,6 +1048,34 @@ metadata {
 @Field static final String TRANSPORT_ACTIVE_KEY = 'activeTransportCommand'
 @Field static final String TRANSPORT_DRAIN_SCHEDULED_KEY = 'transportCommandDrainScheduled'
 @Field static final String TRANSPORT_STATUS_SNAPSHOT_KEY = 'transportStatusSnapshot'
+// The playback source this coordinator last classified from its own AVTransport (runtime key and internal AVT event
+// name). Announcement policy reads it instead of the published audioSource attribute; the app keeps the event in its
+// AVT memory and never publishes it.
+@Field static final String PLAYBACK_SOURCE_RUNTIME_KEY = 'playbackSourceUri'
+@Field static final String PLAYBACK_SOURCE_AVT_EVENT = 'playbackSourceUri'
+// The transport URI the published currentStationName belongs to: [uri, name]. Lets a URI that Sonos repeats without its
+// metadata keep its station, while a new URI never inherits the previous station's metadata.
+@Field static final String STATION_BINDING_RUNTIME_KEY = 'stationBinding'
+// Snapshot fields the public source attributes (audioSource, transportURI, currentStationName) are derived from.
+@Field static final List<String> SOURCE_SNAPSHOT_FIELDS = ['currentUri', 'trackUri', 'currentUriClass', 'currentUriMetaData',
+  'enqueuedUri', 'enqueuedUriMetaData'].asImmutable()
+// Snapshot fields the internal trackData fields are derived from (the source fields plus track and transport state).
+// Groovy 2.4 cannot refer to another @Field in a @Field initializer, so the source fields are repeated here.
+@Field static final List<String> TRACK_DATA_SNAPSHOT_FIELDS = ['currentUri', 'trackUri', 'currentUriClass',
+  'currentUriMetaData', 'enqueuedUri', 'enqueuedUriMetaData', 'trackMetaData', 'track', 'transportState'].asImmutable()
+// The 0.11.7 trackData fields, derived from the merged snapshot. Internal AVT data: the app formats the trackData JSON
+// for each destination from it (its own disable and include-metadata preferences) and never publishes it as is.
+@Field static final String TRACK_DATA_FIELDS_AVT_EVENT = 'trackDataFields'
+// The track identity (track URI, else transport URI) the current track metadata belongs to: [identity].
+@Field static final String TRACK_METADATA_BINDING_RUNTIME_KEY = 'trackMetadataBinding'
+// Last parsed DIDL per snapshot field ([raw, parsed]); derived values re-read unchanged metadata on every notification.
+@Field static final String METADATA_PARSE_CACHE_RUNTIME_KEY = 'metadataParseCache'
+// The last transport state other than TRANSITIONING. trackData.status keeps it during a track change, as 0.11.7 did by
+// ignoring TRANSITIONING notifications, so a track change does not publish trackData twice.
+@Field static final String TRACK_DATA_STABLE_STATE_RUNTIME_KEY = 'trackDataStableState'
+// Transport URI schemes of radio streams; their transport metadata title is the station name.
+@Field static final List<String> RADIO_SOURCE_URI_PREFIXES = ['x-sonosapi-stream:', 'x-sonosapi-radio:', 'x-sonosapi-hls:',
+  'x-rincon-mp3radio:', 'aac:', 'hls-radio:'].asImmutable()
 @Field static final Integer TRACK_POSITION_POLL_INTERVAL_SECONDS = 5
 @Field static final String TRACK_POSITION_POLL_TOKEN_KEY = 'trackPositionPollToken'
 @Field static final Integer POSITION_WATCHDOG_SECONDS = 15
@@ -1139,23 +1169,20 @@ metadata {
 @Field static ConcurrentHashMap<String, String> wsSubscriptionStatus = new ConcurrentHashMap<String, String>()
 @Field static ConcurrentHashMap<String, groovy.json.JsonSlurper> jsonSlurpers = new ConcurrentHashMap<String, groovy.json.JsonSlurper>()
 @Field static java.util.Random rand = new java.util.Random()
-@Field static Map SOURCES = [
-  "\$": "None",
-  "x-file-cifs:": "Library",
-  "x-rincon-mp3radio:": "Radio",
-  "x-sonosapi-stream:": "Radio",
-  "x-sonosapi-radio:": "Radio",
-  "x-sonosapi-hls:": "Radio",
-  "x-sonos-http:sonos": "Radio",
-  "aac:": "Radio",
-  "hls-radio:": "Radio",
-  "https?:": "File",
-  "x-rincon-stream:": "LineIn",
-  "x-sonos-htastream:": "TV",
-  "x-sonos-vli:.*,airplay:": "Airplay",
-  "x-sonos-vli:.*,spotify:": "Spotify",
-  "x-rincon-queue": "Sonos Q"
-]
+// trackData.audioSource labels by transport URI, first match wins. 0.11.7 looked these up by the text before the first
+// ':' against keys that included the ':' (or were patterns), so most sources came out null.
+@Field static final List<List<String>> TRACK_DATA_SOURCE_LABELS = [
+  ['^$', 'None'],
+  ['^x-file-cifs:', 'Library'],
+  ['^x-sonos-http:sonos', 'Radio'],
+  ['^(x-rincon-mp3radio|x-sonosapi-stream|x-sonosapi-radio|x-sonosapi-hls|aac|hls-radio):', 'Radio'],
+  ['^https?:', 'File'],
+  ['^x-rincon-stream:', 'LineIn'],
+  ['^x-sonos-htastream:', 'TV'],
+  ['^x-sonos-vli:.*,airplay:', 'Airplay'],
+  ['^x-sonos-vli:.*,spotify:', 'Spotify'],
+  ['^x-rincon-queue', 'Sonos Q']
+].asImmutable()
 @Field static final Integer RESUB_INTERVAL = 3600
 @Field static final List<String> MEDIA_SOURCE_URI_PREFIXES = [
     'x-rincon-queue:', 'http:', 'https:', 'x-rincon-mp3radio:', 'x-sonos-http:',
@@ -1210,6 +1237,8 @@ metadata {
 // grouped multi-player update by the order Sonos reports the group members.
 @Field static ConcurrentHashMap<String, Integer> pendingGroupedPlayerVolumes = new ConcurrentHashMap<String, Integer>()
 @Field static final Integer GROUPED_PLAYER_VOLUME_STAGGER_MS = 250
+// Token of the preset volume request whose success unmutes the player, by player ID; a newer mute or volume 0 drops it.
+@Field static ConcurrentHashMap<String, String> pendingPresetUnmutes = new ConcurrentHashMap<String, String>()
 
 @Field static ConcurrentHashMap<String, Map> groupVolumeFadeState = new ConcurrentHashMap<String, Map>()
 @Field static ConcurrentHashMap<String, Long> lastGroupVolumeFadeCallTime = new ConcurrentHashMap<String, Long>()
@@ -1287,6 +1316,8 @@ metadata {
   'albumArtMedium',
   'albumArtLarge',
   'audioSource',
+  'transportURI',
+  'currentStationName',
   'audioInputFormat',
   'currentAlbumName',
   'currentTrackName',
@@ -1365,6 +1396,20 @@ metadata {
 /** Called by the parent app once per code revision (app and drivers always ship together). */
 void applyCodeRevisionMigration() {
   pruneOrphanedDriverPersistence()
+  seedTransportUriFromAudioSource()
+}
+
+/**
+ * Before transportURI existed, audioSource carried the transport source. Copy it once so announcement policy keeps a
+ * persisted source after the upgrade, but only while audioSource still holds the old meaning: once this code load has
+ * observed a transport URI, audioSource is the track URI and transportURI arrives on its own.
+ */
+void seedTransportUriFromAudioSource() {
+  if(device.currentValue('transportURI') != null) { return }
+  Map snapshot = getLastTransportPlaybackSnapshot()
+  if(snapshot != null && (snapshot.containsKey('currentUri') || snapshot.containsKey('trackUri'))) { return }
+  String legacy = device.currentValue('audioSource')?.toString()
+  if(legacy && legacy != 'Not Available') { device.sendEvent(name: 'transportURI', value: legacy) }
 }
 
 Map<String, Object> pruneOrphanedDriverPersistence() {
@@ -1498,8 +1543,10 @@ void installed() {
   sendPlayerPreferencesToParent()
 }
 void updated() {
-  handleSettingsUpdate()
+  // The app formats the republish requested by handleSettingsUpdate with the stored preferences, from a callback that
+  // can run before this execution ends, so it must hold the new preferences first.
   sendPlayerPreferencesToParent()
+  handleSettingsUpdate()
 }
 
 void initialize() {
@@ -1683,6 +1730,9 @@ void handleSettingsUpdate() {
   synchronizeTrackPositionPreference()
   migrationCleanup()
   pruneOrphanedDriverPersistence()
+  // As 0.11.7 did on every save: a newly disabled trackData or artist/album/track attribute is cleared now, not at
+  // the next initialization.
+  clearDisabledTrackAttributes()
   if(getId()) {
     groupsRegistryInitialization()
     favoritesMapInitialization()
@@ -1737,6 +1787,11 @@ void preparePlayerInitializationTimed(Boolean preserveZgtOwned) {
   synchronized(runtimeState) {
     cancelPositionPoll()
     runtimeState.remove('lastTransportPlaybackSnapshot')
+    runtimeState.remove(PLAYBACK_SOURCE_RUNTIME_KEY)
+    runtimeState.remove(STATION_BINDING_RUNTIME_KEY)
+    runtimeState.remove(TRACK_METADATA_BINDING_RUNTIME_KEY)
+    runtimeState.remove(METADATA_PARSE_CACHE_RUNTIME_KEY)
+    runtimeState.remove(TRACK_DATA_STABLE_STATE_RUNTIME_KEY)
     runtimeState.remove(TRANSPORT_STATUS_SNAPSHOT_KEY)
     runtimeState.remove('avtMatchKeys')
     runtimeState.remove('latestMatchSeq')
@@ -2872,7 +2927,26 @@ Boolean isAirPlayAudioSource(String audioSource) {
 
 /** A stream replaces an AirPlay session and UPnP cannot restore it, so announcements overlay AirPlay in every mode. */
 Boolean isCurrentAirPlayAudioSource() {
-  return isAirPlayAudioSource(device.currentValue('audioSource')?.toString())
+  return isAirPlayAudioSource(getPlaybackSourceUri())
+}
+
+/**
+ * The playback source internal decisions use (AirPlay overlay, HDMI signal policy, takeover fallback, diagnostics):
+ * the source this player last classified from its own AVTransport, whatever the published audioSource attribute
+ * shows. Before this code load has observed a transport (after a code save or hub restart), or while the player is a
+ * follower, it is the persisted attribute that carries the transport source.
+ */
+String getPlaybackSourceUri() {
+  Object observed = runtimeState[PLAYBACK_SOURCE_RUNTIME_KEY]
+  if(observed != null) { return observed.toString() }
+  return getPersistedPlaybackSourceUri()
+}
+
+/** The published attribute holding the transport source; the only place internal policy reads it. */
+String getPersistedPlaybackSourceUri() {
+  // Until the first transport report after the upgrade sets transportURI, audioSource still holds the transport URI
+  // the previous version published (the revision 7 seed can run before this driver is installed).
+  return (device.currentValue('transportURI') ?: device.currentValue('audioSource'))?.toString()
 }
 
 String getAnnouncementModeForCommand(String commandKey = 'speak') {
@@ -2894,7 +2968,7 @@ Boolean shouldUseAnnouncementAudioClip(String commandKey = 'speak') {
   String mode = getAnnouncementModeForCommand(commandKey)
   if(mode == 'alwaysNonInterrupting') { return true }
   if(mode == 'alwaysCoordinatorStream') { return false }
-  String audioSource = device.currentValue('audioSource')?.toString()
+  String audioSource = getPlaybackSourceUri()
   if(isAirPlayAudioSource(audioSource)) { return true }
   String status = device.currentValue('status')?.toString()?.toLowerCase(Locale.ROOT)
   String transportStatus = device.currentValue('transportStatus')?.toString()?.toLowerCase(Locale.ROOT)
@@ -3421,6 +3495,12 @@ private Long transportSnapshotFieldVersion(String field) {
   return raw instanceof Number ? ((Number)raw).longValue() : 0L
 }
 
+/** The observation sequence of the notification that last set a transport field (-1 when none has). */
+private Long transportFieldObservedSequence(String field) {
+  Object raw = runtimeState.avtFieldMarks instanceof Map ? ((Map)runtimeState.avtFieldMarks)["transport:${field}".toString()] : null
+  return raw instanceof Number ? ((Number)raw).longValue() : -1L
+}
+
 private void dispatchAnnouncementSnapshotCapture(String token) {
   if(!token) { return }
   String host = getLocalUpnpHostForGroupOperation()
@@ -3871,12 +3951,12 @@ Boolean isExternalPlaybackActive(String ownedUri, Object original = null, Map ob
     if(originals.contains(identity)) { return false }
     return true
   }
-  // The transport was observed and carries no identity (cleared); the published audioSource attribute lags
-  // the transport, so it is consulted only when no transport has been observed at all.
+  // The transport was observed and carries no identity (cleared); the persisted playback source lags the
+  // transport, so it is consulted only when no transport has been observed at all.
   if(snapshot != null && (snapshot.containsKey('trackUri') || snapshot.containsKey('currentUri'))) { return false }
   String playing = runtimeState.playbackState?.toString()
   if(!(playing in ['PLAYBACK_STATE_PLAYING', 'PLAYBACK_STATE_BUFFERING'])) { return false }
-  String audioSource = device.currentValue('audioSource')?.toString()
+  String audioSource = getPlaybackSourceUri()
   return audioSource != null && audioSource != 'Not Available' && ownedUri != null && audioSource != ownedUri
 }
 
@@ -4340,6 +4420,53 @@ void devicePlayTrack(String uri, BigDecimal volume = null) {
 void mute(){ playerSetPlayerMute(true) }
 @CompileStatic
 void unmute(){ playerSetPlayerMute(false) }
+
+/**
+ * Preset activation: send the volume now, bypassing the grouped-volume stagger. With unmute, the speaker is unmuted
+ * only once Sonos accepts the volume, so it never becomes audible at its previous level. confirm is returned to the
+ * parent with the outcome; the parent holds the preset's playback until Sonos accepts the volume.
+ */
+void setPresetLevel(BigDecimal level, Boolean unmute, Map confirm = null) {
+  if(confirm != null && !getLocalUpnpHost()) {
+    reportPresetVolume(confirm, 'the volume was not sent because this player has no known IP address')
+    return
+  }
+  String playerId = getId()
+  synchronized(volumeLock(playerId)) {
+    cancelVolumeFade()
+    cancelPendingUnmutes([playerId])
+    String unmuteToken = unmute ? UUID.randomUUID().toString() : null
+    if(unmuteToken) { pendingPresetUnmutes.put(playerId ?: '', unmuteToken) }
+    playerSetPlayerVolume(Math.max(0, Math.min(100, roundVolume(level))), [unmuteToken: unmuteToken, confirm: confirm])
+  }
+}
+
+/**
+ * The preset volume was accepted: unmute, unless a newer command replaced the request. A failure leaves the speaker
+ * muted. Either way the parent gets the outcome; it repeats a volume that is not confirmed in time.
+ */
+void presetVolumeCallback(AsyncResponse response, Map data) {
+  localControlCallback(response, data)
+  Boolean accepted = response?.status == 200 && !response.hasError()
+  String playerId = getId()
+  // Claim and send under the player's lock, so a newer mute is always sent after this unmute or cancels it.
+  synchronized(volumeLock(playerId)) {
+    Boolean current = pendingPresetUnmutes.remove(playerId ?: '', data?.unmuteToken?.toString() ?: '')
+    if(current && accepted) { playerSetPlayerMute(false) }
+  }
+  // Outside the player's lock: the parent app is never called under a driver lock.
+  if(data?.confirm instanceof Map) { reportPresetVolume((Map)data.confirm, accepted ? null : describeSoapFailure(response)) }
+}
+
+/** Tell the parent whether Sonos accepted a preset volume; error says why not, null means it did. */
+void reportPresetVolume(Map confirm, String error) {
+  timedParentCall('presetVolumeResult') { parent?.presetVolumeResult(confirm + [error: error]) }
+}
+
+void cancelPendingUnmutes(List<String> playerIds) {
+  playerIds.each { String id -> synchronized(volumeLock(id)) { pendingPresetUnmutes.remove(id ?: '') } }
+}
+
 Object volumeLock(String deviceId) {
   String key = deviceId ?: ''
   Object lock = volumeLocks.get(key)
@@ -4358,6 +4485,7 @@ void setLevel(BigDecimal level, BigDecimal duration = null) {
 
 private void setLevelLocked(BigDecimal level, BigDecimal duration) {
   Integer targetVolume = Math.max(0, Math.min(100, roundVolume(level)))
+  if(targetVolume == 0) { cancelPendingUnmutes([getId()]) }
   if(duration == null || duration <= 0) {
     cancelVolumeFade()
     dispatchPlayerVolume(targetVolume)
@@ -4651,6 +4779,8 @@ void setGroupVolume(BigDecimal level, BigDecimal duration = null) {
     requestParentCoordinatorCommand('setGroupVolume', [level, duration])
     return
   }
+  // Before taking this player's lock: cancelling takes each member's lock, and two are never held at once.
+  if(roundVolume(level) <= 0) { cancelPendingUnmutes([getId()] + getGroupPlayerIds()) }
   synchronized(volumeLock(getId())) { setGroupVolumeLocked(level, duration, isCoord) }
 }
 
@@ -5920,11 +6050,15 @@ Map<String, Map> avtSentValues() {
   }
 }
 
-/** Keep only events whose value differs from what was last sent, and record them under this stamp. */
-List<Map> claimChangedAvtEvents(List<Map> outgoing, Long sequence) {
+/**
+ * Keep only events whose value differs from what was last sent, and record them under this stamp. floorSequence is the
+ * notification the events came from (default: the stamp itself); events from a notification at or below the follower
+ * floor are dropped, so values derived from coordinator-era state never follow a follower transition.
+ */
+List<Map> claimChangedAvtEvents(List<Map> outgoing, Long sequence, Long floorSequence = null) {
   List<Map> changed = []
   synchronized(runtimeState) {
-    if(sequence <= ((runtimeState.avtFloor ?: -1L) as Long)) { return changed }
+    if((floorSequence ?: sequence) <= ((runtimeState.avtFloor ?: -1L) as Long)) { return changed }
     Map<String, Map> sent = avtSentValues()
     outgoing.each { Map event ->
       String name = event?.name?.toString()
@@ -5958,7 +6092,13 @@ void clearAvtSentValues(List<String> names) {
   }
 }
 
-void sendAvtToParent(List<Map> events, Map matchKeys, Boolean rematch = false, Map observedStamp = null) {
+/**
+ * Send AVT events to the parent in one call. derivedEvents (values derived from the merged snapshot) carry their own
+ * sequence, derivedStamp, taken under the lock that merged the snapshot; the app gates each event by its own sequence,
+ * so one notification makes one parent call and one scheduled job.
+ */
+void sendAvtToParent(List<Map> events, Map matchKeys, Boolean rematch = false, Map observedStamp = null,
+    List<Map> derivedEvents = null, Map derivedStamp = null) {
   if(parent == null) { return }
   Map stamp = observedStamp ?: stampParentPayload([:])
   Long seq = (stamp.sequence as Long) ?: 0L
@@ -6006,9 +6146,17 @@ void sendAvtToParent(List<Map> events, Map matchKeys, Boolean rematch = false, M
       outgoing.addAll(matchEvents)
     }
   }
-  if(!outgoing.isEmpty()) {
+  if(!outgoing.isEmpty() || derivedEvents) {
     // Sonos repeats unchanged state in every NOTIFY; resending it only makes the app publish events that change nothing.
-    outgoing = claimChangedAvtEvents(outgoing, seq)
+    outgoing = outgoing.isEmpty() ? outgoing : claimChangedAvtEvents(outgoing, seq)
+    if(derivedEvents && derivedStamp != null) {
+      Long derivedSeq = (derivedStamp.sequence as Long) ?: 0L
+      claimChangedAvtEvents(derivedEvents, derivedSeq, seq).each { Map event ->
+        Map tagged = new LinkedHashMap(event)
+        tagged.sequence = derivedSeq
+        outgoing << tagged
+      }
+    }
     if(!outgoing.isEmpty()) {
       postAvtToParent(outgoing, stamp)
     } else {
@@ -6403,6 +6551,13 @@ private Map orderedAvtFields(String kind, Map delta, Long sequence) {
     String field = "${kind}:${key}".toString()
     if(marks[field] != null && (marks[field] as Long) >= sequence) { return false }
     marks[field] = sequence
+    // Source identity: the sequence at which the URI last changed value. A repeat of the same URI keeps it, so
+    // metadata observed between the change and the repeat still belongs to the source.
+    if(kind == 'transport' && key in ['currentUri', 'trackUri'] &&
+        (!marks.containsKey("${field}:value".toString()) || marks["${field}:value".toString()] != value?.toString())) {
+      marks["${field}:value".toString()] = value?.toString()
+      marks["${field}:changed".toString()] = sequence
+    }
     return true
   }
 }
@@ -6545,6 +6700,8 @@ void handleAvtNotification(String xmlBody, Map observedStamp = null) {
   if(avt == null) { return }
   Long seq = stamp.sequence as Long
   Boolean enqueuedAnnouncementAvt = false
+  Map sourceStamp = null
+  List<Map> sourceEvents = null
   synchronized(runtimeState) {
     if(seq <= ((runtimeState.avtFloor ?: -1L) as Long)) { return }
     Long latest = (runtimeState.latestAvt ?: -1L) as Long
@@ -6556,6 +6713,11 @@ void handleAvtNotification(String xmlBody, Map observedStamp = null) {
       runtimeState.remove('latestMatchSeq')
       runtimeState.remove('avtFieldMarks')
       runtimeState.remove('lastTransportPlaybackSnapshot')
+      runtimeState.remove(PLAYBACK_SOURCE_RUNTIME_KEY)
+      runtimeState.remove(STATION_BINDING_RUNTIME_KEY)
+      runtimeState.remove(TRACK_METADATA_BINDING_RUNTIME_KEY)
+      runtimeState.remove(METADATA_PARSE_CACHE_RUNTIME_KEY)
+      runtimeState.remove(TRACK_DATA_STABLE_STATE_RUNTIME_KEY)
       runtimeState.remove('transportSnapshotFieldVersions')
       runtimeState.remove('pendingAnnouncementAvtEvents')
       runtimeState.remove(AVT_SENT_RUNTIME_KEY)
@@ -6569,11 +6731,32 @@ void handleAvtNotification(String xmlBody, Map observedStamp = null) {
       cancelPositionPoll()
     } else {
       Map delta = orderedAvtFields('transport', (Map)avt.transport, seq)
+      // As in the snapshot: a new transport URI without its own track or enqueued identifiers must not keep the old
+      // source's favorite match, or a preset would stay On (and its Off stop the new source).
+      if(delta.containsKey('currentUri') && transportFieldObservedSequence('currentUri:changed') == seq) {
+        Map keys = (Map)avt.matchKeys
+        ['currentUri', 'enqueuedUri', 'currentResourceId', 'enqueuedResourceId'].each { String key ->
+          if(!keys.containsKey(key)) { keys[key] = '' }
+        }
+      }
       if(!delta.isEmpty()) {
         Map snapshot = recordTransportPlaybackSnapshot(delta)
         String observedTrackDuration = delta.trackDuration?.toString()
-        if(delta.keySet().any { Object key -> key in ['currentUri', 'trackUri', 'currentUriClass'] }) {
-          observeUpnpPlaybackSource(snapshot)
+        if(delta.keySet().any { Object key -> key in TRACK_DATA_SNAPSHOT_FIELDS }) {
+          List<Map> derived = buildSnapshotDerivedEvents(snapshot)
+          if(delta.keySet().any { Object key -> key in ['currentUri', 'trackUri', 'currentUriClass'] }) {
+            String classified = observeUpnpPlaybackSource(snapshot)
+            if(classified != null) {
+              runtimeState[PLAYBACK_SOURCE_RUNTIME_KEY] = classified
+              derived << [name: PLAYBACK_SOURCE_AVT_EVENT, value: classified]
+            }
+          }
+          if(!derived.isEmpty()) {
+            // Derived from the merged snapshot, so stamped here, under the lock that merged it: the app orders these
+            // values by merge order even when an older notification completed the snapshot after a newer one.
+            sourceStamp = stampParentPayload([:])
+            sourceEvents = derived
+          }
         }
         if(delta.playMode) { observePlayMode(delta.playMode.toString()) }
         String playbackState = mapTransportStateToPlaybackState(delta.transportState?.toString())
@@ -6630,7 +6813,180 @@ void handleAvtNotification(String xmlBody, Map observedStamp = null) {
     requestCoordinatorEventsFromParent(avt.coordinatorRincon.toString())
     return
   }
-  sendAvtToParent((List<Map>)avt.events, (Map)avt.matchKeys, false, stamp)
+  // Only values that changed reach the app (claimChangedAvtEvents). The app publishes the source attributes to the
+  // coordinator, its followers and group devices, formats trackData per destination from trackDataFields, and keeps
+  // playbackSourceUri in its AVT memory without publishing it.
+  sendAvtToParent((List<Map>)avt.events, (Map)avt.matchKeys, false, stamp, sourceEvents, sourceStamp)
+}
+
+/**
+ * The public source attributes and the internal trackData fields, derived from the merged transport snapshot. Each is
+ * emitted only once its inputs have been observed in this code load, so a partial snapshot after a code save never
+ * overwrites a value with a guess. Call under the runtimeState lock that merged the snapshot.
+ */
+List<Map> buildSnapshotDerivedEvents(Map snapshot) {
+  List<Map> events = []
+  String localUpnpUrl = getLocalUpnpUrl()
+  String audioSource = deriveAudioSource(snapshot, localUpnpUrl)
+  if(audioSource != null) { events << [name: 'audioSource', value: audioSource] }
+  String transportUri = deriveTransportUri(snapshot)
+  if(transportUri != null) { events << [name: 'transportURI', value: transportUri] }
+  String station = resolveCurrentStationName(snapshot)
+  if(station != null) { events << [name: 'currentStationName', value: station] }
+  // trackData describes a source, so it waits for the transport URI as well as the track metadata: after a code save a
+  // metadata-only notification (a radio title update) must not publish a source of 'None'.
+  if(snapshot?.containsKey('trackMetaData') && snapshot.containsKey('currentUri')) {
+    Map trackSnapshot = snapshot
+    String transportState = snapshot.transportState?.toString()
+    if(transportState == 'TRANSITIONING') {
+      trackSnapshot = new LinkedHashMap(snapshot)
+      Object stable = runtimeState[TRACK_DATA_STABLE_STATE_RUNTIME_KEY]
+      if(stable != null) { trackSnapshot.transportState = stable } else { trackSnapshot.remove('transportState') }
+    } else if(transportState) {
+      runtimeState[TRACK_DATA_STABLE_STATE_RUNTIME_KEY] = transportState
+    }
+    Map<String, Object> fields = buildTrackDataFields(trackSnapshot, resolveCurrentTrackMetadata(snapshot), localUpnpUrl,
+        station == 'Not Available' ? null : station)
+    events << [name: TRACK_DATA_FIELDS_AVT_EVENT, value: fields]
+  }
+  return events
+}
+
+/** Parse DIDL for a snapshot field, reusing the last parse while the raw text is unchanged. Call under the lock. */
+Map<String, Object> parseSnapshotMetaData(String field, String raw) {
+  if(!raw) { return [:] }
+  Map cache = runtimeState[METADATA_PARSE_CACHE_RUNTIME_KEY] instanceof Map
+      ? (Map)runtimeState[METADATA_PARSE_CACHE_RUNTIME_KEY] : new LinkedHashMap()
+  Map entry = cache[field] instanceof Map ? (Map)cache[field] : null
+  if(entry != null && entry.raw == raw) { return (Map<String, Object>)entry.parsed }
+  Map<String, Object> parsed = parseAvtMetaData(raw)
+  Map updated = new LinkedHashMap(cache)
+  updated[field] = [raw: raw, parsed: parsed]
+  runtimeState[METADATA_PARSE_CACHE_RUNTIME_KEY] = updated
+  return parsed
+}
+
+/**
+ * The current track's parsed metadata, or empty when the snapshot's track metadata belongs to an earlier track or
+ * source. Metadata reported with or after the track and transport URIs is current; older metadata stays current only
+ * while the track identity (track URI, else transport URI) is unchanged. Call under the runtimeState lock.
+ */
+Map<String, Object> resolveCurrentTrackMetadata(Map snapshot) {
+  String identity = snapshot.trackUri?.toString() ?: snapshot.currentUri?.toString() ?: ''
+  Long metadataSequence = transportFieldObservedSequence('trackMetaData')
+  Boolean fresh = metadataSequence >= transportFieldObservedSequence('trackUri:changed') &&
+      metadataSequence >= transportFieldObservedSequence('currentUri:changed')
+  Map binding = runtimeState[TRACK_METADATA_BINDING_RUNTIME_KEY] instanceof Map
+      ? (Map)runtimeState[TRACK_METADATA_BINDING_RUNTIME_KEY] : null
+  if(fresh) {
+    runtimeState[TRACK_METADATA_BINDING_RUNTIME_KEY] = [identity: identity]
+  } else if(binding?.identity?.toString() != identity) {
+    return [:]
+  }
+  return parseSnapshotMetaData('trackMetaData', snapshot.trackMetaData?.toString())
+}
+
+/**
+ * The 0.11.7 trackData fields: an empty map when no track metadata is current. metaData and trackMetaData carry the raw
+ * DIDL; the app keeps them only for destinations that include metadata.
+ */
+@CompileStatic
+static Map<String, Object> buildTrackDataFields(Map snapshot, Map<String, Object> track, String localUpnpUrl, String station) {
+  Map<String, Object> fields = new LinkedHashMap<String, Object>()
+  if(snapshot == null || track == null || track.isEmpty()) { return fields }
+  String transportUri = snapshot.get('currentUri')?.toString() ?: null
+  String art = track.get('albumArtURI')?.toString()
+  String transportState = snapshot.get('transportState')?.toString()
+  fields.put('audioSource', classifyTrackDataSource(transportUri))
+  fields.put('station', station)
+  fields.put('name', track.get('title')?.toString() ?: '')
+  fields.put('artist', track.get('creator')?.toString() ?: '')
+  fields.put('album', track.get('album')?.toString() ?: '')
+  fields.put('albumArtUrl', art ? (art.startsWith('/') && localUpnpUrl ? "${localUpnpUrl}${art}".toString() : art) : null)
+  fields.put('trackNumber', snapshot.get('track')?.toString() ?: null)
+  fields.put('status', transportState ? transportState.toLowerCase(Locale.ROOT).replace('_playback', '') : null)
+  fields.put('uri', transportUri)
+  fields.put('trackUri', snapshot.get('trackUri')?.toString() ?: null)
+  fields.put('transportUri', transportUri)
+  fields.put('enqueuedUri', snapshot.get('enqueuedUri')?.toString() ?: null)
+  fields.put('metaData', snapshot.get('enqueuedUriMetaData')?.toString())
+  fields.put('trackMetaData', stripTransientStreamContent(snapshot.get('trackMetaData')?.toString()) ?: null)
+  return fields
+}
+
+/**
+ * Remove Sonos connection-status tokens (ZPSTR_CONNECTING, ZPSTR_BUFFERING, ...) from r:streamContent. Sonos sets and
+ * clears them while a track starts; left in, each would publish a trackData that differs only in the raw DIDL.
+ */
+@CompileStatic
+static String stripTransientStreamContent(String didl) {
+  if(!didl || !didl.contains('ZPSTR_')) { return didl }
+  return didl.replaceAll('(<r:streamContent>)ZPSTR_[A-Z_]*(</r:streamContent>)', '$1$2')
+}
+
+/** The trackData.audioSource label for a transport URI ('None' when empty, null when unrecognised). */
+@CompileStatic
+static String classifyTrackDataSource(String transportUri) {
+  String uri = transportUri ?: ''
+  for(List<String> entry : TRACK_DATA_SOURCE_LABELS) {
+    if(uri =~ entry[0]) { return entry[1] }
+  }
+  return null
+}
+
+/** audioSource: the current track URI (a relative path made absolute), else the transport URI. */
+@CompileStatic
+static String deriveAudioSource(Map snapshot, String localUpnpUrl) {
+  if(snapshot == null || (!snapshot.containsKey('trackUri') && !snapshot.containsKey('currentUri'))) { return null }
+  String track = snapshot.get('trackUri')?.toString()
+  if(track) { return track.startsWith('/') && localUpnpUrl ? "${localUpnpUrl}${track}".toString() : track }
+  return snapshot.get('currentUri')?.toString() ?: 'Not Available'
+}
+
+/** transportURI: the AVTransport URI (the queue, station, input or stream the transport holds). */
+@CompileStatic
+static String deriveTransportUri(Map snapshot) {
+  if(snapshot == null || !snapshot.containsKey('currentUri')) { return null }
+  return snapshot.get('currentUri')?.toString() ?: 'Not Available'
+}
+
+/**
+ * currentStationName: the station title from transport metadata reported with or after the current transport URI.
+ * Metadata older than the URI belongs to it only if the URI itself did not change. Call under the runtimeState lock.
+ */
+String resolveCurrentStationName(Map snapshot) {
+  if(snapshot == null || !snapshot.containsKey('currentUri')) { return null }
+  String transportUri = snapshot.currentUri?.toString() ?: null
+  if(transportUri == null) {
+    runtimeState.remove(STATION_BINDING_RUNTIME_KEY)
+    return 'Not Available'
+  }
+  Long uriSequence = transportFieldObservedSequence('currentUri:changed')
+  Boolean freshMetadata = false
+  String station = null
+  for(String field : ['currentUriMetaData', 'enqueuedUriMetaData']) {
+    if(!snapshot.containsKey(field) || transportFieldObservedSequence(field) < uriSequence) { continue }
+    freshMetadata = true
+    station = stationTitleFromMetadata(parseSnapshotMetaData(field, snapshot[field]?.toString()), transportUri)
+    if(station) { break }
+  }
+  if(!freshMetadata) {
+    Map binding = runtimeState[STATION_BINDING_RUNTIME_KEY] instanceof Map ? (Map)runtimeState[STATION_BINDING_RUNTIME_KEY] : null
+    station = binding?.uri?.toString() == transportUri ? binding.name?.toString() : null
+  }
+  runtimeState[STATION_BINDING_RUNTIME_KEY] = [uri: transportUri, name: station]
+  return station ?: 'Not Available'
+}
+
+/** The station title of radio metadata; null for other content or a title that is only a URI. */
+@CompileStatic
+static String stationTitleFromMetadata(Map metadata, String transportUri) {
+  String title = metadata?.get('title')?.toString()?.trim()
+  if(!title || title == transportUri || title ==~ /^[A-Za-z][A-Za-z0-9+.\-]*:\S*$/) { return null }
+  Boolean broadcast = metadata.get('class')?.toString()?.contains('audioBroadcast') == true
+  Boolean radioTransport = transportUri != null &&
+      RADIO_SOURCE_URI_PREFIXES.any { String prefix -> transportUri.startsWith(prefix) }
+  return broadcast || radioTransport ? title : null
 }
 
 @CompileStatic
@@ -6707,8 +7063,56 @@ List<Map> buildFavoriteMatchEvents(Map<String, String> keys) {
     [name: 'currentFavorite', value: matchedFavorite != null
         ? formatCurrentFavorite(matchedFavorite) : 'No favorite playing'],
     [name: 'currentPlaylist', value: matchedPlaylist?.name
-        ? "Playlist #${matchedPlaylist.id} ${matchedPlaylist.name}".toString() : 'No playlist playing']
+        ? "Playlist #${matchedPlaylist.id} ${matchedPlaylist.name}".toString() : 'No playlist playing'],
+    // Typed IDs for the parent's preset switches. The parent keeps them in app memory and never publishes them.
+    [name: 'presetFavoriteIds', value: presetMatchIds(getFavoritesMap().values(), keys, 'resourceObjectId')],
+    [name: 'presetPlaylistIds', value: presetMatchIds(getPlaylistsMap().values(), keys, 'objectId')]
   ]
+}
+
+/**
+ * Every catalog entry the playing content matches, as sorted comma-separated IDs ('' when none). The URI and
+ * resource rules are the ones buildFavoriteMatchEvents uses for the display attributes, but all matches count, so
+ * two entries that share content are both reported and a preset for either is On.
+ */
+String presetMatchIds(Collection<Map> entries, Map<String, String> keys, String resourceField) {
+  String currentUri = keys.currentUri
+  String enqueuedUri = keys.enqueuedUri
+  String currentResourceId = keys.currentResourceId
+  String enqueuedResourceId = keys.enqueuedResourceId
+  Set<String> ids = new TreeSet<String>()
+  entries.each { Map entry ->
+    String id = entry?.id?.toString()
+    if(!id) { return }
+    String uri = normalizeFavoriteUri(entry?.upnpUri?.toString())
+    String resourceId = normalizeFavoriteResourceId(entry?.get(resourceField)?.toString())
+    if((uri && (uri == currentUri || uri == enqueuedUri)) ||
+        (resourceId && (resourceId == currentResourceId || resourceId == enqueuedResourceId))) {
+      ids.add(id)
+    }
+  }
+  return ids.join(',')
+}
+
+/** Milliseconds a catalog browse claim stays live; the parent waits for an unloaded catalog for the same time. */
+@CompileStatic
+Long getCatalogBrowseClaimTimeoutMillis() { return CATALOG_BROWSE_CLAIM_TIMEOUT_MILLIS }
+
+/**
+ * Whether a preset source exists in this household's catalog: 'present', 'missing' (the catalog is loaded and the
+ * ID is not in it) or 'unready' (the catalog is not loaded, so absence proves nothing).
+ */
+String getPresetSourceStatus(String sourceType, String sourceId) {
+  String catalogType = sourceType == 'playlist' ? 'playlists' : 'favorites'
+  if(!sourceId || !isCatalogLoaded(catalogType)) { return 'unready' }
+  Collection<Map> entries = catalogType == 'playlists' ? getPlaylistsMap().values() : getFavoritesMap().values()
+  return entries.any { Map entry -> entry?.id?.toString() == sourceId } ? 'present' : 'missing'
+}
+
+/** Join or start the household load of one catalog for a waiting preset. */
+void requestPresetCatalog(String sourceType) {
+  if(sourceType == 'playlist') { if(catalogLoadNeeded('playlists')) { getPlaylists() } }
+  else if(catalogLoadNeeded('favorites')) { getFavorites() }
 }
 
 /** Label plus favorite artwork markup; relative artwork paths resolve against this player's UPnP host. */
@@ -8695,42 +9099,6 @@ List<String> parseJRiverAlbumArtUrls(String concatenatedUrls) {
 }
 
 @CompileStatic
-void setAudioSource(String trackUri, Boolean isPlayingLocalTrack) {
-  String audioSourceUrl = ''
-
-  if(trackUri && trackUri.startsWith('http') && !isPlayingLocalTrack) {
-    // Direct HTTP URL - this is the actual audio source
-    audioSourceUrl = trackUri
-  } else if(trackUri && trackUri.startsWith('/') && !isPlayingLocalTrack) {
-    // Local path on Sonos device
-    audioSourceUrl = "${getLocalUpnpUrl()}${trackUri}"
-  } else if(trackUri && !isPlayingLocalTrack) {
-    // Other protocols (x-rincon-stream, x-sonosapi, etc.) - store as-is for reference
-    audioSourceUrl = trackUri
-  } else {
-    audioSourceUrl = 'Not Available'
-  }
-
-  Map announcement = runtimeState.groupAnnouncementStream instanceof Map
-      ? (Map)runtimeState.groupAnnouncementStream : null
-  if(announcement?.activeObserved == true && audioSourceUrl && audioSourceUrl != 'Not Available' &&
-      audioSourceUrl != announcement.uri?.toString()) {
-    String correlationId = announcement.correlationId?.toString()
-    logDebug("Observed external source replacing group announcement ${correlationId} on ${getId()}; expected=${announcement.uri}, observed=${audioSourceUrl}")
-    publishGroupAnnouncementProgress(correlationId, 'INTERRUPTED', [
-      externalPlayback: true,
-      replacementUri: audioSourceUrl,
-      playbackState: runtimeState.playbackState?.toString(),
-      sourceUri: device.currentValue('audioSource')?.toString()
-    ])
-    runtimeState.remove('groupAnnouncementStream')
-  }
-  Boolean audioSourceChanged = (audioSourceUrl != this.device.currentValue('audioSource'))
-  if(!audioSourceChanged) { return }
-  if(audioSourceUrl != null) { device.sendEvent(name: 'audioSource', value: audioSourceUrl) }
-  // Queue for batched group device update
-}
-
 String getAlbumArtURI() {
   return this.device.currentValue('albumArtURI',true)
 }
@@ -8869,16 +9237,6 @@ void setTrackDescription(String trackDescription) {
 
 }
 String getTrackDescription() { return this.device.currentValue('trackDescription') }
-
-@CompileStatic
-void setTrackDataEvents(Map trackData) {
-  String trackDataJson = JsonOutput.toJson(trackData)
-  if((trackDataJson != getTrackDataEvents())) {
-    if(trackDataJson != null) { device.sendEvent(name: 'trackData', value: trackDataJson) }
-  }
-  // Queue for batched group device update
-}
-String getTrackDataEvents() {return this.device.currentValue('trackData')}
 
 @CompileStatic
 void setNextArtistName(String nextArtistName) {
@@ -10053,16 +10411,18 @@ void expireModeWrite(Map data) {
 }
 
 @CompileStatic
-void playerSetPlayerVolume(Integer volume) {
+void playerSetPlayerVolume(Integer volume, Map presetRequest = null) {
   invalidateAnnouncementVolumeRestoreVerification()
   String host = getLocalUpnpHost()
   if(!host) { logWarn('Cannot set player volume: local UPnP host is unavailable'); return }
   Map params = getSoapActionParams(host, RenderingControl, 'SetVolume', [DesiredVolume: volume])
-  postSonosSoapAsync('localControlCallback', params)
+  if(presetRequest != null) { postSonosSoapAsync('presetVolumeCallback', params, presetRequest) }
+  else { postSonosSoapAsync('localControlCallback', params) }
 }
 
 @CompileStatic
 void playerSetPlayerMute(Boolean muted) {
+  cancelPendingUnmutes([getId()])
   String host = getLocalUpnpHost()
   if(!host) { logWarn('Cannot set player mute: local UPnP host is unavailable'); return }
   Map params = getSoapActionParams(host, RenderingControl, 'SetMute', [DesiredMute: muted])
@@ -10086,6 +10446,7 @@ void playerSetGroupVolume(Integer volume) {
 
 @CompileStatic
 void playerSetGroupMute(Boolean muted) {
+  cancelPendingUnmutes(getGroupPlayerIds())
   componentMuteGroupLocal(muted)
 }
 
@@ -11095,6 +11456,7 @@ private void modifyGroupMembersWithTopologyRetry(List<String> playerIdsToAdd, Li
     if(!targetHost) {
       logWarn("Cannot detach ${playerId} from the Sonos group because its UPnP location is not in the topology cache")
       queueGroupMemberTopologyRetry(playersToAdd, playersToRemove, expectedTopology, retryAttempt)
+      reportGroupRequest(playerId, 'the request was not sent because Sonos has not reported an address for this speaker')
       return
     }
     Map params = getSoapActionParams(targetHost, AVTransport, 'BecomeCoordinatorOfStandaloneGroup')
@@ -11107,6 +11469,7 @@ private void modifyGroupMembersWithTopologyRetry(List<String> playerIdsToAdd, Li
     if(!targetHost) {
       logWarn("Cannot add ${playerId} to ${coordinatorId}: its UPnP location is not in the topology cache")
       queueGroupMemberTopologyRetry(playersToAdd, playersToRemove, expectedTopology, retryAttempt)
+      reportGroupRequest(playerId, 'the request was not sent because Sonos has not reported an address for this speaker')
       return
     }
     Map params = getSoapActionParams(targetHost, AVTransport, 'SetAVTransportURI',
@@ -11157,9 +11520,17 @@ String getTopologyMemberHost(String playerId) {
 void groupControlSoapCallback(AsyncResponse response, Map data = null) {
   if(response?.status != 200 || response.hasError()) {
     logWarn("UPnP group operation ${data?.operation ?: 'unknown'} failed for ${data?.playerId ?: 'unknown player'} (HTTP ${response?.status}): ${response?.getErrorMessage()}")
+    reportGroupRequest(data?.playerId?.toString(), describeSoapFailure(response))
     return
   }
   logDebug("UPnP group operation ${data?.operation ?: 'unknown'} was accepted for ${data?.playerId ?: 'unknown player'}")
+  reportGroupRequest(data?.playerId?.toString(), null)
+}
+
+/** Tell the parent whether a speaker accepted a request to join or leave a group, so its warnings can say why not. */
+void reportGroupRequest(String playerId, String error) {
+  if(!playerId) { return }
+  timedParentCall('playerGroupRequestResult') { parent?.playerGroupRequestResult([playerId: playerId, error: error]) }
 }
 
 // =============================================================================
@@ -11551,7 +11922,7 @@ void observeAnnouncementStreamAvt(Map event = null) {
               externalPlayback: true,
               replacementUri: replacement,
               playbackState: effectivePlaybackState,
-              sourceUri: device.currentValue('audioSource')?.toString()
+              sourceUri: getPlaybackSourceUri()
             ]]
           } else if(matches && effectivePlaybackState in ['PLAYBACK_STATE_PLAYING', 'PLAYBACK_STATE_BUFFERING']) {
             if(announcement.activeObserved != true) {
@@ -12038,7 +12409,7 @@ void planCommitPendingGroupAnnouncementTakeover(Map plan, String transportGuid) 
     externalPlayback: true,
     replacementUri: pending.replacementUri?.toString(),
     playbackState: runtimeState.playbackState?.toString(),
-    sourceUri: device.currentValue('audioSource')?.toString()
+    sourceUri: getPlaybackSourceUri()
   ]]
   runtimeState.remove('groupAnnouncementStream')
   runtimeState.remove(ANNOUNCEMENT_PLAYBACK_SNAPSHOT_KEY)
@@ -12383,14 +12754,14 @@ void invalidateGroupAnnouncementStream(String reason, String replacementUri = nu
       ? (Map)runtimeState.groupAnnouncementStream : null
   if(announcement == null) { return }
   String correlationId = announcement.correlationId?.toString()
-  logDebug("Group announcement interruption candidate player=${getId()}, correlation=${correlationId}, phase=${announcement.phase}, activeObserved=${announcement.activeObserved}, reason=${reason}, replacementUri=${replacementUri}, playbackState=${runtimeState.playbackState}, audioSource=${device.currentValue('audioSource')}")
+  logDebug("Group announcement interruption candidate player=${getId()}, correlation=${correlationId}, phase=${announcement.phase}, activeObserved=${announcement.activeObserved}, reason=${reason}, replacementUri=${replacementUri}, playbackState=${runtimeState.playbackState}, playbackSource=${getPlaybackSourceUri()}")
   logDebug("Interrupting group announcement stream ${correlationId} (${reason}); replacement=${replacementUri ?: 'unknown'}")
   if(correlationId && announcement.activeObserved == true) {
     publishGroupAnnouncementProgress(correlationId, 'INTERRUPTED', [
       externalPlayback: true,
       replacementUri: replacementUri,
       playbackState: runtimeState.playbackState?.toString(),
-      sourceUri: device.currentValue('audioSource')?.toString()
+      sourceUri: getPlaybackSourceUri()
     ])
   } else if(correlationId) {
     publishGroupAnnouncementProgress(correlationId, 'FAILED')
@@ -12637,8 +13008,13 @@ void sendAudioClipStatusToParent(Map statusEvent) {
   }
 }
 
-void observeUpnpPlaybackSource(Map snapshot) {
-  if(!(snapshot instanceof Map)) { return }
+/**
+ * Classify the transport source (media, home theater, AirPlay) and publish this player's input signal status locally.
+ * Returns the classified source URI (transport URI first) for announcement policy, or null when none. The public
+ * audioSource and transportURI attributes travel through the app with the other AVT attributes.
+ */
+String observeUpnpPlaybackSource(Map snapshot) {
+  if(!(snapshot instanceof Map)) { return null }
   String uri = snapshot.currentUri?.toString() ?: snapshot.trackUri?.toString()
   String itemClass = snapshot.currentUriClass?.toString()
   // Media URIs identify the source even when AVTransport retains an earlier input's metadata.
@@ -12646,8 +13022,7 @@ void observeUpnpPlaybackSource(Map snapshot) {
   Boolean isHomeTheater = !isMediaUri && (uri?.startsWith('x-sonos-htastream:') == true ||
       itemClass?.contains('linein.homeTheater') == true)
   Boolean isAirPlay = !isMediaUri && (isAirPlayAudioSource(uri) || itemClass?.contains('linein.airplay') == true)
-  if(!isMediaUri && !isHomeTheater && !isAirPlay && !itemClass) { return }
-  if(uri) { sendEvent(name: 'audioSource', value: uri) }
+  if(!isMediaUri && !isHomeTheater && !isAirPlay && !itemClass) { return null }
   String signalStatus = 'not-ht'
   if(isHomeTheater) {
     Object connected = runtimeState.htControlTosLinkConnected
@@ -12655,6 +13030,7 @@ void observeUpnpPlaybackSource(Map snapshot) {
   }
   sendEvent(name: 'audioSourceSignalStatus', value: signalStatus)
   logTrace("UPnP playback-source observation player=${getId()}, uri=${uri}, itemClass=${itemClass}, signalStatus=${signalStatus}")
+  return uri ?: null
 }
 
 void handleHtControlPayload(String xmlBody) {
