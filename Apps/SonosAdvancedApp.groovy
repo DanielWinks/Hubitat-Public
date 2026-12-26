@@ -453,6 +453,7 @@ preferences {
 // updated() does not run when code is saved, so the first inbound child call after a code load notices the newer
 // revision (see checkCodeRevision) and schedules the migration once; the applied revision is kept in state.
 @Field static final Integer CODE_REVISION = 7
+@Field static final Long PLAYER_SCHEMA_RECHECK_MS = 60000L
 // Handlers of schedules registered by older versions; the methods no longer exist (see migrateCodeRevision2).
 @Field static final List<String> RETIRED_SCHEDULE_HANDLERS = [
   'refreshStaticDriverActivePlayerRoster',
@@ -1138,8 +1139,12 @@ void migrateCodeRevision7() {
  */
 void checkCodeRevision() {
   ConcurrentHashMap<String, Object> memory = appMemory()
-  if(memory.get(CODE_REVISION_CHECKED_MEMORY_KEY) == CODE_REVISION) { return }
-  if(memory.putIfAbsent(CODE_REVISION_CHECKED_MEMORY_KEY, CODE_REVISION) != null) { return }
+  Object marker = memory.get(CODE_REVISION_CHECKED_MEMORY_KEY)
+  if(marker == CODE_REVISION) { return }
+  // Only a deferred migration stores a deadline. A Player save does not reset the app's memory.
+  if(marker instanceof Long) {
+    if(now() < (Long)marker || !memory.replace(CODE_REVISION_CHECKED_MEMORY_KEY, marker, CODE_REVISION)) { return }
+  } else if(memory.putIfAbsent(CODE_REVISION_CHECKED_MEMORY_KEY, CODE_REVISION) != null) { return }
   Integer applied = ((state[CODE_REVISION_STATE_KEY] ?: 0) as Integer)
   if(applied < CODE_REVISION) {
     runInMillis(1, 'runCodeRevisionMigration', [overwrite: false])
@@ -1150,6 +1155,13 @@ void checkCodeRevision() {
 void runCodeRevisionMigration() {
   Integer applied = ((state[CODE_REVISION_STATE_KEY] ?: 0) as Integer)
   if(applied >= CODE_REVISION) { return }
+  // HPM saves the app first. The previous Player also has applyCodeRevisionMigration(), but it
+  // cannot seed transportURI. Check declared metadata (not the value) before any migration writes.
+  if(applied < 7 && getCurrentPlayerDevices().any { ChildDeviceWrapper player -> !player.hasAttribute('transportURI') }) {
+    appMemory().put(CODE_REVISION_CHECKED_MEMORY_KEY, now() + PLAYER_SCHEMA_RECHECK_MS)
+    logDebug('Deferring code migration until the Player driver declares transportURI')
+    return
+  }
   logDebug("Code revision ${CODE_REVISION} is newer than the applied revision ${applied}; running the one-time migration")
   // Add one guarded step per revision. A step may call configure(false), initialize(), or a child method.
   if(applied < 1) { migrateCodeRevision1() }
@@ -11537,16 +11549,14 @@ void recalculateVolumeState(Collection<String> changedPlayerIds, Collection<Stri
         }
       }
     }
-    getCurrentGroupDevices().each { ChildDeviceWrapper groupDevice ->
+    queueCalculatedGroupStates { ChildDeviceWrapper groupDevice ->
       String groupDni = groupDevice.getDeviceNetworkId()
       List<String> configured = getAllPlayersForGroupDevice(groupDevice).unique()
       Map preferences = ((Map)context.preferences)[groupDni] as Map
       List<String> selected = configured.isEmpty() ? [] : selectGroupDevicePlayerIds(configured, preferences, coordinators, rosters)
       Boolean touched = all || (changedGroupDnis ?: []).contains(groupDni) || configured.any { String id -> affected.contains(id) } ||
           selected.any { String id -> affected.contains(id) }
-      if(!touched) { return }
-      Map<String, Object> attributes = calculateGroupDeviceVolumeState(groupDevice, context)
-      if(!attributes.isEmpty()) { queueGroupDeviceState(groupDni, attributes) }
+      return touched ? calculateGroupDeviceVolumeState(groupDevice, context) : null
     }
   }
 }
@@ -11638,16 +11648,16 @@ void applyDirectGroupRendering(String sourceId, Map args) {
     if(volume != null) { sendChildEventIfChanged(member, 'groupVolume', volume) }
     if(mute != null) { sendChildEventIfChanged(member, 'groupMute', mute) }
   }
-  getCurrentGroupDevices().each { ChildDeviceWrapper groupDevice ->
-    if(groupDevice.getDataValue('groupCoordinatorId')?.toString() != sourceId) { return }
+  queueCalculatedGroupStates { ChildDeviceWrapper groupDevice ->
+    if(groupDevice.getDataValue('groupCoordinatorId')?.toString() != sourceId) { return null }
     List<String> configured = getAllPlayersForGroupDevice(groupDevice).unique()
     Map preferences = ((Map)context.preferences)[groupDevice.getDeviceNetworkId()] as Map
     List<String> selected = configured.isEmpty() ? [] : selectGroupDevicePlayerIds(configured, preferences, coordinators, rosters)
     if(!configured.isEmpty() && selected as Set == members as Set) {
-      queueGroupDeviceState(groupDevice.getDeviceNetworkId(), attributes)
-    } else {
-      logDebug("GroupRenderingControl from ${sourceId} not applied to ${groupDevice.getDeviceNetworkId()}: selected=${selected}, live=${members}")
+      return attributes
     }
+    logDebug("GroupRenderingControl from ${sourceId} not applied to ${groupDevice.getDeviceNetworkId()}: selected=${selected}, live=${members}")
+    return null
   }
 }
 
@@ -12664,12 +12674,26 @@ String unEscapeMetaData(String text) {
 // =============================================================================
 // Component Methods for Child Event Processing
 // =============================================================================
-void queueGroupDeviceState(String groupDni, Map attributes) {
-  if(!groupDni || !attributes || attributes.isEmpty()) {
-    return
+/** Merge each result promptly, but re-arm the shared drain only once per calculation pass. */
+void queueCalculatedGroupStates(Closure<Map> calculate) {
+  Boolean added = false
+  try {
+    for(ChildDeviceWrapper groupDevice in getCurrentGroupDevices()) {
+      Map attributes = calculate.call(groupDevice)
+      if(mergePendingGroupState(groupDevice.getDeviceNetworkId(), attributes)) { added = true }
+    }
+  } finally {
+    if(added) { scheduleGroupStateDrain() }
   }
-  Boolean startupMode = isPlayerStartupMode()
-  Boolean added = (Boolean)withMemoryMap(PENDING_GROUP_STATE_QUEUE_KEY) { Map<String, Map> pending ->
+}
+
+void queueGroupDeviceState(String groupDni, Map attributes) {
+  if(mergePendingGroupState(groupDni, attributes)) { scheduleGroupStateDrain() }
+}
+
+Boolean mergePendingGroupState(String groupDni, Map attributes) {
+  if(!groupDni || !attributes) { return false }
+  return (Boolean)withMemoryMap(PENDING_GROUP_STATE_QUEUE_KEY) { Map<String, Map> pending ->
     Map<String, Object> groupState = pending[groupDni] instanceof Map ? (Map<String, Object>)pending[groupDni] : [:]
     attributes.each { String name, Object value ->
       if(value != null) { groupState[name] = value }
@@ -12678,13 +12702,10 @@ void queueGroupDeviceState(String groupDni, Map attributes) {
     pending[groupDni] = groupState
     return true
   }
-  if(!added) { return }
-  if(startupMode) {
-    logTrace("Holding group state for ${groupDni} until player startup opens")
-    return
-  }
-  // Re-arm on every enqueue; the drain claims whatever is pending when it runs.
-  runInMillis(1000, 'drainGroupStateUpdates', [overwrite: true])
+}
+
+void scheduleGroupStateDrain() {
+  if(!isPlayerStartupMode()) { runInMillis(1000, 'drainGroupStateUpdates', [overwrite: true]) }
 }
 
 /**
@@ -12697,22 +12718,14 @@ void drainGroupStateUpdates() {
     return
   }
   timedExecution('drainGroupStateUpdates') {
-    Map<String, Map<String, Object>> pending = (Map<String, Map<String, Object>>)withMemoryMap(PENDING_GROUP_STATE_QUEUE_KEY) { Map<String, Map> live ->
-      Map<String, Map<String, Object>> claimed = new LinkedHashMap<String, Map<String, Object>>((Map<String, Map<String, Object>>)live)
-      live.clear()
-      return claimed
+    // Leave overflow in place: re-enqueuing a stale copy could overwrite a newer report.
+    Map<String, Map> claimed = [:]
+    Boolean more = (Boolean)withMemoryMap(PENDING_GROUP_STATE_QUEUE_KEY) { Map<String, Map> live ->
+      live.keySet().take(GROUP_STATE_DRAIN_MAX_ITEMS).each { String dni -> claimed[dni] = live.remove(dni) }
+      return !live.isEmpty()
     }
-    if(pending.isEmpty()) {
-      return
-    }
-    List<String> groupDnis = new ArrayList<String>(pending.keySet())
-    Set<String> selected = new LinkedHashSet<String>(groupDnis.take(GROUP_STATE_DRAIN_MAX_ITEMS))
-    groupDnis.each { String groupDni ->
-      if(selected.contains(groupDni)) { return }
-      queueGroupDeviceState(groupDni, pending[groupDni])
-    }
-    selected.each { String groupDni ->
-      Map<String, Object> attributes = pending[groupDni]
+    if(more) { scheduleGroupStateDrain() }
+    claimed.each { String groupDni, Map attributes ->
       ChildDeviceWrapper groupDevice = getChildDevice(groupDni)
       if(groupDevice == null) {
         logDebug("drainGroupStateUpdates: no group device found for DNI ${groupDni}")

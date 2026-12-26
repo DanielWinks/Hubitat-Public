@@ -296,6 +296,16 @@ jobs:
 
           echo "Changelog generated"
 
+      - name: Set up JDK for release source checks
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Generate and test compact Controller and Player assets
+        working-directory: tests
+        run: ./gradlew testSonosRelease --no-daemon
+
       - name: Commit version updates
         uses: EndBug/add-and-commit@v10
         with:
@@ -330,13 +340,14 @@ jobs:
           body_path: changelog.md
           draft: false
           prerelease: false
+          fail_on_unmatched_files: true
           files: |
-            Apps/SonosAdvancedApp.groovy
+            tests/build/sonos-assets/SonosAdvancedApp.groovy
             Apps/SonosAdvancedDiscoveryApp.groovy
             Apps/SonosAdvancedFavoritesApp.groovy
             Apps/SonosAdvancedPlaylistsApp.groovy
             Apps/SonosAdvancedPresetsApp.groovy
-            Drivers/Component/SonosAdvPlayer.groovy
+            tests/build/sonos-assets/SonosAdvPlayer.groovy
             Drivers/Component/SonosAdvGroup.groovy
             Drivers/Component/SonosAdvSnapshot.groovy
             Drivers/Component/SonosAdvBatteryStats.groovy

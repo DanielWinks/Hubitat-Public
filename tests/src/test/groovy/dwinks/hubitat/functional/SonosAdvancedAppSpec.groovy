@@ -42,6 +42,8 @@ class SonosAppPlayerDouble extends ChildDeviceWrapper {
   void resendAvtSnapshot() { avtSnapshotResends++ }
   List<List<String>> clearedAvtSentValues = []
   void clearAvtSentValues(List<String> names) { clearedAvtSentValues << new ArrayList<String>(names) }
+  Boolean transportDeclared = true
+  Boolean hasAttribute(String name) { return name == 'transportURI' && transportDeclared }
   Integer codeRevisionMigrations = 0
   void applyCodeRevisionMigration() { codeRevisionMigrations++ }
 
@@ -2351,6 +2353,42 @@ class SonosAdvancedAppSpec extends Specification {
     [coordinator, follower, extra].every { SonosAppPlayerDouble player -> player.codeRevisionMigrations == 1 }
     group.codeRevisionMigrations == 1
     appScript.state.codeRevisionApplied == appScript.CODE_REVISION
+  }
+
+  def "a partial Player install defers the entire migration until the driver declares transportURI"() {
+    given:
+    appScript.state.codeRevisionApplied = 4
+    appScript.state.maintenanceJob = [stage: 'old']
+    extra.transportDeclared = false
+    Long clock = 1000000L
+    appScript.metaClass.now = { -> clock }
+
+    when:
+    appScript.checkCodeRevision()
+    runScheduledCallbacks(['runCodeRevisionMigration'])
+    100.times { appScript.checkCodeRevision() }
+
+    then:
+    appScript.state.codeRevisionApplied == 4
+    appScript.state.maintenanceJob == [stage: 'old']
+    [coordinator, follower, extra].every { it.codeRevisionMigrations == 0 }
+    !appScript.scheduled.any { it[1] == 'runCodeRevisionMigration' }
+
+    when: 'a driver save alone does not reset parent memory'
+    extra.transportDeclared = true
+    clock += 61000L
+    100.times { appScript.checkCodeRevision() }
+
+    then:
+    appScript.scheduled.count { it[1] == 'runCodeRevisionMigration' } == 1
+
+    when:
+    runScheduledCallbacks(['runCodeRevisionMigration'])
+
+    then:
+    appScript.state.codeRevisionApplied == appScript.CODE_REVISION
+    !appScript.state.containsKey('maintenanceJob')
+    [coordinator, follower, extra].every { it.codeRevisionMigrations == 1 }
   }
 
   def "the revision migration unschedules retired handlers without requiring the app to be re-saved"() {
@@ -6104,26 +6142,52 @@ class SonosAdvancedAppSpec extends Specification {
     group.refreshedPlaybackUpdates.isEmpty()
   }
 
-  def "group state drain yields after its fixed group budget"() {
+  def "group state drain schedules once per eight groups and retains newer overflow values"() {
     given:
-    Map<String, Map<String, Object>> pending = [:]
-    (0..<10).each { Integer index -> pending["GROUP-${index}"] = [status: 'playing'] }
-    appScript.appMemory()['pendingGroupStateUpdates'] = pending
-    (0..<10).each { Integer index ->
-      appScript.children << new SonosAppGroupDouble(deviceNetworkId: "GROUP-${index}")
+    ungroupedTopology()
+    reportStandardVolumes()
+    runScheduledCallbacks()
+    (1..<24).each { Integer index ->
+      SonosAppGroupDouble child = new SonosAppGroupDouble(deviceNetworkId: "GROUP-${index}")
+      child.dataValues.putAll(group.dataValues)
+      appScript.children << child
     }
+    appScript.scheduled.clear()
+    List jobs = appScript.scheduled
+    Map pending = appScript.appMemoryMap('pendingGroupStateUpdates')
+
+    when:
+    appScript.recalculateVolumeState([], [], true)
+
+    then:
+    pending.size() == 24
+    jobs.count { it[1] == 'drainGroupStateUpdates' } == 1
 
     when:
     appScript.drainGroupStateUpdates()
 
     then:
-    appScript.appMemoryMap('pendingGroupStateUpdates').size() == 2
-    appScript.scheduled.any { List job -> job[1] == 'drainGroupStateUpdates' }
+    pending.size() == 16
+    jobs.count { it[1] == 'drainGroupStateUpdates' } == 2
 
     when:
+    appScript.queueGroupDeviceState('GROUP-23', [volume: 81])
+    jobs.clear()
     appScript.drainGroupStateUpdates()
 
     then:
+    pending.size() == 8
+    pending['GROUP-23'].volume == 81
+    jobs.findAll { it[1] == 'drainGroupStateUpdates' } == [[1000, 'drainGroupStateUpdates', [overwrite: true]]]
+
+    when:
+    jobs.clear()
+    appScript.drainGroupStateUpdates()
+
+    then:
+    pending.isEmpty()
+    appScript.children.last().currentValues.volume == 81
+    !jobs.any { it[1] == 'drainGroupStateUpdates' }
     !appScript.state.containsKey('pendingGroupStateUpdates')
   }
 

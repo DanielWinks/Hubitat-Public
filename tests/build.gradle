@@ -10,12 +10,16 @@ repositories {
   mavenCentral()
 }
 
+// Run the asset check with Hubitat's parser, not the Groovy bundled with Gradle or Spock.
+configurations { sonosReleaseParser }
+
 ext {
   groovyVersion = '5.0.8'
   spockVersion  = '2.4-groovy-5.0'
 }
 
 dependencies {
+  sonosReleaseParser 'org.codehaus.groovy:groovy:2.4.21'
   implementation "org.apache.groovy:groovy:${groovyVersion}"
   implementation "org.apache.groovy:groovy-json:${groovyVersion}"
   implementation "org.apache.groovy:groovy-xml:${groovyVersion}"
@@ -94,4 +98,37 @@ tasks.register('resolveTestRuntimeDependencies') {
   doLast {
     configurations.testRuntimeClasspath.resolve()
   }
+}
+
+def sonosAssets = layout.buildDirectory.dir('sonos-assets')
+tasks.register('sonosReleaseSources', JavaExec) {
+  classpath = configurations.sonosReleaseParser
+  mainClass = 'groovy.ui.GroovyMain'
+  args '../scripts/sonos_release_sources.groovy', sonosAssets.get().asFile,
+       '../Apps/SonosAdvancedApp.groovy', '../Drivers/Component/SonosAdvPlayer.groovy'
+}
+
+// The harness resolves ../Apps, ../Drivers and ../Libraries relative to its working directory.
+def stagedSonos = layout.buildDirectory.dir('sonos-check')
+tasks.register('stageSonosRelease', Sync) {
+  dependsOn 'sonosReleaseSources'
+  into stagedSonos
+  from('..') {
+    include 'Apps/**', 'Drivers/**', 'Libraries/**'
+    exclude 'Apps/SonosAdvancedApp.groovy', 'Drivers/Component/SonosAdvPlayer.groovy'
+  }
+  from(sonosAssets) { include 'SonosAdvancedApp.groovy'; into 'Apps' }
+  from(sonosAssets) { include 'SonosAdvPlayer.groovy'; into 'Drivers/Component' }
+}
+
+tasks.register('testSonosRelease', Test) {
+  dependsOn 'stageSonosRelease'
+  useJUnitPlatform()
+  testClassesDirs = sourceSets.test.output.classesDirs
+  classpath = sourceSets.test.runtimeClasspath
+  filter { includeTestsMatching 'dwinks.hubitat.functional.Sonos*' }
+  inputs.dir(stagedSonos)
+  workingDir stagedSonos.get().dir('tests')
+  maxHeapSize = '1g'
+  doFirst { workingDir.mkdirs() }
 }
