@@ -487,7 +487,8 @@ class SonosAdvPlayerSpec extends Specification {
     driver.metaClass.getMapForRaw = { String rawMessage ->
       [headers: ['NOTIFY /avt/x HTTP/1.1': '', 'X-SONOS-SERVICETYPE': 'AVTransport', 'SID': 'uuid:avt', 'SEQ': '1'], body: body]
     }
-    driver.metaClass.getParent = { -> new Expando(putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence -> }) }
+    driver.metaClass.getParent = { -> new Expando(getCurrentVersion: { -> driver.SAC_RELEASE },
+      putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence -> }) }
     String raw = 'mac:AA:BB:CC:DD:EE:FF\r\nNOTIFY /avt/x HTTP/1.1\r\nX-SONOS-SERVICETYPE: AVTransport\r\n\r\n' + body
 
     when:
@@ -886,6 +887,7 @@ class SonosAdvPlayerSpec extends Specification {
     driver.device.metaClass.getIdAsLong = { -> 1L }
     driver.metaClass.buildHubitatRunMethodOnclick = { Long id, String method, List args -> '' }
     driver.metaClass.getParent = { -> new Expando(
+      getCurrentVersion: { -> driver.SAC_RELEASE },
       putCatalogSnapshot: { String dni, String type, List<Map> records -> snapshots << [type: type, records: records] },
       putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence -> avt << events }) }
   }
@@ -1220,7 +1222,7 @@ class SonosAdvPlayerSpec extends Specification {
   }
 
   void captureParentAudioClipRequests() {
-    driver.metaClass.getParent = { -> new Expando(playerAppRequest: { Map payload ->
+    driver.metaClass.getParent = { -> new Expando(getCurrentVersion: { -> driver.SAC_RELEASE }, playerAppRequest: { Map payload ->
       parentPlayerRequests << new LinkedHashMap(payload)
       true
     }) }
@@ -2995,6 +2997,7 @@ class SonosAdvPlayerSpec extends Specification {
     driver.device.currentValues.groupCoordinatorId = 'RINCON_TEST'
     driver.device.currentValues.isGroupCoordinator = 'on'
     driver.metaClass.getParent = { -> new Expando(
+      getCurrentVersion: { -> driver.SAC_RELEASE },
       playerAttributeUpdate: { Map payload -> applyMockAppPlayerAttributes(payload) },
       playerCommandRequest: { Map payload -> parentPlayerCommands << new LinkedHashMap(payload); true },
       flushGroupDeviceState: { String coordinatorId, Map volumeAttrs, Map playbackAttrs ->
@@ -4641,6 +4644,7 @@ class SonosAdvPlayerSpec extends Specification {
   private List<Map> stubAvtParent() {
     List<Map> sent = []
     driver.metaClass.getParent = { -> new Expando(
+      getCurrentVersion: { -> driver.SAC_RELEASE },
       putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence ->
         sent << [events: new ArrayList(events), epoch: epoch, sequence: sequence] }) }
     return sent
@@ -4781,6 +4785,24 @@ class SonosAdvPlayerSpec extends Specification {
 
     then:
     sent.size() == 1
+  }
+
+  def "a rolled back Controller cannot trigger AVT replay or catalog rematching without a notification"() {
+    given:
+    List<Map> sent = stubAvtParent()
+    driver.sendAvtToParent([[name: 'status', value: 'playing']], [:], false)
+    driver.runtimeState.avtMatchKeys = [currentUri: 'x-sonos-http:song:7']
+    driver.metaClass.getParent = { -> new Expando(getCurrentVersion: { -> '0.0.1' },
+      putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence -> sent.addAll(events) }) }
+    Long before = driver.PARENT_SEQUENCE_BY_DNI[driver.device.deviceNetworkId]
+
+    when:
+    driver.resendAvtSnapshot()
+    driver.rematchLatestUpnpPlaybackSnapshot()
+
+    then:
+    sent.size() == 1
+    driver.PARENT_SEQUENCE_BY_DNI[driver.device.deviceNetworkId] == before
   }
 
   def "resendAvtSnapshot sends the last full set under a new stamp"() {
@@ -5711,7 +5733,8 @@ class SonosAdvPlayerSpec extends Specification {
       [headers: ['NOTIFY /service/test-token HTTP/1.1': '', 'X-SONOS-SERVICETYPE': 'AVTransport', 'SEQ': '1'], body: body]
     }
     List<Map> received = []
-    driver.metaClass.getParent = { -> new Expando(putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence ->
+    driver.metaClass.getParent = { -> new Expando(getCurrentVersion: { -> driver.SAC_RELEASE },
+      putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence ->
       received << [dni: dni, events: events, epoch: epoch, sequence: sequence] }) }
 
     when:
@@ -5738,6 +5761,7 @@ class SonosAdvPlayerSpec extends Specification {
     }
     List<List> requests = []
     driver.metaClass.getParent = { -> new Expando(
+      getCurrentVersion: { -> driver.SAC_RELEASE },
       putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence -> requests << ['events', dni] },
       requestCoordinatorEvents: { String rincon, String dni -> requests << [rincon, dni] }) }
 
@@ -5914,7 +5938,8 @@ class SonosAdvPlayerSpec extends Specification {
 
   List<Map> captureParentAvtEvents() {
     List<Map> sent = []
-    driver.metaClass.getParent = { -> new Expando(putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence ->
+    driver.metaClass.getParent = { -> new Expando(getCurrentVersion: { -> driver.SAC_RELEASE },
+      putAvtEvents: { String dni, List<Map> events, Object epoch, Object sequence ->
       sent.addAll(events.collect { Map event -> new LinkedHashMap(event) })
     }) }
     return sent
@@ -9241,6 +9266,51 @@ class SonosAdvPlayerSpec extends Specification {
     sent[0].sequence == 3L
     sent[0].events == [[name: 'volume', value: 42], [name: 'level', value: 42], [name: 'mute', value: 'unmuted'],
       [name: 'bass', value: 2]]
+  }
+
+  def "an app rollback pauses noisy reports once and a matching Controller resumes without replay"() {
+    given:
+    String release = driver.SAC_RELEASE
+    int checks = 0
+    List<Map> delivered = []
+    driver.metaClass.getParent = { -> new Expando(
+      getCurrentVersion: { -> checks++; release },
+      putRcEvents: { String dni, List<Map> events, Object epoch, Object sequence -> delivered.addAll(events) }) }
+    String service = 'RenderingControl'
+    driver.metaClass.getMapForRaw = { String raw ->
+      [headers: ['NOTIFY /service/test-token HTTP/1.1': '', 'X-SONOS-SERVICETYPE': service],
+       body: raw.substring(raw.indexOf('<propertyset'))]
+    }
+    String raw = rcRaw('<Volume channel="Master" val="30"/>')
+
+    when:
+    driver.parse(raw)
+    release = '0.0.1'
+    ['RenderingControl', 'AVTransport', 'GroupRenderingControl'].each { String name ->
+      service = name
+      100.times { driver.parse(raw) }
+    }
+
+    then:
+    checks == 2
+    delivered*.value == [30, 30]
+    driver.logs.count { it.contains('Pausing playback and volume reports') } == 1
+    driver.scheduled.isEmpty()
+    driver.device.events.isEmpty()
+
+    when:
+    driver.runtimeState.controllerRecheckAt = 1L
+    driver.parse(raw)
+    driver.runtimeState.controllerRecheckAt = 1L
+    release = driver.SAC_RELEASE
+    service = 'RenderingControl'
+    driver.parse(rcRaw('<Volume channel="Master" val="42"/>'))
+
+    then:
+    checks == 4
+    delivered*.value == [30, 30, 42, 42]
+    driver.logs.count { it.contains('Pausing playback and volume reports') } == 1
+    !driver.runtimeState.containsKey('controllerRecheckAt')
   }
 
   def "RC notifications are stamped in observation order and carry the parsed values"() {

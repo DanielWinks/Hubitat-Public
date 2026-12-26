@@ -2355,6 +2355,61 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.state.codeRevisionApplied == appScript.CODE_REVISION
   }
 
+  def "running Controller and Player checks use the releases declared in metadata"() {
+    expect:
+    ['../Apps/SonosAdvancedApp.groovy', '../Drivers/Component/SonosAdvPlayer.groovy'].every { String path ->
+      String source = new File(path).getText('UTF-8')
+      source.contains("version: '${appScript.getCurrentVersion()}'") &&
+        source.contains("SAC_RELEASE = '${appScript.getCurrentVersion()}'")
+    }
+  }
+
+  def "a follower asking for playback first after rollback cannot reuse prior Player readiness"() {
+    given:
+    appScript.putAvtEvents(coordinator.deviceNetworkId, [[name: 'status', value: 'playing']], 11L, 1L)
+    appScript.scheduled.clear()
+    follower.transportDeclared = false
+
+    when:
+    appScript.requestCoordinatorEvents('RINCON_COORD', follower.deviceNetworkId)
+
+    then:
+    appScript.scheduled.isEmpty()
+    appScript.logs.any { it.contains('Pausing playback and volume reports') }
+  }
+
+  def "an incompatible Player burst schedules no playback or volume work and a new driver epoch resumes"() {
+    given:
+    String dni = coordinator.deviceNetworkId
+    coordinator.transportDeclared = false
+    appScript.scheduled.clear()
+
+    when: 'even if the migration had already finished before rollback'
+    100.times { int i ->
+      appScript.putRcEvents(dni, [[name: 'mute', value: 'muted']], 11L, i)
+      appScript.putAvtEvents(dni, [[name: 'trackDescription', value: 'old']], 11L, i)
+      appScript.playerAppRequest([version: 1, channel: 'playerAppRequest', action: 'groupRendering',
+        sourceDni: dni, args: [groupVolume: 12], epoch: 11L, sequence: i])
+      appScript.requestCoordinatorEvents('RINCON_COORD', follower.deviceNetworkId)
+    }
+    appScript.syncPlayerControlChildren(dni, [mute: 'muted'])
+
+    then:
+    appScript.scheduled.isEmpty()
+    appScript.childEvents.isEmpty()
+    coordinator.controlSyncs.isEmpty()
+    appScript.getStoredAvtEvents(dni).isEmpty()
+    appScript.logs.count { it.contains('Pausing playback and volume reports') } == 1
+
+    when:
+    coordinator.transportDeclared = true
+    appScript.putRcEvents(dni, [[name: 'mute', value: 'unmuted']], 12L, 1L)
+    runScheduledCallbacks(['applyRcCallback'])
+
+    then:
+    coordinator.controlSyncs == [[mute: 'unmuted']]
+  }
+
   def "a partial Player install defers the entire migration until the driver declares transportURI"() {
     given:
     appScript.state.codeRevisionApplied = 4

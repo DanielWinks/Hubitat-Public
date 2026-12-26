@@ -453,6 +453,8 @@ preferences {
 // updated() does not run when code is saved, so the first inbound child call after a code load notices the newer
 // revision (see checkCodeRevision) and schedules the migration once; the applied revision is kept in state.
 @Field static final Integer CODE_REVISION = 7
+@Field static final String SAC_RELEASE = '0.20.7'
+@Field static final String PLAYER_SCHEMA_MEMORY_KEY = 'playerReportSchema'
 @Field static final Long PLAYER_SCHEMA_RECHECK_MS = 60000L
 // Handlers of schedules registered by older versions; the methods no longer exist (see migrateCodeRevision2).
 @Field static final List<String> RETIRED_SCHEDULE_HANDLERS = [
@@ -740,6 +742,7 @@ preferences {
 // Methods the child drivers call directly. Each may read and write app data and call asynchttp*, then
 // returns or defers any child write to a runInMillis callback; the ConcurrencyRule lint checks this.
 @Field static final List<String> CHILD_ENTRY_POINTS = [
+  'getCurrentVersion',
   'reportPlayerEndpointFailure', 'observePlayerEndpoints',
   'playerAppRequest', 'playerCommandRequest', 'groupAppRequest', 'groupAnnouncementProgress',
   'playerAttributeUpdate', 'putPlayerUpnpEvents', 'setZgtPayload', 'putAvtEvents', 'requestCoordinatorEvents',
@@ -749,6 +752,7 @@ preferences {
 ]
 // Working data that lives only in app memory (see appMemoryMap/withMemoryMap); never read or written through state.
 @Field final List<String> APP_MEMORY_KEYS = [
+  PLAYER_SCHEMA_MEMORY_KEY,
   AUDIO_CLIP_QUEUES_STATE_KEY, GROUP_ANNOUNCEMENT_QUEUES_STATE_KEY, AVT_EVENTS_BY_DNI_STATE_KEY,
   PLAYER_READINGS_STATE_KEY, GROUP_RENDERING_STATE_KEY, PENDING_GROUP_RENDERING_STATE_KEY,
   DEVICE_COMMAND_CLEAR_TIMES_STATE_KEY, PENDING_GROUP_STATE_QUEUE_KEY, CATALOG_SNAPSHOTS_MEMORY_KEY, GROUP_COMMAND_INBOX_MEMORY_KEY,
@@ -1149,6 +1153,28 @@ void checkCodeRevision() {
   if(applied < CODE_REVISION) {
     runInMillis(1, 'runCodeRevisionMigration', [overwrite: false])
   }
+}
+
+/** The app can be saved first. Check the Player type once per driver load, not once per
+ * event. An incompatible load cannot publish to switches or cause group fan-out. A new
+ * epoch bypasses the pause immediately; recheck stale hub metadata after a minute. */
+Boolean playerReportsReady(Object epoch) {
+  ConcurrentHashMap<String, Object> memory = appMemory()
+  Map prior = (Map)memory.get(PLAYER_SCHEMA_MEMORY_KEY)
+  // A follower replay request has no epoch. It can be the first call after rollback,
+  // so it may share a pause, but cannot rely on an earlier successful check.
+  if(prior != null && (epoch == null || prior.epoch == epoch)) {
+    if(epoch != null && prior.ready == true) { return true }
+    if(prior.ready == false && now() < (Long)prior.retryAt) { return false }
+  }
+  Boolean ready = getCurrentPlayerDevices().every { ChildDeviceWrapper player -> player.hasAttribute('transportURI') }
+  Map result = [epoch: epoch, ready: ready, retryAt: now() + PLAYER_SCHEMA_RECHECK_MS]
+  Boolean changed = prior == null ? memory.putIfAbsent(PLAYER_SCHEMA_MEMORY_KEY, result) == null :
+      memory.replace(PLAYER_SCHEMA_MEMORY_KEY, prior, result)
+  if(changed && !ready && prior?.ready != false) {
+    logWarn('Pausing playback and volume reports: Player driver lacks transportURI. If the update has ended, check the installed Controller and Player versions.')
+  }
+  return ready
 }
 
 /** Apply every migration step newer than the applied revision, then record the new revision. */
@@ -6481,6 +6507,7 @@ Boolean playerAppRequestHandler(Object event) {
           data: [playerDni: playerDni, highPriority: args.highPriority == true]])
         return true
       case 'groupRendering':
+        if(!playerReportsReady(request.epoch)) { return false }
         Set<String> renderingNames = namesPassingSequence(SEQUENCE_ACCEPTED_MEMORY_KEY, "${playerDni}:grc".toString(),
             ['groupVolume', 'groupMute'].findAll { String name -> args[name] != null }, request.epoch, request.sequence, false)
         if(!renderingNames.isEmpty()) {
@@ -10773,6 +10800,7 @@ void recheckUnstartedPlayers() {
 void putAvtEvents(String dni, List<Map> events, Object epoch, Object sequence) {
   checkCodeRevision()
   if(!dni || !(events instanceof List) || events.isEmpty()) { return }
+  if(!playerReportsReady(epoch)) { return }
   List<Map> candidates = events.findAll { Map event -> event?.name && event.containsKey('value') }
   List<Map> incoming = []
   // The sequence check and the cache merge share one lock, so an older report that stalls after
@@ -10858,6 +10886,7 @@ Boolean isTrackDataWantedForCoordinator(String coordinatorDni) {
 void putRcEvents(String dni, List<Map> events, Object epoch, Object sequence) {
   checkCodeRevision()
   if(!dni || !(events instanceof List) || events.isEmpty()) { return }
+  if(!playerReportsReady(epoch)) { return }
   List<Map> candidates = events.findAll { Map event -> event?.name && event.value != null }
   Set<String> accepted = namesPassingSequence(SEQUENCE_ACCEPTED_MEMORY_KEY, "${dni}:rc".toString(),
       candidates.collect { Map event -> event.name.toString() }, epoch, sequence, false)
@@ -10967,7 +10996,8 @@ Map unmuteRestoreDecision(String dni, String playerId, Map reading) {
 
 void syncPlayerControlChildren(String dni, Map controlValues) {
   ChildDeviceWrapper player = getChildDevice(dni)
-  if(player == null) { return }
+  // An already queued callback can outlive the driver that submitted it.
+  if(player == null || !player.hasAttribute('transportURI')) { return }
   try { player.syncControlChildren(controlValues) }
   catch(Exception e) { logWarn("Could not sync control switches on ${dni}: ${e.message}") }
 }
@@ -11047,6 +11077,7 @@ String getZgtCoordinatorRincon(Map payload, String playerRincon) {
 
 /** A follower just started following this coordinator RINCON; replay the coordinator's cached AVT to it. */
 void requestCoordinatorEvents(String coordinatorRincon, String followerDni) {
+  if(!playerReportsReady(null)) { return }
   String coordinatorDni = getPlayerDniByRincon(coordinatorRincon)
   if(!coordinatorDni || !followerDni) {
     logDebug("Ignoring coordinator AVT request from ${followerDni ?: 'unknown'}: coordinator ${coordinatorRincon ?: 'unknown'} is not a known player")
@@ -12948,7 +12979,8 @@ Boolean responseIsValid(AsyncResponse response, String requestName = null) {
 // =============================================================================
 
 String getCurrentVersion() {
-  return app.version ?: '0.7.10'
+  // The running code, not the last version recorded by an updater before a rollback.
+  return SAC_RELEASE
 }
 
 void checkForUpdates(Boolean manual = false) {

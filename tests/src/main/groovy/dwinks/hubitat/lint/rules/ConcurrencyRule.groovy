@@ -52,7 +52,7 @@ class ConcurrencyRule implements Rule {
 
   /** Calls on a child wrapper that only read. */
   static final Set<String> CHILD_READS = ([
-    'getDataValue', 'currentValue', 'getDeviceNetworkId', 'getLabel', 'getName', 'getId', 'getDisplayName',
+    'getDataValue', 'currentValue', 'hasAttribute', 'getDeviceNetworkId', 'getLabel', 'getName', 'getId', 'getDisplayName',
     'getCurrentValue', 'getSetting', 'hasAudioClipCapability', 'getDeviceId', 'getIdAsLong', 'toString',
     'hashCode', 'equals', 'getProperties', 'getData', 'getSupportedAttributes', 'getSupportedCommands',
     'getCapabilities', 'hasCapability', 'getTypeName', 'getStatus', 'isDisabled', 'getDeviceType'

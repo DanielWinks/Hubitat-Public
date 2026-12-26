@@ -1018,6 +1018,8 @@ metadata {
 // save starts a new one) and sequence is a per-DNI counter stamped when the payload is first observed.
 // The app orders every stream from these numbers; there is no driver-side outbox.
 @Field static final Long DRIVER_EPOCH = Instant.now().toEpochMilli()
+@Field static final String SAC_RELEASE = '0.20.7'
+@Field static final Long CONTROLLER_RECHECK_MS = 15000L
 @Field static final ConcurrentHashMap<String, Long> PARENT_SEQUENCE_BY_DNI = new ConcurrentHashMap<String, Long>()
 @Field static final Integer TOPOLOGY_CHANGE_SUPPRESSION_SECONDS = 15
 // Keys that older releases kept in state/atomicState and that now live in runtimeState.
@@ -5784,6 +5786,33 @@ void createRemoveSpeechEnhancementChildDevice(Boolean create) {
 // =============================================================================
 Long getHubitatCurrentTime() { return now() }
 
+/** A timed-out Player save may finish after HPM rolled back the app. Never cache a
+ * successful match across notifications: an app save does not reload this driver.
+ * No event, persisted job or catch-up queue is needed while versions disagree. */
+Boolean controllerAcceptsReports() {
+  ConcurrentHashMap<String, Object> runtime = getRuntimeState()
+  Long pausedUntil = (Long)runtime.get('controllerRecheckAt')
+  if(pausedUntil != null && now() < pausedUntil) { return false }
+  String version = null
+  try { version = parent?.getCurrentVersion()?.toString() }
+  catch(Exception ignored) { /* An unavailable Controller cannot safely consume reports. */ }
+  if(version == SAC_RELEASE) {
+    if(pausedUntil != null && runtime.remove('controllerRecheckAt', pausedUntil)) {
+      logInfo("Controller and Player ${SAC_RELEASE} match; resuming playback and volume reports")
+    }
+    return true
+  }
+  Long deadline = now() + CONTROLLER_RECHECK_MS
+  if(pausedUntil == null) {
+    if(runtime.putIfAbsent('controllerRecheckAt', deadline) == null) {
+      logWarn("Pausing playback and volume reports: Controller ${version ?: 'unavailable'}, Player ${SAC_RELEASE}. If the update has ended, check installed versions.")
+    }
+  } else {
+    runtime.replace('controllerRecheckAt', pausedUntil, deadline)
+  }
+  return false
+}
+
 @CompileStatic
 void parse(String raw) {
   if(raw == null || raw == '') {return}
@@ -5838,6 +5867,10 @@ void parse(String raw) {
     // mirror and any XML parsing, so a stalled older notification can never receive a higher sequence than a newer
     // one, and ignored notifications do not burn sequence numbers.
     Map notifyStamp = stampParentPayload([:])
+    if(serviceType in ['AVTransport', 'RenderingControl', 'GroupRenderingControl'] && !controllerAcceptsReports()) {
+      markNotifyInbound(serviceType)
+      return
+    }
     mirrorSubscriptionToDeviceData(NOTIFY_SERVICE_SID_KEYS[serviceType])
     handleNotifyService(serviceType, xmlBody, notifyStamp)
   } catch (Exception e) { logException('UPnP NOTIFY parse failed', e) }
@@ -6189,7 +6222,7 @@ void postAvtToParent(List<Map> outgoing, Map stamp) {
  * resent, so it asks for the last full set. Sent under a new stamp; the values equal what this player last parsed.
  */
 void resendAvtSnapshot() {
-  if(parent == null) { return }
+  if(parent == null || !controllerAcceptsReports()) { return }
   List<Map> snapshot = []
   synchronized(runtimeState) {
     avtSentValues().each { String name, Map last -> snapshot << [name: name, value: last.value] }
@@ -10926,7 +10959,7 @@ void sendCatalogSnapshotToParent(String catalogType, List<Map> records) {
 }
 
 void rematchLatestUpnpPlaybackSnapshot() {
-  if(runtimeState.avtMatchKeys instanceof Map) { sendAvtToParent([], [:], true) }
+  if(runtimeState.avtMatchKeys instanceof Map && controllerAcceptsReports()) { sendAvtToParent([], [:], true) }
 }
 
 @CompileStatic

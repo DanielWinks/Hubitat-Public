@@ -62,7 +62,7 @@ class ConcurrencyRuleSpec extends Specification {
     given:
     ParseResult pr = parse(APP_HEADER + '''
       @Field static final List<String> CHILD_ENTRY_POINTS = ['readOnly', 'writes']
-      void readOnly(String dni) { def player = getChildDevice(dni); player.getDataValue('id'); player.currentValue('volume') }
+      void readOnly(String dni) { def player = getChildDevice(dni); player.getDataValue('id'); player.hasAttribute('volume'); player.currentValue('volume') }
       void writes(String dni) { def player = getChildDevice(dni); player.playerPlay() }
     '''.stripIndent())
 

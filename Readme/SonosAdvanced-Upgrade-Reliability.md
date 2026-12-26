@@ -16,6 +16,27 @@ Player offering `syncControlChildren` is consistent with a 0.20.7 Controller and
 a 0.21.0 Player. Neither release has that mismatch internally. Updating only one
 side does not repair the package. Don't use the in-app updater and HPM together.
 
+### When playback and volume reports pause
+
+The failed update triggered the reported burst. The logs do not show which
+notifications multiplied or how long Hubitat continued limiting the app. To
+avoid adding work during a split install, the safeguards operate on both sides:
+
+- A Player with the guard checks the running Controller release on accepted
+  AVTransport, RenderingControl and GroupRenderingControl notifications. On
+  mismatch or an unavailable Controller it warns once per Player and drops
+  those notifications. The next such notification after 15 seconds checks
+  again. An app rollback does not need a Player restart to be detected.
+- A Controller with the guard also handles a Player that predates the check.
+  If the Player type lacks `transportURI`, it skips playback and volume fan-out
+  before scheduling it. A new driver epoch triggers a fresh metadata check.
+  This detects the incompatible 0.20.7 schema, not every possible version skew.
+
+Controls can show stale values until fresh reports arrive. There is no backlog
+to replay. Commands, subscription maintenance and topology still run. The guards
+do not lift a Hubitat load restriction or change code already restored from a
+backup. A genuinely matched 0.20.7 installation has neither guard.
+
 ## What the December 26 report establishes
 
 The 17 downloads finished before the first upgrade. The Controller took about
