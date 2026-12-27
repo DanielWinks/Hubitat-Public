@@ -16,6 +16,20 @@ Player offering `syncControlChildren` is consistent with a 0.20.7 Controller and
 a 0.21.0 Player. Neither release has that mismatch internally. Updating only one
 side does not repair the package. Don't use the in-app updater and HPM together.
 
+## Release order
+
+HPM's `performUpdates` walks the downloaded manifest's apps, then drivers.
+After adding any new entries, the release workflow moves the primary Controller
+to the end of `apps` and the Player to the start of `drivers`. All other
+entries retain their relative order. When both are selected this leaves no
+other SAC component between the two saves. It does not make the saves atomic.
+The built-in updater still installs drivers first, then child apps and finally
+itself; it will also see Player first among drivers.
+
+Run `python3 -m unittest discover -s tests -p 'test_sonos_release_manifest.py'`
+from the repository root. Before release, check a clean HPM install as well as
+an upgrade: child app definitions now precede the parent on a fresh install.
+
 ### When playback and volume reports pause
 
 The failed update triggered the reported burst. The logs do not show which
@@ -64,15 +78,121 @@ downloaded characters plus 1,479,886 rollback characters at Player upgrade.
 Reducing new source helps that buffer immediately; it doesn't shrink already
 installed rollback source or reduce the number of executable statements.
 
+## Update quiet mode — proposed, not implemented
+
+**Goal:** reduce nonessential event and scheduler database writes during code
+replacement, without interrupting playback, losing commands or accumulating
+work to replay. Keep the existing incompatible-version guards independent.
+
+### 1. Detect the update
+
+- **Built-in updater:** enter immediately before the first `maintenanceInstallNext`
+  after `driverList` succeeds, not during login, version checks or preflight.
+  Bind the pause to the accepted maintenance job ID. Only that job's completion,
+  failure or watchdog may release it. Cover loss of the Controller's own callback.
+- **HPM early signal (prototype on C-7 first):** the examined HPM code provides
+  no SAC-specific begin/end event. Discovery currently installs first. Give it
+  a release marker stamped by the workflow. In a separate scheduled Controller
+  execution, sample the installed Discovery child's running release at most
+  once every 30 seconds while reports are active. Never call the gated child
+  from a child entry point or under an app lock. Use an in-memory throttle,
+  no job payload and no persistent write on an unchanged sample. Skip missing
+  or unavailable children. Verify on the hub that code replacement changes the
+  response without opening the child. Measure steady-state cost before adoption.
+  A change from a known matching pair to differing versions suggests an
+  update, not proof of HPM activity. Latch the observed pair once; a stuck
+  mismatch must not keep rearming the pause.
+- **Controller fallback:** compare `SAC_RELEASE` with the last observed
+  Controller release on the first execution after a reload, including hot
+  child entry points. Seed an absent marker without assuming an update.
+  Detect downgrades too. Keep the marker distinct from
+  `state.installedAppVersion` (update-check data) and `CODE_REVISION` (migrations).
+  A reboot or same-version save alone must not silence the system. Do not rely
+  on `updated()` being called on a code save.
+- No user action is required. Detection cannot cover the first save, guarantee
+  coverage on the first upgrade introducing the detector, or reliably identify
+  same-version reinstalls. Player-only
+  incompatibility still uses the existing report guard. Do not poll HPM, parse
+  logs, or infer update completion from a matching Controller and Player alone.
+
+### 2. Bound and coordinate the pause
+
+- Keep a small recoverable record (generation, reason, owning job if any,
+  observed release, start, deadline) in a registered atomic key through
+  `mutateAppData`. Cache the current decision in app memory per app ID. Restore
+  it on first access after code replacement. Avoid persistent writes per report.
+  Serialize transitions, never call children under a lock, and reject stale
+  callbacks by generation. A probe cannot supersede a running installer.
+- Start with a 5-minute limit from the early signal and a 3-minute window
+  from an observed Controller release change. Do not shorten an existing
+  deadline or extend it on repeat observations of the same release. For built-in
+  updates follow the existing per-step deadline while the job is progressing.
+  Use a single guarded expiry check and check expiry on access if the schedule
+  is lost. Repeated reports must never extend the window. Show reason and time
+  remaining in the app; log transitions, not each dropped report.
+
+### 3. Suppress writes, not control or cleanup
+
+- Gate optional AVT/RC/GRC publication, redundant group recalculation, periodic
+  catalog refreshes, discovery scans and diagnostic writes before scheduling.
+  Recheck queued callbacks before publishing. Keep sequencing, necessary
+  in-memory readings and command acknowledgements current. Audit each path
+  for announcement restoration, volume safety and active group operations
+  before suppressing it. Do not simply stop parsing notifications.
+- Keep user commands, essential topology, subscription renewal, network
+  recovery, watchdogs, installer callbacks and active-operation cleanup running.
+  Defer nonessential migration work without marking it applied. Do not cancel
+  all schedules, emit bridge events, queue dropped reports or replay deltas.
+
+### 4. Resume and verify
+
+- On success, failure, cancellation or expiry, release only the matching
+  pause. A version mismatch must still block incompatible reports. Once safe,
+  stagger one current-state refresh per affected player, accounting for Player
+  deduplication so dropped values can be sent again. Coalesce with existing
+  hub-load recovery, respect busy players and abort stale refreshes if another
+  update begins. Perform child writes only from separate callbacks.
+- Add Spock cases for first use, reboot, normal updates, rollback, stale
+  callbacks, missed expiry, persistent mismatch, concurrent reports, probe
+  overlap, active announcements and no replay burst. Compare scheduled jobs,
+  payload sizes and emitted events with identical traffic. Run staged release
+  tests and lint, then compare C-7 built-in and HPM upgrades with playback
+  active. Confirm renewal, control, post-update convergence and bounded recovery
+  after an interrupted install. Measure actual HPM duration separately from
+  individual code-save timings.
+
 ## Local verification
 
 From `tests/`, run `./gradlew testSonosRelease`. The release workflow runs
-this **before** the version commit and tag. Only Controller and Player upload
-copies in `tests/build/sonos-assets/` are compacted. The original MIT license,
-line numbers, metadata and filenames stay intact. A Groovy 2.4.21 parser
-compares the original and candidate syntax trees. A mismatch stops the build;
-inspect multiline literals rather than bypassing the check. The functional
-suite runs against an isolated tree with those two assets substituted.
+this **before** the version commit and tag. All five apps and twelve drivers
+are compacted into a fresh `tests/build/sonos-assets/` directory. Generation
+checks the source list against the manifest plus the two Presets files added
+by the release workflow. Staging verifies that the functional suite's isolated
+tree contains byte-for-byte copies of the files uploaded from that directory.
+The original MIT license, line numbers, metadata and filenames stay intact.
+
+The generator blanks whole Groovy comment lines without changing the syntax
+tree. It preserves multiline strings, including CSS and JavaScript comments
+inside Discovery's UI. It then inlines eligible `@Field static final` literals and private
+final instance strings (including Player UPnP callback names) so Groovy 2.4.21
+doesn't have to revisit the script for every constant. Development sources keep
+their named fields. Only plain strings, integers and longs matching their
+declared types qualify. Numbers must be used directly in arithmetic, ordering
+comparisons or scheduler delays. An ambiguous reference keeps the entire field.
+List externally accessed fields in `retainedFields()` in the generator.
+The build compares the generated syntax tree to the original with only the
+approved declarations removed and their identifier leaves replaced. Any other
+change stops the build. Run `./gradlew testSonosReleaseSources` for just the
+transformation fixtures, including shadowing and multiline literals.
+
+Before removing a helper, run `./gradlew callInventory` from `tests/`.
+`build/sonos-audit/parent-child.tsv` indexes literal parent and child receivers.
+Always check `calls.tsv` **across all receivers** as well: a player, group,
+child app or alias can call the same method. `aliases.tsv`, `declarations.tsv`
+and `files.tsv` record assignments, definitions and file coverage. The parser
+does not resolve runtime dispatch. Check dynamic sites, getter/setter property
+names, strings, metadata, mappings, persisted jobs, subscriptions and tests
+separately. Absence from the index alone is never grounds for deletion.
 
 `SonosAdvancedAppSpec` exercises the following without a hub:
 

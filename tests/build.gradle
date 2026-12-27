@@ -1,3 +1,5 @@
+import java.nio.file.Files
+
 plugins {
   id 'groovy'
   id 'application'
@@ -100,12 +102,44 @@ tasks.register('resolveTestRuntimeDependencies') {
   }
 }
 
+tasks.register('callInventory', JavaExec) {
+  group = 'verification'
+  description = 'Inventory calls, properties, aliases and declarations across all production Groovy sources'
+  workingDir '..'
+  classpath = sourceSets.main.runtimeClasspath
+  mainClass = 'groovy.ui.GroovyMain'
+  args 'tests/call_inventory.groovy'
+}
+
 def sonosAssets = layout.buildDirectory.dir('sonos-assets')
-tasks.register('sonosReleaseSources', JavaExec) {
+def sonosSources = fileTree('..') {
+  include 'Apps/SonosAdvanced*App.groovy', 'Drivers/Component/SonosAdv*.groovy'
+}
+def sonosManifest = file('../PackageManifests/SonosAdvancedController/packageManifest.json')
+tasks.register('testSonosReleaseSources', JavaExec) {
+  group = 'verification'
   classpath = configurations.sonosReleaseParser
   mainClass = 'groovy.ui.GroovyMain'
-  args '../scripts/sonos_release_sources.groovy', sonosAssets.get().asFile,
-       '../Apps/SonosAdvancedApp.groovy', '../Drivers/Component/SonosAdvPlayer.groovy'
+  args 'test_sonos_release_sources.groovy'
+}
+
+tasks.register('sonosReleaseSources', JavaExec) {
+  dependsOn 'testSonosReleaseSources'
+  classpath = configurations.sonosReleaseParser
+  mainClass = 'groovy.ui.GroovyMain'
+  args '../scripts/sonos_release_sources.groovy', sonosAssets.get().asFile
+  doFirst {
+    def manifest = new groovy.json.JsonSlurper().parse(sonosManifest)
+    def expected = (manifest.apps + manifest.drivers).collect { it.location.tokenize('/').last() } as Set
+    // The release workflow adds these before generation; the live manifest omits them until release.
+    expected.addAll(['SonosAdvancedPresetsApp.groovy', 'SonosAdvPreset.groovy'])
+    def sources = sonosSources.files.sort()
+    if (sources.size() != expected.size() || sources*.name.toSet() != expected) {
+      throw new GradleException("SAC release sources differ from manifest: expected ${expected}, found ${sources*.name}")
+    }
+    project.delete(sonosAssets.get().asFile)
+    args sources
+  }
 }
 
 // The harness resolves ../Apps, ../Drivers and ../Libraries relative to its working directory.
@@ -115,10 +149,19 @@ tasks.register('stageSonosRelease', Sync) {
   into stagedSonos
   from('..') {
     include 'Apps/**', 'Drivers/**', 'Libraries/**'
-    exclude 'Apps/SonosAdvancedApp.groovy', 'Drivers/Component/SonosAdvPlayer.groovy'
+    exclude 'Apps/SonosAdvanced*App.groovy', 'Drivers/Component/SonosAdv*.groovy'
   }
-  from(sonosAssets) { include 'SonosAdvancedApp.groovy'; into 'Apps' }
-  from(sonosAssets) { include 'SonosAdvPlayer.groovy'; into 'Drivers/Component' }
+  from(sonosAssets) { include 'SonosAdvanced*App.groovy'; into 'Apps' }
+  from(sonosAssets) { include 'SonosAdv*.groovy'; exclude 'SonosAdvanced*App.groovy'; into 'Drivers/Component' }
+  doLast {
+    sonosSources.each { source ->
+      def staged = new File(destinationDir, source.parentFile.name == 'Apps' ? 'Apps' : 'Drivers/Component')
+      if (Files.mismatch(new File(staged, source.name).toPath(),
+          sonosAssets.get().file(source.name).asFile.toPath()) != -1L) {
+        throw new GradleException("Staged source differs from upload: ${source.name}")
+      }
+    }
+  }
 }
 
 tasks.register('testSonosRelease', Test) {

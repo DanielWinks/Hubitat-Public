@@ -6001,20 +6001,20 @@ Map<String, Object> zgtPayloadFromGroups(List<Map> groups) {
   Map<String, String> groupIdsByCoordinator = [:]
   List<Map> endpoints = []
   Map<String, Map<String, String>> batteryByRincon = [:]
-  groups.each { Map group ->
+  for(Map group : groups) {
     String coordinator = group?.coordinatorId?.toString()
     String groupId = group?.groupId?.toString()
-    if(!coordinator || !groupId) { return }
+    if(!coordinator || !groupId) { continue }
     List<String> followers = []
     if(group.members instanceof List) {
-      ((List<Map>)group.members).each { Map member ->
+      for(Map member : (List<Map>)group.members) {
         String rincon = member?.playerId?.toString()
         if(rincon && member.location) { endpoints << [id: rincon, location: member.location.toString()] }
         if(rincon && member.moreInfo) {
           Map<String, String> battery = parseBatteryMoreInfo(member.moreInfo.toString())
           if(battery.containsKey('BattPct')) { batteryByRincon[rincon] = battery }
         }
-        member.secondaries?.each { Map satellite ->
+        for(Map satellite : member.secondaries) {
           if(satellite.playerId && satellite.location) { endpoints << [id: satellite.playerId, location: satellite.location] }
         }
         Boolean invisible = member?.invisible == true || member?.invisible?.toString() == '1'
@@ -6093,16 +6093,16 @@ List<Map> claimChangedAvtEvents(List<Map> outgoing, Long sequence, Long floorSeq
   synchronized(runtimeState) {
     if((floorSequence ?: sequence) <= ((runtimeState.avtFloor ?: -1L) as Long)) { return changed }
     Map<String, Map> sent = avtSentValues()
-    outgoing.each { Map event ->
+    for(Map event : outgoing) {
       String name = event?.name?.toString()
-      if(!name || !event.containsKey('value')) { return }
+      if(!name || !event.containsKey('value')) { continue }
       Map last = sent[name]
-      if(last != null && (last.sequence as Long) > sequence) { return }
+      if(last != null && (last.sequence as Long) > sequence) { continue }
       if(last != null && last.value == event.value && last.republish != true) {
         // Even an unchanged value is a newer observation. Advance its sequence
         // so an older, delayed notification cannot publish a conflicting value.
         if((last.sequence as Long) < sequence) { sent[name] = [value: event.value, sequence: sequence] }
-        return
+        continue
       }
       changed << event
       sent[name] = [value: event.value, sequence: sequence]
@@ -6118,7 +6118,7 @@ void clearAvtSentValues(List<String> names) {
     Object existing = runtimeState[AVT_SENT_RUNTIME_KEY]
     if(existing instanceof Map) {
       Map<String, Map> sent = (Map<String, Map>)existing
-      names.each { String name ->
+      for(String name : names) {
         if(sent[name] != null) { sent[name].republish = true }
       }
     }
@@ -6184,7 +6184,7 @@ void sendAvtToParent(List<Map> events, Map matchKeys, Boolean rematch = false, M
     outgoing = outgoing.isEmpty() ? outgoing : claimChangedAvtEvents(outgoing, seq)
     if(derivedEvents && derivedStamp != null) {
       Long derivedSeq = (derivedStamp.sequence as Long) ?: 0L
-      claimChangedAvtEvents(derivedEvents, derivedSeq, seq).each { Map event ->
+      for(Map event : claimChangedAvtEvents(derivedEvents, derivedSeq, seq)) {
         Map tagged = new LinkedHashMap(event)
         tagged.sequence = derivedSeq
         outgoing << tagged
@@ -6212,7 +6212,9 @@ void postAvtToParent(List<Map> outgoing, Map stamp) {
     timedParentCall('putAvtEvents') { parent.putAvtEvents(device.getDeviceNetworkId(), outgoing, stamp.epoch, stamp.sequence) }
   } catch(Exception e) {
     // The parent may not have the claimed values, so the next notification sends the full set.
-    clearAvtSentValues(outgoing.collect { Map event -> event.name.toString() })
+    List<String> names = []
+    for(Map event : outgoing) { names.add(event.name.toString()) }
+    clearAvtSentValues(names)
     logWarn("Could not send AVT events to parent: ${e.message}")
   }
 }
@@ -6225,7 +6227,9 @@ void resendAvtSnapshot() {
   if(parent == null || !controllerAcceptsReports()) { return }
   List<Map> snapshot = []
   synchronized(runtimeState) {
-    avtSentValues().each { String name, Map last -> snapshot << [name: name, value: last.value] }
+    for(Map.Entry<String, Map> entry : avtSentValues().entrySet()) {
+      snapshot << [name: entry.key, value: entry.value.value]
+    }
   }
   if(snapshot.isEmpty()) { return }
   postAvtToParent(snapshot, stampParentPayload([:]))
@@ -6243,10 +6247,9 @@ void requestCoordinatorEventsFromParent(String coordinatorRincon) {
 // Refresh the transient host cache (see field comment); parse is otherwise store-free.
 void cacheZgtMemberHosts(List<Map> groups) {
   if(!(groups instanceof List)) { return }
-  groups.each { Map g ->
+  for(Map g : groups) {
     if(g?.members instanceof List) {
-      ((List<?>)g.members).each { Object mem ->
-        Map mm = (Map)mem
+      for(Map mm : (List<Map>)g.members) {
         String pid = mm?.playerId?.toString()
         String location = mm?.location?.toString()
         if(pid && location) {
@@ -6264,12 +6267,17 @@ void cacheZgtMemberHosts(List<Map> groups) {
 Map<String, List<String>> parseChannelMap(String raw) {
   Map<String, List<String>> out = [:]
   if(!raw) { return out }
-  raw.split(';').each { String pair ->
-    if(!pair.contains(':')) { return }
+  for(String pair : raw.split(';')) {
+    if(!pair.contains(':')) { continue }
     List<String> ab = pair.split(':', 2)
     String rid = ab[0].trim()
-    if(!rid) { return }
-    out[rid] = ab[1].split(',').collect { String c -> c.trim() }.findAll { String c -> c }
+    if(!rid) { continue }
+    List<String> channels = []
+    for(String part : ab[1].split(',')) {
+      String channel = part.trim()
+      if(channel) { channels.add(channel) }
+    }
+    out[rid] = channels
   }
   return out
 }
@@ -6380,7 +6388,7 @@ Map<String, Object> parseAvt(String xmlBody) {
 /** Live alarm variables present in this (possibly partial) AVT LastChange; kept apart from AlarmClock list data. */
 Map<String, String> buildAlarmRunningValues(Map<String, String> attrs) {
   Map<String, String> values = new LinkedHashMap<String, String>()
-  ['AlarmRunning', 'AlarmIDRunning', 'AlarmLoggedStartTime'].each { String name ->
+  for(String name : ['AlarmRunning', 'AlarmIDRunning', 'AlarmLoggedStartTime']) {
     if(attrs.containsKey(name)) { values.put(name, attrs[name]?.trim() ?: '') }
   }
   return values
@@ -6472,7 +6480,7 @@ List<Map> buildAvtEvents(Map<String, String> attrs, Map<String, Map<String, Obje
   Boolean metadataPresent = attrs.containsKey('CurrentTrackMetaData')
   Boolean metadataEmpty = metadataPresent && !attrs['CurrentTrackMetaData']
   if(trackCleared || metadataEmpty) {
-    ['currentTrackName', 'currentArtistName', 'currentAlbumName', 'albumArtURI', 'trackDescription'].each { String name ->
+    for(String name : ['currentTrackName', 'currentArtistName', 'currentAlbumName', 'albumArtURI', 'trackDescription']) {
       events << [name: name, value: 'Not Available']
     }
   } else if(metadataPresent && !current.isEmpty()) {
@@ -6631,7 +6639,7 @@ Map<String, Object> recordTransportPlaybackSnapshot(Map<String, Object> delta) {
       runtimeState.transportSnapshotVersion = version
       Map fieldVersions = runtimeState.transportSnapshotFieldVersions instanceof Map
           ? new LinkedHashMap((Map)runtimeState.transportSnapshotFieldVersions) : [:]
-      delta.keySet().each { Object fieldKey ->
+      for(Object fieldKey : delta.keySet()) {
         if(fieldKey != null) { fieldVersions[fieldKey.toString()] = version }
       }
       runtimeState.transportSnapshotFieldVersions = fieldVersions
@@ -6709,7 +6717,7 @@ void handleGrcNotification(String xmlBody, Map observedStamp = null) {
   Map<String, Object> snapshot = parseGrcFullSnapshot(xmlBody)
   if(snapshot == null) { return }
   Map args = [:]
-  buildGrcEvents(snapshot).each { Map event ->
+  for(Map event : buildGrcEvents(snapshot)) {
     if(event?.name && event.containsKey('value')) { args[event.name.toString()] = event.value }
   }
   if(!args.isEmpty()) { sendParentAppRequest('groupRendering', args, observedStamp) }
@@ -6768,7 +6776,7 @@ void handleAvtNotification(String xmlBody, Map observedStamp = null) {
       // source's favorite match, or a preset would stay On (and its Off stop the new source).
       if(delta.containsKey('currentUri') && transportFieldObservedSequence('currentUri:changed') == seq) {
         Map keys = (Map)avt.matchKeys
-        ['currentUri', 'enqueuedUri', 'currentResourceId', 'enqueuedResourceId'].each { String key ->
+        for(String key : ['currentUri', 'enqueuedUri', 'currentResourceId', 'enqueuedResourceId']) {
           if(!keys.containsKey(key)) { keys[key] = '' }
         }
       }
@@ -9085,50 +9093,6 @@ List<String> getGroupFollowerDNIs() {
 @CompileStatic
 String getDNIFromRincon(String rincon) {
   return splitTokens(rincon, '_')[1][0..-6]
-}
-
-String safeDniFromRincon(String rincon) {
-  if(!rincon) { return '' }
-  try { return getDNIFromRincon(rincon) ?: '' } catch(Exception ignored) { return '' }
-}
-
-@CompileStatic
-@CompileStatic
-List<String> parseJRiverAlbumArtUrls(String concatenatedUrls) {
-  // Parse J River's concatenated album art URLs
-  // Format: http://IP:PORT/AArl/file.jpghttp://IP:PORT/AArm/file.jpghttp://IP:PORT/AArs/file.jpg
-  List<String> urls = []
-
-  // Split by finding 'http://' or 'https://' after the first character
-  Integer startIdx = 0
-  while(startIdx < concatenatedUrls.length()) {
-    // Check if current URL starts with https:// (8 chars) or http:// (7 chars)
-    Integer offset = concatenatedUrls.substring(startIdx).startsWith('https://') ? 8 : 7
-
-    // Find next occurrence of either protocol
-    Integer nextHttpIdx = concatenatedUrls.indexOf('http://', startIdx + offset)
-    Integer nextHttpsIdx = concatenatedUrls.indexOf('https://', startIdx + offset)
-
-    // Use whichever comes first (and exists)
-    Integer nextIdx = -1
-    if(nextHttpIdx > 0 && nextHttpsIdx > 0) {
-      nextIdx = Math.min(nextHttpIdx, nextHttpsIdx)
-    } else if(nextHttpIdx > 0) {
-      nextIdx = nextHttpIdx
-    } else if(nextHttpsIdx > 0) {
-      nextIdx = nextHttpsIdx
-    }
-
-    if(nextIdx > 0) {
-      urls.add(concatenatedUrls.substring(startIdx, nextIdx))
-      startIdx = nextIdx
-    } else {
-      urls.add(concatenatedUrls.substring(startIdx))
-      break
-    }
-  }
-
-  return urls
 }
 
 @CompileStatic
@@ -12570,7 +12534,6 @@ Map getReusableCurrentTrack(Map snapshot) {
 }
 
 String escapeSoapXmlText(String value) { return StringEscapeUtils.escapeXml10(StringUtils.defaultString(value)) }
-String escapeSoapXmlAttribute(String value) { return escapeSoapXmlText(value) }
 
 void getQueue() {
   String host = getLocalUpnpHostForGroupOperation()

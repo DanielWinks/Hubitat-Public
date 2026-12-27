@@ -221,6 +221,16 @@ jobs:
               if all(existing['id'] != entry['id'] for existing in data[section]):
                   data[section].append(entry)
 
+          # HPM updates apps, then drivers. Keep the two sides of the report
+          # contract adjacent without changing the order of other components.
+          controller_id = 'a5e66956-f81b-40e8-ac79-28f7a5530a9a'
+          player_id = '35457105-655a-40f0-953a-5c32cb7b9d0e'
+          for section, target in [('apps', controller_id), ('drivers', player_id)]:
+              if sum(item['id'] == target for item in data[section]) != 1:
+                  raise ValueError(f'Expected exactly one {target} in {section}')
+          data['apps'].sort(key=lambda item: item['id'] == controller_id)
+          data['drivers'].sort(key=lambda item: item['id'] != player_id)
+
           # Update app locations
           for app in data.get('apps', []):
               if 'location' in app:
@@ -293,6 +303,10 @@ jobs:
           - SonosAdvFavorites.groovy
           - SonosAdvSecondaries.groovy
           - SonosAdvPlaylist.groovy
+          - SonosAdvQueue.groovy
+          - SonosAdvSleepTimer.groovy
+          - SonosAdvAlarmSwitch.groovy
+          - SonosAdvAlarmManager.groovy
           - SonosAdvPreset.groovy
           - packageManifest.json
           EOF
@@ -305,7 +319,7 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Generate and test compact Controller and Player assets
+      - name: Generate and test all compact Sonos release assets
         working-directory: tests
         run: ./gradlew testSonosRelease --no-daemon
 
@@ -345,23 +359,7 @@ jobs:
           prerelease: false
           fail_on_unmatched_files: true
           files: |
-            tests/build/sonos-assets/SonosAdvancedApp.groovy
-            Apps/SonosAdvancedDiscoveryApp.groovy
-            Apps/SonosAdvancedFavoritesApp.groovy
-            Apps/SonosAdvancedPlaylistsApp.groovy
-            Apps/SonosAdvancedPresetsApp.groovy
-            tests/build/sonos-assets/SonosAdvPlayer.groovy
-            Drivers/Component/SonosAdvGroup.groovy
-            Drivers/Component/SonosAdvSnapshot.groovy
-            Drivers/Component/SonosAdvBatteryStats.groovy
-            Drivers/Component/SonosAdvFavorites.groovy
-            Drivers/Component/SonosAdvSecondaries.groovy
-            Drivers/Component/SonosAdvPlaylist.groovy
-            Drivers/Component/SonosAdvQueue.groovy
-            Drivers/Component/SonosAdvSleepTimer.groovy
-            Drivers/Component/SonosAdvAlarmSwitch.groovy
-            Drivers/Component/SonosAdvAlarmManager.groovy
-            Drivers/Component/SonosAdvPreset.groovy
+            tests/build/sonos-assets/*.groovy
             PackageManifests/SonosAdvancedController/packageManifest.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

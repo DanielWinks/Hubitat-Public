@@ -720,6 +720,27 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.state.avtEventsByDni == null
   }
 
+  def "mixed report batches skip invalid and stale entries without dropping later values"() {
+    given:
+    String dni = coordinator.deviceNetworkId
+    Map volume = [name: 'volume', value: 0]
+    appScript.putAvtEvents(dni, [[name: 'status', value: 'playing']], 1L, 3L)
+    appScript.putRcEvents(dni, [[name: 'mute', value: 'muted']], 1L, 3L)
+
+    when:
+    appScript.putAvtEvents(dni, [null, [name: 'status', value: 'old'], [name: 'missing'],
+        [name: 'trackName', value: null], [name: 'artist', value: 'new']], 1L, 2L)
+    appScript.putRcEvents(dni, [null, [name: 'mute', value: 'unmuted'], [name: 'bass', value: null],
+        volume, [name: 'level', value: 0]], 1L, 2L)
+    volume.value = 42
+
+    then:
+    appScript.scheduled.findAll { it[1] == 'applyAvtCallback' }*.getAt(2)*.data*.events.last() ==
+        [[name: 'trackName', value: null], [name: 'artist', value: 'new']]
+    appScript.scheduled.findAll { it[1] == 'applyRcCallback' }*.getAt(2)*.data*.events.last() ==
+        [[name: 'volume', value: 0], [name: 'level', value: 0]]
+  }
+
   def "group topology operation updates are accepted once and processed from a callback"() {
     when:
     appScript.playerGroupTopologyOperationUpdate([operationId: 'op', playerId: 'RINCON_COORD', event: 'groups', epoch: 2L, sequence: 4L])

@@ -86,14 +86,6 @@ Instant hubNowInstant() {
   return hubClock().instant()
 }
 
-Long nowPlusSeconds(long seconds) {
-  return hubNowInstant().plusSeconds(seconds).toEpochMilli()
-}
-
-Long nowPlusMillis(long millis) {
-  return hubNowInstant().plusMillis(millis).toEpochMilli()
-}
-
 Long millisSince(Long epochMillis) {
   if(epochMillis == null) { return null }
   return Duration.between(Instant.ofEpochMilli(epochMillis), hubNowInstant()).toMillis()
@@ -133,15 +125,6 @@ ZonedDateTime nextWeeklyOccurrence(LocalTime time, DayOfWeek dayOfWeek, ZoneId z
 ZonedDateTime atInstallTime(Date installTime, ZoneId zone) {
   LocalTime time = LocalTime.of(installTime.hours, installTime.minutes)
   return ZonedDateTime.of(ZonedDateTime.now(Clock.system(zone)).toLocalDate(), time, zone)
-}
-
-Set<DayOfWeek> sonosAlarmRecurrenceDays(String recurrence) {
-  switch(recurrence?.toString()?.toUpperCase(Locale.ROOT)) {
-    case 'DAILY': return Collections.unmodifiableSet(new HashSet<DayOfWeek>(DayOfWeek.values()))
-    case 'WEEKDAYS': return Collections.unmodifiableSet(new HashSet<DayOfWeek>([DayOfWeek.MONDAY, DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY, DayOfWeek.THURSDAY, DayOfWeek.FRIDAY]))
-    case 'WEEKENDS': return Collections.unmodifiableSet(new HashSet<DayOfWeek>([DayOfWeek.SATURDAY, DayOfWeek.SUNDAY]))
-    default: return Collections.unmodifiableSet(new HashSet<DayOfWeek>())
-  }
 }
 
 Boolean isValidSonosRecurrence(String recurrence) {
@@ -1094,8 +1077,8 @@ void migrateCodeRevision3() {
 /** Revision 4: push per-command announcement modes to players and remove legacy two-key snapshots. */
 void migrateCodeRevision4() {
   refreshPlayerAnnouncementPolicySnapshots(true)
-  getCurrentPlayerDevices().each { ChildDeviceWrapper player ->
-    ['normalAnnouncementMode', 'highPriorityAnnouncementMode'].each { String key ->
+  for(ChildDeviceWrapper player : getCurrentPlayerDevices()) {
+    for(String key : ['normalAnnouncementMode', 'highPriorityAnnouncementMode']) {
       try {
         if(player.getDataValue(key) != null) { player.removeDataValue(key) }
       } catch(Exception ignored) { }
@@ -1105,7 +1088,7 @@ void migrateCodeRevision4() {
 
 /** Revision 5: alarm children created since 0.19 were never subscribed until Done; subscribe the ones that exist. */
 void migrateCodeRevision5() {
-  app.getChildDevices().each { ChildDeviceWrapper child ->
+  for(ChildDeviceWrapper child : app.getChildDevices()) {
     String dni = child.getDeviceNetworkId()?.toString()
     if(dni?.contains(ALARM_MANAGER_DNI_MARKER) || dni?.contains(ALARM_SWITCH_DNI_MARKER)) { subscribeAlarmChild(child) }
   }
@@ -1113,7 +1096,7 @@ void migrateCodeRevision5() {
 
 /** Revision 6: the updater moved its work record to atomicState; drop the stuck record and the retired maintenance keys. */
 void migrateCodeRevision6() {
-  ['maintenanceJob', 'versionCheckJob', 'installedVersions', 'versionMismatches', 'lastVersionCheck', 'duplicateCleanupResult', 'pendingDriverMismatches'].each { String key ->
+  for(String key : ['maintenanceJob', 'versionCheckJob', 'installedVersions', 'versionMismatches', 'lastVersionCheck', 'duplicateCleanupResult', 'pendingDriverMismatches']) {
     state.remove(key)
   }
 }
@@ -1123,7 +1106,7 @@ void migrateCodeRevision6() {
  * audioSource into transportURI so announcement policy keeps a persisted source until the next transport report.
  */
 void migrateCodeRevision7() {
-  getCurrentPlayerDevices().each { ChildDeviceWrapper player ->
+  for(ChildDeviceWrapper player : getCurrentPlayerDevices()) {
     try { player.applyCodeRevisionMigration() }
     catch(Exception e) {
       logWarn("Code revision 7 migration failed for ${player?.getDeviceNetworkId()}: ${e.message}")
@@ -3879,7 +3862,7 @@ void groupAnnouncementProgressCallback(Map data) {
 List<String> getGroupFollowerDNIsForCoordinator(String coordinatorId) {
   if(!coordinatorId) { return [] }
   List<String> out = []
-  getCurrentPlayerDevices().each { ChildDeviceWrapper p ->
+  for(ChildDeviceWrapper p : getCurrentPlayerDevices()) {
     String dni = p.getDeviceNetworkId()?.toString()
     String coord = p.currentValue('groupCoordinatorId', true)?.toString()
     if(coord == coordinatorId && dni) { out.add(dni) }
@@ -3905,15 +3888,9 @@ void configureAlarmManagement() {
   }
   if(!managerEnabled && !switchesEnabled) { return }
 
-  List<ChildDeviceWrapper> players = getCurrentPlayerDevices()
-  Map<String, ChildDeviceWrapper> householdPlayers = [:]
-  players.each { ChildDeviceWrapper player ->
-    String householdId = player.getDataValue('householdId')?.toString()
-    if(householdId && !householdPlayers.containsKey(householdId)) { householdPlayers[householdId] = player }
-  }
-  householdPlayers.each { String householdId, ChildDeviceWrapper player ->
-    if(managerEnabled) { ensureAlarmManagerDevice(householdId) }
-    if(switchesEnabled) { refreshSonosAlarms(householdId, player) }
+  for(Map.Entry<String, ChildDeviceWrapper> household : alarmPlayersByHousehold().entrySet()) {
+    if(managerEnabled) { ensureAlarmManagerDevice(household.key) }
+    if(switchesEnabled) { refreshSonosAlarms(household.key, household.value) }
   }
 }
 
@@ -3928,12 +3905,18 @@ void applyAlarmManagementPreferenceChanges() {
 
 void refreshAllSonosAlarms() {
   if(!(getAppPreference('enableAlarmSwitches', false) == true || getAppPreference('enableAlarmSwitches', false)?.toString() == 'true')) { return }
+  for(Map.Entry<String, ChildDeviceWrapper> household : alarmPlayersByHousehold().entrySet()) {
+    refreshSonosAlarms(household.key, household.value)
+  }
+}
+
+private Map<String, ChildDeviceWrapper> alarmPlayersByHousehold() {
   Map<String, ChildDeviceWrapper> householdPlayers = [:]
-  getCurrentPlayerDevices().each { ChildDeviceWrapper player ->
+  for(ChildDeviceWrapper player : getCurrentPlayerDevices()) {
     String householdId = player.getDataValue('householdId')?.toString()
     if(householdId && !householdPlayers.containsKey(householdId)) { householdPlayers[householdId] = player }
   }
-  householdPlayers.each { String householdId, ChildDeviceWrapper player -> refreshSonosAlarms(householdId, player) }
+  return householdPlayers
 }
 
 void ensureAlarmManagerDevice(String householdId) {
@@ -4575,11 +4558,11 @@ void refreshTTSVoiceCacheCallback(AsyncResponse response, Map data) {
     logWarn("Could not retrieve current TTS voice from hub: ${e.message}")
   }
   List<String> voiceNames = data.voiceNames instanceof List ? (List<String>)data.voiceNames : []
-  getCurrentPlayerDevices().each { ChildDeviceWrapper cd ->
+  for(ChildDeviceWrapper cd : getCurrentPlayerDevices()) {
     try { cd.updateTTSVoiceCache(voiceNames, defaultVoice) }
     catch (Exception e) { logDebug("Failed to update TTS cache for ${cd.label}: ${e.message}") }
   }
-  getCurrentGroupDevices().each { ChildDeviceWrapper cd ->
+  for(ChildDeviceWrapper cd : getCurrentGroupDevices()) {
     try { cd.updateTTSVoiceCache(voiceNames, defaultVoice) }
     catch (Exception e) { logDebug("Failed to update TTS cache for ${cd.label}: ${e.message}") }
   }
@@ -4632,14 +4615,14 @@ void upsertGroupDevice(String groupName, Map definition) {
 /** Set up child event subscriptions used by player and alarm request paths. */
 void subscribeToGroupCommandRequests() {
   Integer subscribedPlayers = 0
-  app.getChildDevices().each { ChildDeviceWrapper child ->
+  for(ChildDeviceWrapper child : app.getChildDevices()) {
     String dni = child.getDeviceNetworkId()?.toString()
     if(dni?.contains(ALARM_MANAGER_DNI_MARKER) || dni?.contains(ALARM_SWITCH_DNI_MARKER)) {
       unsubscribe(child, ALARM_REQUEST_ATTRIBUTE, 'alarmRequestHandler')
       subscribe(child, ALARM_REQUEST_ATTRIBUTE, 'alarmRequestHandler')
     }
   }
-  getCurrentPlayerDevices().each { ChildDeviceWrapper playerDevice ->
+  for(ChildDeviceWrapper playerDevice : getCurrentPlayerDevices()) {
     unsubscribe(playerDevice, 'sonosPlayerAppRequest', 'playerAppRequestHandler')
     // Clip status now arrives through putAudioClipStatus; drop the subscription earlier versions left on the hub.
     unsubscribe(playerDevice, 'audioClipStatus', 'audioClipStatusHandler')
@@ -4654,8 +4637,6 @@ void subscribeToGroupCommandRequests() {
     // ZGT household topology arrives through parent.setZgtPayload(); no Current State publication or subscription
     subscribedPlayers++
   }
-  getCurrentGroupDevices().each { ChildDeviceWrapper groupDevice ->
-  }
   logDebug("Child request subscriptions configured; players=${subscribedPlayers}")
 }
 
@@ -4667,11 +4648,15 @@ void refreshPlayerAnnouncementPolicySnapshots(Boolean force = false) {
   String encodedModes = JsonOutput.toJson(policySettings)
   Map<String, String> previousSettings = state[ANNOUNCEMENT_POLICY_SETTINGS_STATE_KEY] instanceof Map
       ? (Map<String, String>)state[ANNOUNCEMENT_POLICY_SETTINGS_STATE_KEY] : null
-  Boolean missingPolicy = players.any { ChildDeviceWrapper player ->
-    player.getDataValue('announcementCommandModes')?.toString() != encodedModes
+  Boolean missingPolicy = false
+  for(ChildDeviceWrapper player : players) {
+    if(player.getDataValue('announcementCommandModes')?.toString() != encodedModes) {
+      missingPolicy = true
+      break
+    }
   }
   if(force || previousSettings != policySettings || missingPolicy) {
-    players.each { ChildDeviceWrapper player -> refreshPlayerAnnouncementPolicySnapshot(player, encodedModes) }
+    for(ChildDeviceWrapper player : players) { refreshPlayerAnnouncementPolicySnapshot(player, encodedModes) }
     state[ANNOUNCEMENT_POLICY_SETTINGS_STATE_KEY] = policySettings
   }
 }
@@ -4879,8 +4864,8 @@ String serializeCompanionAddresses(Map<String, String> addresses) {
 
 Map<String, List<ChildDeviceWrapper>> endpointOwners() {
   Map<String, List<ChildDeviceWrapper>> owners = [:]
-  getCurrentPlayerDevices().each { ChildDeviceWrapper player ->
-    ([player.getDataValue('id')] + splitTokens(player.getDataValue('secondaryIds'), ',')).findAll().unique().each { String id ->
+  for(ChildDeviceWrapper player : getCurrentPlayerDevices()) {
+    for(String id : ([player.getDataValue('id')] + splitTokens(player.getDataValue('secondaryIds'), ',')).findAll().unique()) {
       if(!owners.containsKey(id)) { owners[id] = [] }
       owners[id].add(player)
     }
@@ -4891,17 +4876,17 @@ Map<String, List<ChildDeviceWrapper>> endpointOwners() {
 void observePlayerEndpoints(List<Map> candidates, String source = 'topology') {
   if(!candidates) { return }
   Map<String, List<ChildDeviceWrapper>> installed = endpointOwners()
-  candidates.each { Map candidate ->
+  for(Map candidate : candidates) {
     String id = candidate.id?.toString()
     List<ChildDeviceWrapper> players = installed[id]
-    if(!players) { logTrace("Endpoint ${source}: ignoring uninstalled ${id}"); return }
+    if(!players) { logTrace("Endpoint ${source}: ignoring uninstalled ${id}"); continue }
     String ip = candidate.ip?.toString()
     String port = candidate.port?.toString()
     if(candidate.location && id ==~ /RINCON_[0-9A-Fa-f]{12}\d{5}/) {
       ip = watchdogUriHost(candidate.location.toString())
       port = id.substring(19).toInteger().toString()
     }
-    players.each { ChildDeviceWrapper player -> probePlayerEndpoint(player, id, ip, port, source) }
+    for(ChildDeviceWrapper player : players) { probePlayerEndpoint(player, id, ip, port, source) }
   }
 }
 
@@ -8442,13 +8427,6 @@ String normalizeGroupOperationMode(Object value, String defaultMode = GROUPING_M
   return defaultMode
 }
 
-String normalizeGroupOperationValue(Object value, String defaultValue) {
-  String normalized = value?.toString()?.trim()
-  return normalized ? normalized : defaultValue
-}
-
-
-
 Map getFreshGroupingContext(String groupDni) {
   Map contexts = state[GROUPING_CONTEXTS_STATE_KEY] instanceof Map
       ? (Map)state[GROUPING_CONTEXTS_STATE_KEY]
@@ -10801,7 +10779,10 @@ void putAvtEvents(String dni, List<Map> events, Object epoch, Object sequence) {
   checkCodeRevision()
   if(!dni || !(events instanceof List) || events.isEmpty()) { return }
   if(!playerReportsReady(epoch)) { return }
-  List<Map> candidates = events.findAll { Map event -> event?.name && event.containsKey('value') }
+  List<Map> candidates = []
+  for(Map event : events) {
+    if(event?.name && event.containsKey('value')) { candidates.add(event) }
+  }
   List<Map> incoming = []
   // The sequence check and the cache merge share one lock, so an older report that stalls after
   // passing the check can never overwrite values a newer report already stored.
@@ -10810,9 +10791,9 @@ void putAvtEvents(String dni, List<Map> events, Object epoch, Object sequence) {
     Map<String, Map> store = appMemoryMap(AVT_EVENTS_BY_DNI_STATE_KEY)
     // AVT LastChange payloads are deltas, so the cache keeps the latest value per event name.
     Map<String, Map> latestByName = new LinkedHashMap<String, Map>()
-    ((List<Map>)(store[dni] ?: [])).each { Map event -> latestByName[event.name.toString()] = event }
-    candidates.each { Map event ->
-      if(!accepted.contains(event.name.toString())) { return }
+    for(Map event : (List<Map>)(store[dni] ?: [])) { latestByName[event.name.toString()] = event }
+    for(Map event : candidates) {
+      if(!accepted.contains(event.name.toString())) { continue }
       // The callback gates by the event's own sequence; memory keeps only name and value.
       incoming << new LinkedHashMap(event)
       Map stored = new LinkedHashMap(event)
@@ -10825,11 +10806,14 @@ void putAvtEvents(String dni, List<Map> events, Object epoch, Object sequence) {
   // Scheduled job data is written to the hub database, so it carries only what the callback publishes. The classified
   // playback source and the trackData fields (raw DIDL) stay in the memory above: the source is never published, and
   // the callback reads the trackData fields from memory, only when a destination has trackData enabled.
-  List<Map> carried = incoming.findAll { Map event ->
+  List<Map> carried = []
+  Map trackDataEvent = null
+  for(Map event : incoming) {
     String name = event.name.toString()
-    name != PLAYBACK_SOURCE_AVT_EVENT && name != TRACK_DATA_FIELDS_AVT_EVENT
+    if(name == TRACK_DATA_FIELDS_AVT_EVENT) {
+      if(trackDataEvent == null) { trackDataEvent = event }
+    } else if(name != PLAYBACK_SOURCE_AVT_EVENT) { carried.add(event) }
   }
-  Map trackDataEvent = incoming.find { Map event -> event.name.toString() == TRACK_DATA_FIELDS_AVT_EVENT }
   Boolean deliverTrackData = trackDataEvent != null && isTrackDataWantedForCoordinator(dni)
   if(carried.isEmpty() && !deliverTrackData) { return }
   advanceAvtDestinationOwner(dni, dni)
@@ -10846,14 +10830,14 @@ void putAvtEvents(String dni, List<Map> events, Object epoch, Object sequence) {
 Set<String> avtNamesPassingSequence(String memoryKey, String dni, List<Map> events, Object epoch, Object sequence,
     Boolean allowEqual) {
   Map<Object, List<String>> namesBySequence = new LinkedHashMap<Object, List<String>>()
-  (events ?: []).each { Map event ->
+  for(Map event : (events ?: [])) {
     Object eventSequence = event.containsKey('sequence') ? event.sequence : sequence
     if(!namesBySequence.containsKey(eventSequence)) { namesBySequence[eventSequence] = [] }
     namesBySequence[eventSequence] << event.name.toString()
   }
   Set<String> passing = new LinkedHashSet<String>()
-  namesBySequence.each { Object eventSequence, List<String> names ->
-    passing.addAll(namesPassingSequence(memoryKey, "${dni}:avt".toString(), names, epoch, eventSequence, allowEqual))
+  for(Map.Entry<Object, List<String>> batch : namesBySequence.entrySet()) {
+    passing.addAll(namesPassingSequence(memoryKey, "${dni}:avt".toString(), batch.value, epoch, batch.key, allowEqual))
   }
   return passing
 }
@@ -10887,11 +10871,19 @@ void putRcEvents(String dni, List<Map> events, Object epoch, Object sequence) {
   checkCodeRevision()
   if(!dni || !(events instanceof List) || events.isEmpty()) { return }
   if(!playerReportsReady(epoch)) { return }
-  List<Map> candidates = events.findAll { Map event -> event?.name && event.value != null }
-  Set<String> accepted = namesPassingSequence(SEQUENCE_ACCEPTED_MEMORY_KEY, "${dni}:rc".toString(),
-      candidates.collect { Map event -> event.name.toString() }, epoch, sequence, false)
-  List<Map> incoming = candidates.findAll { Map event -> accepted.contains(event.name.toString()) }
-      .collect { Map event -> new LinkedHashMap(event) }
+  List<Map> candidates = []
+  List<String> names = []
+  for(Map event : events) {
+    if(event?.name && event.value != null) {
+      candidates.add(event)
+      names.add(event.name.toString())
+    }
+  }
+  Set<String> accepted = namesPassingSequence(SEQUENCE_ACCEPTED_MEMORY_KEY, "${dni}:rc".toString(), names, epoch, sequence, false)
+  List<Map> incoming = []
+  for(Map event : candidates) {
+    if(accepted.contains(event.name.toString())) { incoming.add(new LinkedHashMap(event)) }
+  }
   if(incoming.isEmpty()) { return }
   runInMillis(1, 'applyRcCallback', [overwrite: false, data: [dni: dni, events: incoming, epoch: epoch, sequence: sequence]])
 }
@@ -10904,14 +10896,18 @@ void applyRcCallback(Map data) {
   Boolean refreshPreferences = false
   // Claim and publish under one per-player lock so apply order matches sequence order.
   synchronized(appLock("publish:${dni}:rc".toString())) {
+    List<String> names = []
+    for(Map event : incoming) { names.add(event.name.toString()) }
     Set<String> current = namesPassingSequence(SEQUENCE_APPLIED_MEMORY_KEY, "${dni}:rc".toString(),
-        incoming.collect { Map event -> event.name.toString() }, data.epoch, data.sequence, true)
-    List<Map> events = incoming.findAll { Map event -> current.contains(event.name.toString()) }
+        names, data.epoch, data.sequence, true)
+    List<Map> events = []
     String playerId = getPlayerRinconByDni(dni)
     Map reading = [:]
     Map controlValues = [:]
-    events.each { Map event ->
+    for(Map event : incoming) {
       String name = event.name.toString()
+      if(!current.contains(name)) { continue }
+      events.add(event)
       if(name == 'volume' || name == 'mute') { reading[name] = event.value }
       if(name in ['mute', 'nightMode', 'speechEnhancement']) { controlValues[name] = event.value }
     }
@@ -10924,7 +10920,7 @@ void applyRcCallback(Map data) {
     Map decision = unmuteRestoreDecision(dni, playerId, reading)
     restoreLevel = (Integer)decision.level
     refreshPreferences = decision.refreshPreferences == true
-    events.each { Map event -> sendChildEventByDni(dni, event.name.toString(), event.value) }
+    for(Map event : events) { sendChildEventByDni(dni, event.name.toString(), event.value) }
     if(!reading.isEmpty()) { recordPlayerReading(playerId, reading) }
     // The player mirrors these onto its component switches. That call only writes child events and never
     // calls back into the app, so it stays inside the lock and the switches follow the same order.
@@ -11140,9 +11136,9 @@ void applyAvtEvents(String coordinatorDni, List<Map> events, List<String> target
   events = events.findAll { Map event -> event?.name?.toString() != PLAYBACK_SOURCE_AVT_EVENT }
   if(!events) { return }
   List<String> playerTargets = targetDnis ?: getGroupMemberDnis(coordinatorDni)
-  playerTargets.each { String dni -> sendAvtEventsToDni(dni, events, false, coordinatorDni, replayGeneration) }
+  for(String dni : playerTargets) { sendAvtEventsToDni(dni, events, false, coordinatorDni, replayGeneration) }
   if(targetDnis == null) {
-    getGroupDeviceDnisForCoordinator(getPlayerRinconByDni(coordinatorDni)).each { String dni ->
+    for(String dni : getGroupDeviceDnisForCoordinator(getPlayerRinconByDni(coordinatorDni))) {
       sendAvtEventsToDni(dni, events, true, coordinatorDni)
     }
   }
@@ -11183,9 +11179,9 @@ void sendAvtEventsToDni(String dni, List<Map> events, Boolean groupDevice, Strin
           return
         }
       }
-      formatUpnpEventsForDni(events, null, dni, false).each { Map event ->
+      for(Map event : formatUpnpEventsForDni(events, null, dni, false)) {
         String name = event.name.toString()
-        if(isPlayerAttributeDisabledByDni(dni, name)) { return }
+        if(isPlayerAttributeDisabledByDni(dni, name)) { continue }
         String result = sendChildEventByDniResult(dni, name, event.value)
         if(result == 'failed') { refusedNames << (event.sourceName ?: name).toString() }
         else if(result == 'sent' && PLAY_MODE_CONTROL_ATTRIBUTES.contains(name)) { playModeValues[name] = event.value }
@@ -11227,7 +11223,7 @@ void sendAvtEventsToDni(String dni, List<Map> events, Boolean groupDevice, Strin
     }
     if(!deliverable) { return }
     // A group device's trackData follows its coordinator's trackData preferences, as group reconstruction does.
-    formatUpnpEventsForDni(deliverable, null, dni, true, sourceDni).each { Map event ->
+    for(Map event : formatUpnpEventsForDni(deliverable, null, dni, true, sourceDni)) {
       String name = event.name.toString()
       if(sendChildEventByDniResult(dni, name, event.value) == 'failed') {
         refusedNames << (event.sourceName ?: name).toString()
@@ -12687,10 +12683,6 @@ String extractGroupNameFromDni(String groupDni) {
   }
   String groupName = groupDni.substring(markerIndex + GROUP_DEVICE_DNI_MARKER.length())
   return groupName?.trim() ?: null
-}
-
-String unEscapeOnce(String text) {
-  return StringEscapeUtils.unescapeXml(text)
 }
 
 String unEscapeMetaData(String text) {
