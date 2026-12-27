@@ -173,13 +173,18 @@ The original MIT license, line numbers, metadata and filenames stay intact.
 
 The generator blanks whole Groovy comment lines without changing the syntax
 tree. It preserves multiline strings, including CSS and JavaScript comments
-inside Discovery's UI. It then inlines eligible `@Field static final` literals and private
-final instance strings (including Player UPnP callback names) so Groovy 2.4.21
-doesn't have to revisit the script for every constant. Development sources keep
-their named fields. Only plain strings, integers and longs matching their
-declared types qualify. Numbers must be used directly in arithmetic, ordering
-comparisons or scheduler delays. An ambiguous reference keeps the entire field.
-List externally accessed fields in `retainedFields()` in the generator.
+inside Discovery's UI. It then removes `@Field static final` declarations,
+because Groovy 2.4.21 walks the whole script twice for each one. Strings are
+inlined, as are integers and longs used directly in arithmetic, ordering
+comparisons or scheduler delays. Everything else moves to one `SAC_CONSTANTS`
+map appended after the original last line, and reads become typed lookups in
+place. There are no getters: about 80 extra methods measurably slowed every
+Controller execution on the C-7.
+Each value is still created once per class load, so locks and shared maps keep
+their identity. Private final instance strings (including Player UPnP callback
+names) are only inlined. Development sources keep their named fields. Any
+reference the generator cannot account for keeps the field. List fully inlined
+constants that tests read in `publishedFields()` in the generator.
 The build compares the generated syntax tree to the original with only the
 approved declarations removed and their identifier leaves replaced. Any other
 change stops the build. Run `./gradlew testSonosReleaseSources` for just the

@@ -2381,7 +2381,9 @@ class SonosAdvancedAppSpec extends Specification {
     ['../Apps/SonosAdvancedApp.groovy', '../Drivers/Component/SonosAdvPlayer.groovy'].every { String path ->
       String source = new File(path).getText('UTF-8')
       source.contains("version: '${appScript.getCurrentVersion()}'") &&
-        source.contains("SAC_RELEASE = '${appScript.getCurrentVersion()}'")
+        // Release files hold the same literal in their constants map instead of a field.
+        (source.contains("SAC_RELEASE = '${appScript.getCurrentVersion()}'") ||
+          source.contains("SAC_RELEASE: (String) ('${appScript.getCurrentVersion()}')"))
     }
   }
 

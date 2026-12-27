@@ -27,6 +27,21 @@ class HubitatScriptHarness extends Script {
     super(binding)
   }
 
+  /**
+   * Generated Sonos release files hold their `static final` values in one map instead of
+   * fields. Let specs keep reading `script.NAME`; the generator verifies that the script
+   * itself has no such reads left.
+   */
+  Object propertyMissing(String name) {
+    java.lang.reflect.Field constants = getClass().declaredFields.find { it.name == 'SAC_CONSTANTS' }
+    if (constants != null) {
+      constants.accessible = true
+      Map values = constants.get(null) as Map
+      if (values.containsKey(name)) { return values[name] }
+    }
+    throw new MissingPropertyException(name, getClass())
+  }
+
   /** Settings UI values - tests pre-populate this Map. */
   Map<String, Object> settings = [:]
 

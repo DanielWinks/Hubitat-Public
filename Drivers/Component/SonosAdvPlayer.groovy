@@ -1018,7 +1018,7 @@ metadata {
 // save starts a new one) and sequence is a per-DNI counter stamped when the payload is first observed.
 // The app orders every stream from these numbers; there is no driver-side outbox.
 @Field static final Long DRIVER_EPOCH = Instant.now().toEpochMilli()
-@Field static final String SAC_RELEASE = '0.20.7'
+@Field static final String SAC_RELEASE = '0.21.0'
 @Field static final Long CONTROLLER_RECHECK_MS = 15000L
 @Field static final ConcurrentHashMap<String, Long> PARENT_SEQUENCE_BY_DNI = new ConcurrentHashMap<String, Long>()
 @Field static final Integer TOPOLOGY_CHANGE_SUPPRESSION_SECONDS = 15

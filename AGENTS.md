@@ -236,20 +236,28 @@ or shared maps merely to lower field counts: preserve `state`, `atomicState`,
 For Sonos Advanced release files, use the checked Groovy 2.4.21
 `scripts/sonos_release_sources.groovy` generator. It emits fresh release-only
 copies for every manifest app and driver, strips only verified Groovy comment
-lines, and inlines eligible typed literal fields after syntax-tree validation.
-Development files stay readable. Do not hand-edit or check in generated
-`tests/build/sonos-assets/` output. Run `cd tests && ./gradlew testSonosRelease`;
-the staged functional suite must exercise byte-identical copies of every file
-the release uploads. Keep the release upload glob and manifest coverage check
-in sync.
+lines, and removes `@Field static final` declarations after syntax-tree
+validation. Development files stay readable. Do not hand-edit or check in
+generated `tests/build/sonos-assets/` output. Run
+`cd tests && ./gradlew testSonosRelease`; the staged functional suite must
+exercise byte-identical copies of every file the release uploads. Keep the
+release upload glob and manifest coverage check in sync.
 
-Avoid `@Field static final` declarations for plain literals when inlining the
-same typed value at each use is clear, or when the release generator can safely
-inline them. Its intentionally conservative candidates are single-line,
-typed String/Integer/Long literals with unambiguous references; externally
-inspected fields and identity-, overload-, property-, interpolation- or
-dynamic-dispatch-sensitive references stay named. Never broaden substitution
-without Groovy 2.4.21 fixtures and full syntax-tree equivalence checks.
+Field count matters because Groovy 2.4's `FieldASTTransformation` walks the
+whole script class twice per `@Field`. The generator inlines String literals,
+and Integer/Long literals where a primitive is equivalent. It holds every other
+`static final` value (collections, locks, shared maps, formatters) in one
+`SAC_CONSTANTS` map, created once at class load and read by a typed lookup in
+place. Never generate getters for it: Hubitat pays for a script's method table
+while running, and about 80 extra methods cost the C-7 Controller 2-3 ms per
+execution. The test harness resolves `script.NAME` from the map; list a fully
+inlined constant in `publishedFields()` if a test reads it. A field
+stays a field when a local, parameter or method shares its name, it is read as
+`this.NAME` or `"$NAME"`, its initializer calls a script method or reads another
+field, or a remaining static field needs it at class load. Non-final and
+instance fields are never moved. Never broaden this without Groovy 2.4.21
+fixtures and the full syntax-tree equivalence checks. Hubitat rejects custom
+classes, so a constants class is not an option.
 
 Closure-to-loop rewrites can reduce generated closure classes, but are not a
 general speed rule: one C-7 comparison reduced 58 classes and bytecode, yet

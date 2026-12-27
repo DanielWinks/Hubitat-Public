@@ -30,7 +30,7 @@ concerns.
 
 Measured SAC compile-time work supports keeping `@CompileStatic`, minimizing
 unnecessary `@Field` declarations, and using only the syntax-validated
-Groovy 2.4.21 release literal inliner. Closure reductions lowered generated
+Groovy 2.4.21 release generator (literal inlining and one constants map). Closure reductions lowered generated
 class count but did not show a reliable additional C-7 save-time improvement.
 Do not claim performance gains from source/bytecode size alone: benchmark exact
 generated artifacts on the C-7, compare changed-source saves, and distinguish

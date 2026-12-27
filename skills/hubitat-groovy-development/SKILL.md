@@ -33,8 +33,9 @@ Use for new features and refactors in `Apps/` and `Drivers/`.
 - Organize larger files with comment sections for imports/constants, logging,
   metadata/preferences, lifecycle, events, device commands, HTTP, and helpers.
 - Keep `@CompileStatic`: C-7 comparison showed removing it did not improve
-  installation save times. Conservative Groovy 2.4.21 release-only literal
-  inlining reduced C-7 Controller/Player save times in a measured comparison;
+  installation save times. Each `@Field` makes Groovy 2.4.21 walk the whole
+  script twice; release-only literal inlining plus one constants map reduced C-7
+  Controller/Player save times in measured comparisons;
   use `scripts/sonos_release_sources.groovy`, not hand-edited build assets.
   Generator eligibility and exclusions are deliberately narrow and protected
   by syntax-tree checks. Do not generalize it to new packages without their

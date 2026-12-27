@@ -4,12 +4,15 @@ import org.codehaus.groovy.antlr.parser.GroovyRecognizer
 import org.codehaus.groovy.antlr.parser.GroovyTokenTypes
 import org.codehaus.groovy.ast.CodeVisitorSupport
 import org.codehaus.groovy.ast.expr.BinaryExpression
+import org.codehaus.groovy.ast.expr.ClosureExpression
 import org.codehaus.groovy.ast.expr.ConstantExpression
 import org.codehaus.groovy.ast.expr.DeclarationExpression
 import org.codehaus.groovy.ast.expr.Expression
 import org.codehaus.groovy.ast.expr.MethodCallExpression
 import org.codehaus.groovy.ast.expr.TupleExpression
 import org.codehaus.groovy.ast.expr.VariableExpression
+import org.codehaus.groovy.ast.stmt.CatchStatement
+import org.codehaus.groovy.ast.stmt.ForStatement
 import org.codehaus.groovy.control.SourceUnit
 import groovyjarjarantlr.collections.AST
 
@@ -19,9 +22,10 @@ AST parseSource(String source) {
   return parser.getAST()
 }
 
-// These fields are read from outside their script (including the regression harness).
-// Keep the release and migration markers visible to source inspection as well.
-Set<String> retainedFields() {
+// Production code never reads these across scripts, but the regression harness does. Every
+// other field that is fully inlined disappears; these stay in the constants map, where the
+// harness resolves `script.NAME`.
+Set<String> publishedFields() {
   return '''
     SAC_RELEASE CODE_REVISION GROUP_COMMAND_INBOX_MEMORY_KEY GROUP_REQUEST_RESULTS_MEMORY_KEY GROUP_COMMAND_INBOX_STALE_MS
     GROUP_ANNOUNCEMENT_SUBMISSIONS_KEY ZGT_PAYLOAD_STATE_KEY READY_FOR_ZGT_STATE_KEY
@@ -42,16 +46,27 @@ Set<String> retainedFields() {
   '''.tokenize() as Set
 }
 
-// Conversion runs before @Field transforms and requires no hub classes. Only accept
-// variable expressions, never a property name, local declaration or map key.
+class FieldRead {
+  String name
+  int line
+  int column
+  boolean numeric   // operand of arithmetic/comparison or a runIn delay: a primitive literal is equivalent
+}
+
+// Conversion runs before @Field transforms and requires no hub classes.
 class FieldReads extends CodeVisitorSupport {
-  final Map<Integer, Map<Integer, String>> reads = [:].withDefault { [:] }
+  final Map<String, FieldRead> reads = [:]
   final Map<Integer, String> literalTypes = [:]
   final Set<String> numericSites = [] as Set
+  final Set<String> shadowed = [] as Set       // also locals, parameters or methods of the same name
+  final Set<Integer> implicitCalls = [] as Set // lines that call a script method
+
+  static String site(int line, int column) { return "${line}:${column}".toString() }
 
   @Override
   void visitVariableExpression(VariableExpression variable) {
-    reads[variable.lineNumber][variable.columnNumber] = variable.name
+    reads[site(variable.lineNumber, variable.columnNumber)] = new FieldRead(name: variable.name,
+      line: variable.lineNumber, column: variable.columnNumber)
   }
 
   @Override
@@ -59,13 +74,43 @@ class FieldReads extends CodeVisitorSupport {
     if(declaration.rightExpression instanceof ConstantExpression) {
       literalTypes[declaration.lineNumber] = declaration.rightExpression.value?.getClass()?.simpleName
     }
+    if(!declaration.annotations.any { it.classNode.name in ['Field', 'groovy.transform.Field'] }) {
+      if(declaration.multipleAssignmentDeclaration) {
+        shadowed.addAll(declaration.tupleExpression.expressions*.name)
+      } else { shadowed.add(declaration.variableExpression.name) }
+    }
     declaration.rightExpression.visit(this)
+  }
+
+  void visitParameters(parameters) {
+    parameters?.each { parameter ->
+      shadowed.add(parameter.name)
+      parameter.initialExpression?.visit(this)
+    }
+  }
+
+  @Override
+  void visitClosureExpression(ClosureExpression closure) {
+    visitParameters(closure.parameters)
+    super.visitClosureExpression(closure)
+  }
+
+  @Override
+  void visitForLoop(ForStatement loop) {
+    shadowed.add(loop.variable.name)
+    super.visitForLoop(loop)
+  }
+
+  @Override
+  void visitCatchStatement(CatchStatement statement) {
+    shadowed.add(statement.variable.name)
+    super.visitCatchStatement(statement)
   }
 
   // Boxed fields are not interchangeable with primitive literals for identity or
   // overload resolution. Only substitute numbers used as values or scheduler delays.
   void numericSite(Expression operand) {
-    if(operand instanceof VariableExpression) { numericSites.add("${operand.lineNumber}:${operand.columnNumber}".toString()) }
+    if(operand instanceof VariableExpression) { numericSites.add(site(operand.lineNumber, operand.columnNumber)) }
   }
 
   @Override
@@ -79,27 +124,61 @@ class FieldReads extends CodeVisitorSupport {
 
   @Override
   void visitMethodCallExpression(MethodCallExpression call) {
-    if(call.implicitThis && call.methodAsString in ['runIn', 'runInMillis'] && call.arguments instanceof TupleExpression) {
-      List arguments = call.arguments.expressions
-      if(arguments) { numericSite(arguments[0]) }
+    if(call.implicitThis) {
+      implicitCalls.add(call.lineNumber)
+      if(call.methodAsString) { shadowed.add(call.methodAsString) }
+      if(call.methodAsString in ['runIn', 'runInMillis'] && call.arguments instanceof TupleExpression) {
+        List arguments = call.arguments.expressions
+        if(arguments) { numericSite(arguments[0]) }
+      }
     }
     super.visitMethodCallExpression(call)
   }
 }
 
-void replaceExpectedReads(AST node, Map<String, AST> literals) {
+// One top-level `@Field [private] static final` declaration, on whole lines of its own.
+class ConstantField {
+  String name
+  String type
+  int first
+  int last
+  String literal   // set when every value read may use this literal
+  boolean instance // `private final String`: can be inlined, never moved
+}
+
+void collectIdentifiers(AST node, Map<String, List<String>> found) {
   while(node != null) {
-    if(node.type == GroovyTokenTypes.IDENT && literals.containsKey(node.text)) {
-      AST literal = literals[node.text]
-      node.type = literal.type
-      node.text = literal.text
+    if(node.type == GroovyTokenTypes.IDENT) {
+      found.get(node.text, []).add(FieldReads.site(node.line, node.column))
     }
-    replaceExpectedReads(node.firstChild, literals)
+    collectIdentifiers(node.firstChild, found)
     node = node.nextSibling
   }
 }
 
-String inlineFields(String source, AST tree) {
+// Swap the approved identifier leaves for the tree of their replacement text.
+int replaceExpectedReads(AST parent, Map<String, String> replacements) {
+  int count = 0
+  AST previous = null
+  AST node = parent.firstChild
+  while(node != null) {
+    String text = node.type == GroovyTokenTypes.IDENT ? replacements[FieldReads.site(node.line, node.column)] : null
+    if(text != null) {
+      AST fresh = parseSource(text).firstChild
+      fresh.nextSibling = node.nextSibling
+      if(previous == null) { parent.firstChild = fresh } else { previous.nextSibling = fresh }
+      node = fresh
+      count++
+    } else {
+      count += replaceExpectedReads(node, replacements)
+    }
+    previous = node
+    node = node.nextSibling
+  }
+  return count
+}
+
+FieldReads readFields(String source) {
   SourceUnit unit = SourceUnit.create('release.groovy', source)
   unit.parse()
   unit.completePhase()
@@ -108,66 +187,237 @@ String inlineFields(String source, AST tree) {
   FieldReads visitor = new FieldReads()
   unit.AST.statementBlock.visit(visitor)
   unit.AST.methods.each { method ->
+    visitor.shadowed.add(method.name)
+    visitor.visitParameters(method.parameters)
     method.code?.visit(visitor)
-    method.parameters.each { parameter -> parameter.initialExpression?.visit(visitor) }
   }
+  return visitor
+}
 
+// Groovy reports a lone value in `${NAME}` or `(NAME)` at its opening bracket. Point such a
+// read at the identifier itself, but only when the syntax tree has that identifier there.
+void alignReads(FieldReads visitor, String[] lines, Map<String, List<String>> identifiers) {
+  Map<String, FieldRead> aligned = [:]
+  visitor.reads.each { String at, FieldRead read ->
+    int start = read.column - 1
+    String line = read.line > 0 ? lines[read.line - 1] : ''
+    int column = start
+    while(column >= 0 && column < line.length() && line[column] in ['(', '{', ' ']) { column++ }
+    String site = FieldReads.site(read.line, column + 1)
+    if(column > start && identifiers[read.name]?.contains(site)) {
+      read.column = column + 1
+      if(visitor.numericSites.contains(at)) { visitor.numericSites.add(site) }
+      aligned[site] = read
+    } else { aligned.putIfAbsent(at, read) }
+  }
+  visitor.reads.clear()
+  visitor.reads.putAll(aligned)
+}
+
+/**
+ * Groovy 2.4 walks the whole script class twice for every @Field, so each one costs time in
+ * proportion to the file. Replace literal reads with the literal, then hold what is left of the
+ * `static final` fields in one map. Each value is still created once, when the class loads, and
+ * is read by a typed lookup in place. Do not add getters: Hubitat pays for the script's method
+ * table while running, and about 80 more methods cost the C-7 Controller 2-3 ms per execution.
+ * A field that is not fully understood stays a field.
+ */
+String optimizeFields(String source, AST tree) {
+  FieldReads visitor = readFields(source)
   String[] lines = source.split('\n', -1)
-  Set<String> retained = retainedFields()
-  Map<String, AST> literals = [:]
-  Map<String, String> values = [:]
-  Map<Integer, String> declarations = [:]
+  Map<String, List<String>> identifiers = [:]
+  collectIdentifiers(tree, identifiers)
+  alignReads(visitor, lines, identifiers)
+
+  Map<String, ConstantField> fields = [:]
+  Set<String> repeated = [] as Set
+  Map<String, List<Integer>> staticDeclarations = [:] // every static @Field initializer, movable or not
   for(AST node = tree; node != null; node = node.nextSibling) {
     if(node.type != GroovyTokenTypes.VARIABLE_DEF) { continue }
-    String line = lines[node.line - 1]
-    // The Player also uses private instance literals for its UPnP paths and callback names.
-    def match = line =~ /^@Field (?:(?:private )?static final |private final (?=String ))(String|Integer|Long) ([A-Z][A-Z_0-9]*) *= *('[^'\\\r\n]*'|[0-9]+(?:_[0-9]+)*L?)[ \t\r]*$/
+    def match = lines[node.line - 1] =~ /(?s)^@Field (.*?)([A-Za-z_][A-Za-z_0-9]*) *=(?!=).*/
     if(!match.matches()) { continue }
     String name = match.group(2)
-    String value = match.group(3)
-    if(retained.contains(name)) { continue }
-    if(visitor.literalTypes[node.line] != match.group(1)) { continue }
-    AST identifier = node.firstChild.nextSibling.nextSibling
-    if(identifier.text != name) { continue }
-    literals[name] = identifier.nextSibling.firstChild
-    values[name] = value
-    declarations[node.line] = name
+    if(match.group(1).contains('static')) { staticDeclarations[name] = [node.line, node.lineLast] }
+    def kind = match.group(1) =~ /^(?:(?:private )?static final |(private final )(?=String ))(\S.*?) *$/
+    if(!kind.matches()) { continue }
+    // The declaration must own its lines, or blanking them would remove something else.
+    int next = node.nextSibling == null ? Integer.MAX_VALUE : node.nextSibling.line
+    String tail = lines[node.lineLast - 1].substring(Math.min(node.columnLast - 1, lines[node.lineLast - 1].length()))
+    if(node.column != 1 || next <= node.lineLast || tail.trim()) { continue }
+    if(fields.containsKey(name)) { repeated.add(name) }
+    ConstantField field = new ConstantField(name: name, type: kind.group(2), first: node.line, last: node.lineLast,
+      instance: kind.group(1) != null)
+    def literal = lines[node.line - 1] =~ /= *('[^'\\\r\n]*'|[0-9]+(?:_[0-9]+)*L?)[ \t\r]*$/
+    if(field.first == field.last && literal.find() && field.type in ['String', 'Integer', 'Long'] &&
+        visitor.literalTypes[field.first] == field.type) { field.literal = literal.group(1) }
+    fields[name] = field
   }
 
-  // Fail closed per field: even one occurrence outside the verified positions
-  // (shadowing, quoted access, shorthand interpolation, etc.) keeps the field intact.
-  lines.eachWithIndex { String line, int index ->
-    def tokens = line =~ /[A-Za-z_$][A-Za-z_$0-9]*/
-    while(tokens.find()) {
-      String name = tokens.group().replaceFirst(/^\$/, '')
-      if(!values.containsKey(name) || declarations[index + 1] == name) { continue }
-      int column = tokens.start() + 1
-      if(visitor.reads[index + 1][column] != name ||
-          (!values[name].startsWith("'") && !visitor.numericSites.contains("${index + 1}:${column}".toString()))) {
-        values.remove(name)
-        literals.remove(name)
+  // Every identifier with this name must be the declaration or a value read we can rewrite.
+  Closure<String> declarationSite = { ConstantField field ->
+    int column = lines[field.first - 1].indexOf(field.name, lines[field.first - 1].indexOf(field.type) + field.type.length()) + 1
+    return FieldReads.site(field.first, column)
+  }
+  fields.values().removeAll { ConstantField field ->
+    if(repeated.contains(field.name) || visitor.shadowed.contains(field.name)) { return true }
+    String declared = declarationSite(field)
+    return identifiers[field.name].any { String at -> at != declared && visitor.reads[at]?.name != field.name } ||
+      visitor.reads.values().any { FieldRead read -> read.name == field.name && !identifiers[field.name].contains(
+        FieldReads.site(read.line, read.column)) } ||
+      // `"$NAME"` cannot hold a call or literal; it would need braces.
+      visitor.reads.values().any { FieldRead read -> read.name == field.name && read.column > 1 &&
+        lines[read.line - 1][read.column - 2] == '$' }
+  }
+
+  Closure<List<FieldRead>> readsOf = { String name -> visitor.reads.values().findAll { it.name == name } as List<FieldRead> }
+  Closure<Boolean> literalAt = { FieldRead read ->
+    ConstantField field = fields[read.name]
+    return field.literal != null && (field.type == 'String' || read.numeric)
+  }
+  visitor.reads.each { String at, FieldRead read -> read.numeric = visitor.numericSites.contains(at) }
+
+  // Moving is only safe when creation order cannot matter: the value reads no other field and
+  // calls no script method, and no remaining static field needs it while the class loads.
+  Set<String> moved = fields.values().findAll { !it.instance }*.name as Set
+  Closure<List<FieldRead>> readsBetween = { List<Integer> span ->
+    visitor.reads.values().findAll { it.line >= span[0] && it.line <= span[1] } as List<FieldRead>
+  }
+  moved.removeAll { String name ->
+    ConstantField field = fields[name]
+    if(field.literal != null) { return false }
+    if(visitor.implicitCalls.any { it >= field.first && it <= field.last }) { return true }
+    return readsBetween([field.first, field.last]).any { FieldRead read ->
+      (read.name == 'this' || read.name ==~ /[a-z].*/) || (staticDeclarations.containsKey(read.name) &&
+        !(fields.containsKey(read.name) && literalAt(read))) || (identifiers.containsKey(read.name) &&
+        !staticDeclarations.containsKey(read.name) && !(read.name ==~ /[A-Z][a-z].*/))
+    }
+  }
+  boolean changed = true
+  while(changed) {
+    changed = false
+    staticDeclarations.each { String owner, List<Integer> span ->
+      if(moved.contains(owner)) { return }
+      readsBetween(span).each { FieldRead read ->
+        if(moved.contains(read.name) && !literalAt(read)) { changed |= moved.remove(read.name) }
       }
     }
   }
-  if(values.isEmpty()) { return source }
-  // Remove only the chosen declarations from the expected tree, then check that
-  // the generated file parses identically except for the intended literal leaves.
+
+  Set<String> published = publishedFields()
+  List<ConstantField> entries = []
+  Set<String> removed = [] as Set
+  fields.each { String name, ConstantField field ->
+    boolean inlined = readsOf(name).every(literalAt)
+    if(inlined && (field.instance || !published.contains(name))) { removed.add(name); return }
+    if(!moved.contains(name)) { return }
+    removed.add(name)
+    entries.add(field)
+  }
+  // One field replacing one field buys nothing.
+  if(entries.size() == 1) {
+    removed.remove(entries[0].name)
+    entries.clear()
+  }
+  if(removed.isEmpty()) { return source }
+
+  Map<String, String> replacements = [:]
+  visitor.reads.each { String at, FieldRead read ->
+    if(!fields.containsKey(read.name)) { return }
+    if(literalAt(read) && removed.contains(read.name)) {
+      replacements[at] = fields[read.name].literal
+    } else if(removed.contains(read.name)) {
+      replacements[at] = "((${fields[read.name].type}) SAC_CONSTANTS.get('${read.name}'))".toString()
+    }
+  }
+
+  // Apply edits right to left so earlier columns stay valid. Line numbers never move.
+  visitor.reads.findAll { replacements.containsKey(it.key) }.values().sort { -it.column }.each { FieldRead read ->
+    String line = lines[read.line - 1]
+    int start = read.column - 1
+    if(!line.startsWith(read.name, start)) { throw new IllegalStateException("Lost ${read.name} on line ${read.line}") }
+    lines[read.line - 1] = line.substring(0, start) + replacements[FieldReads.site(read.line, read.column)] +
+      line.substring(start + read.name.length())
+  }
+  StringBuilder appendix = new StringBuilder()
+  if(entries) {
+    appendix.append('@Field static final Map<String, Object> SAC_CONSTANTS = [\n')
+    appendix.append(entries.collect { ConstantField field ->
+      String text = lines[(field.first - 1)..(field.last - 1)].join('\n')
+      String value = text.substring(text.indexOf('=', text.indexOf(" ${field.name}")) + 1).trim()
+      return "${field.name}: (${field.type}) (${value})"
+    }.join(',\n')).append('\n]\n')
+  }
+
+  // Blank the removed declarations, in the text and in the expected tree.
+  Set<Integer> starts = [] as Set
+  removed.each { String name ->
+    starts.add(fields[name].first)
+    (fields[name].first..fields[name].last).each { int line ->
+      lines[line - 1] = lines[line - 1].endsWith('\r') ? '\r' : ''
+    }
+  }
+  String body = lines.join('\n')
+  if(appendix.length() && !body.endsWith('\n')) { body += '\n' }
+  String result = body + appendix
+
+  // The output must parse as the original tree with only the approved leaves and declarations
+  // changed, followed by exactly the generated tail.
+  AST root = new groovyjarjarantlr.CommonAST()
+  root.firstChild = tree
+  int expectedCount = replacements.size()
+  if(replaceExpectedReads(root, replacements) != expectedCount) {
+    throw new IllegalStateException('A field read was not found in the Groovy syntax tree')
+  }
   AST previous = null
-  for(AST node = tree; node != null; node = node.nextSibling) {
-    if(values.containsKey(declarations[node.line])) {
-      if(previous == null) { tree = node.nextSibling } else { previous.nextSibling = node.nextSibling }
-      lines[node.line - 1] = lines[node.line - 1].endsWith('\r') ? '\r' : ''
+  Map<String, AST> values = [:]
+  for(AST node = root.firstChild; node != null; node = node.nextSibling) {
+    if(node.type == GroovyTokenTypes.VARIABLE_DEF && starts.contains(node.line)) {
+      AST child = node.firstChild
+      while(child.type != GroovyTokenTypes.ASSIGN) { child = child.nextSibling }
+      values[node.line as String] = child.firstChild
+      if(previous == null) { root.firstChild = node.nextSibling } else { previous.nextSibling = node.nextSibling }
     } else {
       previous = node
     }
   }
-  replaceExpectedReads(tree, literals)
-  String result = lines.join('\n').replaceAll(/[A-Za-z_$][A-Za-z_$0-9]*/) { String token -> values[token] ?: token }
-  if(!tree.equalsList(parseSource(result))) {
-    throw new IllegalStateException('Inlining changed the Groovy syntax tree beyond the approved substitutions')
+  if(appendix.length()) {
+    AST tail = parseSource(appendix.toString())
+    if(entries) { verifyEntries(tail, entries, values) }
+    if(previous == null) { root.firstChild = tail } else { previous.nextSibling = tail }
   }
-  println("Inlined ${values.size()} literal fields")
+  if(!root.firstChild.equalsList(parseSource(result))) {
+    throw new IllegalStateException('Moving fields changed the Groovy syntax tree beyond the approved substitutions')
+  }
+  println("Removed ${removed.size()} fields: ${entries.size()} held in one map, ${removed.size() - entries.size()} literals")
   return result
+}
+
+// Each map entry must be the field's own initializer behind a cast to its declared type.
+void verifyEntries(AST tail, List<ConstantField> entries, Map<String, AST> values) {
+  List<AST> casts = []
+  Closure collect
+  collect = { AST node ->
+    for(AST at = node; at != null; at = at.nextSibling) {
+      if(at.type == GroovyTokenTypes.LABELED_ARG) { casts.add(at) } else { collect(at.firstChild) }
+    }
+  }
+  AST only = new groovyjarjarantlr.CommonAST()
+  only.initialize(tail)
+  only.firstChild = tail.firstChild
+  collect(only)
+  if(casts.size() != entries.size()) { throw new IllegalStateException('Unexpected generated constants map') }
+  entries.eachWithIndex { ConstantField field, int index ->
+    AST key = casts[index].firstChild
+    AST cast = key.nextSibling?.firstChild
+    AST value = cast?.type == GroovyTokenTypes.TYPECAST ? cast.firstChild.nextSibling : null
+    AST expected = values[field.first as String]
+    // Parentheses only wrap the value in further EXPR nodes.
+    while(value?.type == GroovyTokenTypes.EXPR) { value = value.firstChild }
+    while(expected.type == GroovyTokenTypes.EXPR) { expected = expected.firstChild }
+    if(key.text != field.name || value == null || !value.equalsTree(expected)) {
+      throw new IllegalStateException("Generated constant differs from its field: ${field.name}")
+    }
+  }
 }
 
 // Discovery embeds CSS and JavaScript comments inside multiline GStrings. They
@@ -209,7 +459,7 @@ String compactSource(String source) {
   if(!original.equalsList(tree)) {
     throw new IllegalStateException('Comment removal changed the Groovy syntax tree')
   }
-  return inlineFields(compact, tree)
+  return optimizeFields(compact, tree)
 }
 
 File output = new File(args[0])

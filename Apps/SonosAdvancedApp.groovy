@@ -436,7 +436,7 @@ preferences {
 // updated() does not run when code is saved, so the first inbound child call after a code load notices the newer
 // revision (see checkCodeRevision) and schedules the migration once; the applied revision is kept in state.
 @Field static final Integer CODE_REVISION = 7
-@Field static final String SAC_RELEASE = '0.20.7'
+@Field static final String SAC_RELEASE = '0.21.0'
 @Field static final String PLAYER_SCHEMA_MEMORY_KEY = 'playerReportSchema'
 @Field static final Long PLAYER_SCHEMA_RECHECK_MS = 60000L
 // Handlers of schedules registered by older versions; the methods no longer exist (see migrateCodeRevision2).
