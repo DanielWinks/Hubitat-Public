@@ -12,8 +12,12 @@ Use for new features and refactors in `Apps/` and `Drivers/`.
   legacy; do not add new library dependencies. Inline needed helpers.
 - Preserve namespaces, mappings, state keys, settings, and child-device IDs
   unless the task explicitly includes a compatibility-aware migration.
-- Use concrete types, parentheses on calls, braces on control flow, and
-  `@Field static final` constants.
+- Use concrete types, parentheses on calls, and braces on control flow. Use
+  `@Field` only when script-wide/static visibility or cross-execution access
+  is required; do not turn every local constant into a field. For literals,
+  prefer a clear local typed value, or use the verified SAC release-only
+  inliner when working on SAC. Do not sacrifice typing or shared-state
+  contracts just to reduce field count.
 - Apply `@CompileStatic` to pure math, parsers, formatters, and typed
   transformations. Isolate dynamic Hubitat device/settings/state/scheduling
   access behind narrow dynamic boundaries.
@@ -28,6 +32,17 @@ Use for new features and refactors in `Apps/` and `Drivers/`.
   callback protection, and explicit online/offline state where useful.
 - Organize larger files with comment sections for imports/constants, logging,
   metadata/preferences, lifecycle, events, device commands, HTTP, and helpers.
+- Keep `@CompileStatic`: C-7 comparison showed removing it did not improve
+  installation save times. Conservative Groovy 2.4.21 release-only literal
+  inlining reduced C-7 Controller/Player save times in a measured comparison;
+  use `scripts/sonos_release_sources.groovy`, not hand-edited build assets.
+  Generator eligibility and exclusions are deliberately narrow and protected
+  by syntax-tree checks. Do not generalize it to new packages without their
+  own build and regression coverage.
+- Closure-to-loop conversion reduced generated classes in one SAC pass, but a
+  C-7 comparison showed no clear incremental save-time gain. Do it selectively
+  for simple typed iterations only when control flow and behavior remain
+  obvious; never mechanically rewrite closures for presumed speed.
 - Sonos Advanced is multi-threaded (`singleThreaded: false` for the app, player and
   group drivers). Children call `parent.*` directly; a child entry point only reads/writes
   app data and returns, or ends with `runInMillis(1, '<callback>', [data:..., overwrite:false])`
@@ -45,3 +60,10 @@ Use for new features and refactors in `Apps/` and `Drivers/`.
 
 Inspect nearby examples and test stubs for exact Hubitat API shapes. Run
 targeted lint and relevant tests after coding.
+
+For SAC release changes, run `cd tests && ./gradlew testSonosRelease`. This
+regenerates all manifest app/driver upload copies, validates that staged source
+is byte-identical to upload source, and runs the Sonos functional suite. The
+release workflow puts the Controller last among apps and Player first among
+drivers because HPM applies app entries before driver entries; it cannot
+interleave those categories.

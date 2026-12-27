@@ -223,6 +223,48 @@ Settings belong in `settings.*`; mutable runtime state belongs in `state.*`.
 Momentary controls such as snooze actions should use button capabilities and
 explicit app state rather than modeling a button as a persistent switch.
 
+### Hubitat Compile-Time and Release-Install Cost
+
+Hubitat compiles raw Groovy when app and driver code is installed. Keep
+`@CompileStatic`; C-7 measurements found no save-time benefit from removing it.
+Avoid adding `@Field` declarations unless a value genuinely must be visible to
+script methods, static code, or another execution. Prefer a local typed value
+at its use site when that is clear and safe. Do not consolidate mutable fields
+or shared maps merely to lower field counts: preserve `state`, `atomicState`,
+`@Field static` memory, locking, and persistence contracts.
+
+For Sonos Advanced release files, use the checked Groovy 2.4.21
+`scripts/sonos_release_sources.groovy` generator. It emits fresh release-only
+copies for every manifest app and driver, strips only verified Groovy comment
+lines, and inlines eligible typed literal fields after syntax-tree validation.
+Development files stay readable. Do not hand-edit or check in generated
+`tests/build/sonos-assets/` output. Run `cd tests && ./gradlew testSonosRelease`;
+the staged functional suite must exercise byte-identical copies of every file
+the release uploads. Keep the release upload glob and manifest coverage check
+in sync.
+
+Avoid `@Field static final` declarations for plain literals when inlining the
+same typed value at each use is clear, or when the release generator can safely
+inline them. Its intentionally conservative candidates are single-line,
+typed String/Integer/Long literals with unambiguous references; externally
+inspected fields and identity-, overload-, property-, interpolation- or
+dynamic-dispatch-sensitive references stay named. Never broaden substitution
+without Groovy 2.4.21 fixtures and full syntax-tree equivalence checks.
+
+Closure-to-loop rewrites can reduce generated closure classes, but are not a
+general speed rule: one C-7 comparison reduced 58 classes and bytecode, yet
+combined changed-source saves improved only about 2% with inconsistent
+per-file timings. Convert only clear cases where loop control, ordering,
+null behavior, closure scope, early `return`, locking and dynamic dispatch
+are preserved. Measure the exact generated release files on the C-7 before
+claiming an installation-time improvement.
+
+The release workflow orders the primary Sonos Controller last among apps and
+Sonos Player first among drivers. HPM upgrades apps before drivers, so this
+places the two largest compatibility-sensitive saves next to each other;
+manifest order cannot interleave an app and driver. Preserve all other
+components' relative order and test the workflow's manifest transformation.
+
 ### Recent Development Patterns
 
 Recent work favors these patterns for new integrations and refactors:
@@ -237,9 +279,10 @@ Recent work favors these patterns for new integrations and refactors:
   `Error`, `Off`.
 - Explicit `installed()`, `updated()`, `initialize()`, and `configure()` flows,
   with settings updates re-subscribing and rescheduling cleanly.
-- `@Field static final` constants and `@CompileStatic` for pure calculations,
-  parsers, formatters, and typed transformations; isolate dynamic Hubitat API
-  access at narrow boundaries.
+- `@CompileStatic` for pure calculations, parsers, formatters, and typed
+  transformations; isolate dynamic Hubitat API access at narrow boundaries.
+  Reserve `@Field` for values that need script-wide/static visibility or
+  cross-execution access instead of making every local constant a field.
 - Local HTTP integrations with defensive response parsing, bounded retries,
   stale-callback protection, and clear online/offline state where applicable.
   ESPHome work uses native mDNS discovery plus HTTP control, and may create
@@ -285,7 +328,10 @@ void callbackMethod(AsyncResponse response, Map data) {
 - **Use concrete types** instead of `def`: `String`, `Integer`, `Map`, `List`
 - **Use `@CompileStatic`** where possible for performance and compile-time type checking
 - **Apply `@CompileStatic` wherever code can be statically typed**, especially pure calculations, parsers, formatters, constants, and typed data transformations. Keep Hubitat dynamic-property/device-dispatch boundaries dynamic or isolate them behind typed helpers. Resolve Groovy 2.4 static-compiler issues explicitly; for example, use primitive `double` arithmetic when passing values to `Math.round()` rather than relying on `/` returning a compatible type.
-- **Use `@Field static final`** for constants
+- **Use `@Field static final` only when needed** for script-wide/static
+  visibility or cross-execution access; prefer typed local literals for
+  method-local constants. For SAC release assets, rely on the narrow,
+  syntax-checked release inliner rather than manually stripping fields.
 - **Include MIT license header** on all source files
 
 ## What to Preserve (Do Not Break)

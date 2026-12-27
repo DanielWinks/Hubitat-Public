@@ -27,6 +27,12 @@ parsing or retries, device tracking, and pure calculations. If the current
 harness cannot exercise a behavior, explain the gap and add structural or
 static coverage where practical. For release-ready changes, run `./gradlew lint`.
 
+For Sonos Advanced release changes, also run `./gradlew testSonosRelease`. It
+regenerates manifest-listed app and driver upload copies, stages those exact
+bytes for the Sonos functional suite, and fails on a source/manifest mismatch.
+Do not check in generated build assets. Keep the release workflow's upload glob
+and manifest-order regression coverage in sync.
+
 Treat syntax, callback, capability, sandbox, and static-typing errors as
 blockers. Separate changed-file failures from pre-existing repository failures.
 Lint does not prove live Hubitat behavior; note when a real-hub smoke test is
