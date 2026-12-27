@@ -110,7 +110,9 @@ package wildcards (`hubitat.*`, `java.util.concurrent.*`).
 `.github/workflows/lint-and-test.yml` runs the linter on every push and pull
 request. Spock selects specs based on changed Apps, Drivers, Libraries, or test
 files; changes to shared test harness/build files run the full suite. A manual
-workflow dispatch also runs the full suite. Each selected Spock spec file runs
+workflow dispatch also runs the full suite. List every new functional
+spec and the sources it loads in the workflow's `suites` map; CI fails if one is
+missing. Each selected Spock spec file runs
 in its own parallel GitHub Actions job. Changes to Sonos Advanced sources, specs,
 manifest, release generator or release workflow also run `testSonosRelease` and
 the release manifest test in a separate job. Lint findings show up as inline

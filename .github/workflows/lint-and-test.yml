@@ -106,17 +106,33 @@ jobs:
                   'Apps/BathroomFanController/**',
                   'tests/src/test/groovy/dwinks/hubitat/functional/BathroomFanControllerSpec.groovy',
               ],
+              'dwinks.hubitat.functional.BedtimeLightLimiterSpec': [
+                  'Apps/BedtimeLightLimiter.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/BedtimeLightLimiterSpec.groovy',
+              ],
               'dwinks.hubitat.functional.ESPHomeRATGDOGarageDoorSpec': [
                   'Drivers/HTTP/ESPHomeRATGDOGarageDoor.groovy',
                   'tests/src/test/groovy/dwinks/hubitat/functional/ESPHomeRATGDOGarageDoorSpec.groovy',
+              ],
+              'dwinks.hubitat.functional.GarageDoorLeftOpenAlertSpec': [
+                  'Apps/GarageDoorLeftOpenAlert.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/GarageDoorLeftOpenAlertSpec.groovy',
+              ],
+              'dwinks.hubitat.functional.GarminJrWatchSpec': [
+                  'Drivers/Virtual/GarminJrWatch.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/GarminJrWatchSpec.groovy',
               ],
               'dwinks.hubitat.functional.GenericZWaveAssociationSpec': [
                   'Drivers/ZWave/GenericZWaveAssociation.groovy',
                   'tests/src/test/groovy/dwinks/hubitat/functional/GenericZWaveAssociationSpec.groovy',
               ],
-              'dwinks.hubitat.functional.HumidityStatisticsSpec': [
-                  'Drivers/Component/HumidityStatistics.groovy',
-                  'tests/src/test/groovy/dwinks/hubitat/functional/HumidityStatisticsSpec.groovy',
+              'dwinks.hubitat.functional.HeltecWiFiLoRa32V2Spec': [
+                  'Drivers/HeltecWiFiLoRa32V2.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/HeltecWiFiLoRa32V2Spec.groovy',
+              ],
+              'dwinks.hubitat.functional.HubitatLogsMCPSpec': [
+                  'Apps/HubitatLogsMCP.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/HubitatLogsMCPSpec.groovy',
               ],
               'dwinks.hubitat.functional.ICalEventsSpec': [
                   'Drivers/calendar/iCal.groovy',
@@ -134,6 +150,35 @@ jobs:
                   'Apps/SolarShadeWindowAdvisor/**',
                   'tests/src/test/groovy/dwinks/hubitat/functional/SolarShadeWindowAdvisorSpec.groovy',
               ],
+              'dwinks.hubitat.functional.SonosAdvAlarmManagerSpec': [
+                  'Drivers/Component/SonosAdvAlarmManager.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvAlarmManagerSpec.groovy',
+              ],
+              'dwinks.hubitat.functional.SonosAdvAlarmSwitchSpec': [
+                  'Drivers/Component/SonosAdvAlarmSwitch.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvAlarmSwitchSpec.groovy',
+              ],
+              'dwinks.hubitat.functional.SonosAdvancedAppSpec': [
+                  'Apps/SonosAdvancedApp.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvancedAppSpec.groovy',
+              ],
+              'dwinks.hubitat.functional.SonosAdvancedCatalogAppsSpec': [
+                  'Apps/SonosAdvancedFavoritesApp.groovy',
+                  'Apps/SonosAdvancedPlaylistsApp.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvancedCatalogAppsSpec.groovy',
+              ],
+              'dwinks.hubitat.functional.SonosAdvancedDiscoveryAppSpec': [
+                  'Apps/SonosAdvancedDiscoveryApp.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvancedDiscoveryAppSpec.groovy',
+              ],
+              'dwinks.hubitat.functional.SonosAdvancedPresetsAppSpec': [
+                  'Apps/SonosAdvancedPresetsApp.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvancedPresetsAppSpec.groovy',
+              ],
+              'dwinks.hubitat.functional.SonosAdvancedPresetsParentSpec': [
+                  'Apps/SonosAdvancedApp.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvancedPresetsParentSpec.groovy',
+              ],
               'dwinks.hubitat.functional.SonosAdvGroupSpec': [
                   'Drivers/Component/SonosAdvGroup.groovy',
                   'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvGroupSpec.groovy',
@@ -150,17 +195,17 @@ jobs:
                   'Drivers/Component/SonosAdvPreset.groovy',
                   'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvPresetSpec.groovy',
               ],
-              'dwinks.hubitat.functional.SonosAdvancedPresetsAppSpec': [
-                  'Apps/SonosAdvancedPresetsApp.groovy',
-                  'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvancedPresetsAppSpec.groovy',
+              'dwinks.hubitat.functional.SonosAdvQueueSpec': [
+                  'Drivers/Component/SonosAdvQueue.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvQueueSpec.groovy',
               ],
-              'dwinks.hubitat.functional.SonosAdvancedPresetsParentSpec': [
-                  'Apps/SonosAdvancedApp.groovy',
-                  'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvancedPresetsParentSpec.groovy',
+              'dwinks.hubitat.functional.SonosAdvQueueManagementSpec': [
+                  'Drivers/Component/SonosAdvPlayer.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvQueueManagementSpec.groovy',
               ],
-              'dwinks.hubitat.functional.SonosAdvancedAppSpec': [
-                  'Apps/SonosAdvancedApp.groovy',
-                  'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvancedAppSpec.groovy',
+              'dwinks.hubitat.functional.SonosAdvSecondariesSpec': [
+                  'Drivers/Component/SonosAdvSecondaries.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/SonosAdvSecondariesSpec.groovy',
               ],
               'dwinks.hubitat.functional.SunPositionLibrarySpec': [
                   'Libraries/SunPositionLibrary.groovy',
@@ -174,7 +219,30 @@ jobs:
                   'Libraries/UtilitiesAndLoggingLibrary.groovy',
                   'tests/src/test/groovy/dwinks/hubitat/functional/UtilitiesAndLoggingLibrarySpec.groovy',
               ],
+              'dwinks.hubitat.functional.WhitelistMigrationSpec': [
+                  'Apps/SonosAdvancedApp.groovy',
+                  'Drivers/Component/SonosAdvPlayer.groovy',
+                  'Drivers/Component/SonosAdvGroup.groovy',
+                  'Drivers/Component/SonosAdvSecondaries.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/WhitelistMigrationSpec.groovy',
+              ],
+              'dwinks.hubitat.functional.ZoozZen72Spec': [
+                  'Drivers/ZWave/ZoozZen72.groovy',
+                  'tests/src/test/groovy/dwinks/hubitat/functional/ZoozZen72Spec.groovy',
+              ],
           }
+
+          # A spec missing here would never run, and an entry without a spec would fail only when its source changes.
+          functional_specs = {
+              f'dwinks.hubitat.functional.{path.stem}'
+              for path in Path('tests/src/test/groovy/dwinks/hubitat/functional').glob('*Spec.groovy')
+          }
+          if functional_specs != set(suites):
+              raise SystemExit(
+                  'Update the suites list in lint-and-test.yml. '
+                  f'Specs not listed: {sorted(functional_specs - set(suites))}. '
+                  f'Entries without a spec: {sorted(set(suites) - functional_specs)}.'
+              )
 
           lint_pattern = 'dwinks.hubitat.lint.*Spec'
           all_patterns = list(suites) + [lint_pattern]
@@ -206,18 +274,6 @@ jobs:
                   if any(fnmatch.fnmatchcase(path, pattern) for path in changed for pattern in patterns):
                       selected.add(class_name)
               if all_functional:
-                  selected.update(suites)
-
-              known_spec_paths = {
-                  f"tests/src/test/groovy/{class_name.replace('.', '/')}.groovy"
-                  for class_name in suites
-              }
-              if any(
-                  path.startswith('tests/src/test/groovy/dwinks/hubitat/functional/')
-                  and path.endswith('Spec.groovy')
-                  and path not in known_spec_paths
-                  for path in changed
-              ):
                   selected.update(suites)
 
               lint_patterns = [
