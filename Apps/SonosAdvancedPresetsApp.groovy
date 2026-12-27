@@ -31,7 +31,7 @@ import org.apache.commons.lang3.StringUtils
 
 definition(
   name: 'Sonos Advanced Controller - Presets',
-  version: '0.21.0',
+  version: '0.22.0',
   namespace: 'dwinks',
   author: 'Daniel Winks',
   parent: 'dwinks:Sonos Advanced Controller',
