@@ -41,15 +41,23 @@ avoid adding work during a split install, the safeguards operate on both sides:
   mismatch or an unavailable Controller it warns once per Player and drops
   those notifications. The next such notification after 15 seconds checks
   again. An app rollback does not need a Player restart to be detected.
+- A paused Player also rechecks on its own after 1 minute, then at doubling
+  intervals up to 15 minutes, so a speaker that sends nothing more still
+  resumes. When versions match, it renews its AVTransport, RenderingControl and
+  GroupRenderingControl subscriptions once, staggered by player. Each new
+  subscription starts with a full report, which replaces the dropped values.
 - A Controller with the guard also handles a Player that predates the check.
   If the Player type lacks `transportURI`, it skips playback and volume fan-out
   before scheduling it. A new driver epoch triggers a fresh metadata check.
   This detects the incompatible 0.20.7 schema, not every possible version skew.
 
-Controls can show stale values until fresh reports arrive. There is no backlog
-to replay. Commands, subscription maintenance and topology still run. The guards
-do not lift a Hubitat load restriction or change code already restored from a
-backup. A genuinely matched 0.20.7 installation has neither guard.
+Controls can show stale values until those fresh reports arrive. Dropped
+notifications are not queued or replayed. The built-in updater saves the Player
+first and the Controller last, so every such update goes through this pause.
+Commands, subscription maintenance and topology still run. After a rollback to
+a Player without the recheck, a job left by the newer one can log a single
+missing `recheckControllerVersion` error; it is harmless. The guards do not
+lift a Hubitat load restriction or change code already restored from a backup. A genuinely matched 0.20.7 installation has neither guard.
 
 ## What the December 26 report establishes
 

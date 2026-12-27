@@ -9268,7 +9268,7 @@ class SonosAdvPlayerSpec extends Specification {
       [name: 'bass', value: 2]]
   }
 
-  def "an app rollback pauses noisy reports once and a matching Controller resumes without replay"() {
+  def "an app rollback pauses noisy reports once and a matching Controller resumes with one fresh set of reports"() {
     given:
     String release = driver.SAC_RELEASE
     int checks = 0
@@ -9295,7 +9295,7 @@ class SonosAdvPlayerSpec extends Specification {
     checks == 2
     delivered*.value == [30, 30]
     driver.logs.count { it.contains('Pausing playback and volume reports') } == 1
-    driver.scheduled.isEmpty()
+    driver.scheduled == [[60, 'recheckControllerVersion', [overwrite: true, data: [delaySeconds: 60]]]]
     driver.device.events.isEmpty()
 
     when:
@@ -9311,6 +9311,95 @@ class SonosAdvPlayerSpec extends Specification {
     delivered*.value == [30, 30, 42, 42]
     driver.logs.count { it.contains('Pausing playback and volume reports') } == 1
     !driver.runtimeState.containsKey('controllerRecheckAt')
+    driver.unschedules.count('recheckControllerVersion') == 1
+    List<List> resyncs = driver.scheduled.findAll { List row -> row[1] == 'resubscribeReportServices' }
+    resyncs.size() == 1
+    resyncs[0][0] in 1..10
+  }
+
+  def "a speaker that sends nothing after an update still resumes, and a stuck mismatch is rechecked ever less often"() {
+    given:
+    String release = '0.0.1'
+    driver.metaClass.getParent = { -> new Expando(getCurrentVersion: { -> release }) }
+    Closure<List<List>> jobs = { String name -> driver.scheduled.findAll { List row -> row[1] == name } }
+
+    when:
+    driver.controllerAcceptsReports()
+    8.times { driver.recheckControllerVersion(jobs('recheckControllerVersion').last()[2].data as Map) }
+
+    then:
+    jobs('recheckControllerVersion')*.get(0) == [60, 120, 240, 480, 900, 900, 900, 900, 900]
+    jobs('resubscribeReportServices').isEmpty()
+    driver.logs.count { it.contains('Pausing playback and volume reports') } == 1
+
+    when: 'the Controller save lands inside the 15 second window that report-driven checks wait for'
+    release = driver.SAC_RELEASE
+    driver.scheduled.clear()
+    driver.recheckControllerVersion([delaySeconds: 900])
+    driver.recheckControllerVersion([delaySeconds: 900])
+
+    then:
+    driver.scheduled*.get(1) == ['resubscribeReportServices']
+    driver.controllerAcceptsReports()
+  }
+
+  def "resuming replaces each report subscription once and leaves other services and queued work alone"() {
+    given:
+    driver.upnpRequestQueues.clear()
+    Map<String, String> held = [renderingControl: 'uuid:rc', groupRenderingControl: 'uuid:grc', avTransport: 'uuid:avt', zgt: 'uuid:zgt']
+    held.each { String key, String sid -> driver.setSid(key, sid) }
+    driver.claimChangedAvtEvents([[name: 'status', value: 'playing']], 1L)
+
+    when:
+    driver.resubscribeReportServices()
+    Map queue = driver.upnpRequestQueues.get('SONOS-TEST-DNI')
+    List<Map> requests = [queue.active as Map] + (queue.queue as List<Map>)
+
+    then:
+    requests.collect { Map request -> [request.operation, request.sidKey, request.capturedSid] } == [
+      ['unsubscribe', 'renderingControl', 'uuid:rc'], ['subscribe', 'renderingControl', null],
+      ['unsubscribe', 'groupRenderingControl', 'uuid:grc'], ['subscribe', 'groupRenderingControl', null],
+      ['unsubscribe', 'avTransport', 'uuid:avt'], ['subscribe', 'avTransport', null]]
+    driver.getSid('zgt') == 'uuid:zgt'
+
+    and: 'an unchanged value is sent again, because a Controller save emptied its cache'
+    driver.claimChangedAvtEvents([[name: 'status', value: 'playing']], 2L).size() == 1
+
+    cleanup:
+    driver.upnpRequestQueues.clear()
+  }
+
+  def "a SUBSCRIBE still in flight when reports resume is replaced after it settles"() {
+    given:
+    driver.upnpRequestQueues.clear()
+    driver.subscribeToMrRcEvents()
+    driver.getUpnpRetryPending().put('avTransport', Boolean.TRUE)
+
+    when:
+    driver.resubscribeReportServices([sidKeys: ['renderingControl', 'avTransport']])
+    Map queue = driver.upnpRequestQueues.get('SONOS-TEST-DNI')
+
+    then: 'nothing is merged into the running request, and the pending retry subscribes afresh by itself'
+    (queue.queue as List).isEmpty()
+    driver.scheduled.findAll { List row -> row[1] == 'resubscribeReportServices' } ==
+      [[10, 'resubscribeReportServices', [overwrite: true, data: [sidKeys: ['renderingControl']]]]]
+
+    cleanup:
+    driver.upnpRequestQueues.clear()
+  }
+
+  def "a player that is not set up leaves its subscriptions to startup"() {
+    given:
+    driver.upnpRequestQueues.clear()
+    driver.runtimeState.remove('playerInitialized')
+
+    when:
+    driver.resubscribeReportServices()
+    driver.recheckControllerVersion([delaySeconds: 60])
+
+    then:
+    driver.upnpRequestQueues.isEmpty()
+    driver.scheduled.isEmpty()
   }
 
   def "RC notifications are stamped in observation order and carry the parsed values"() {

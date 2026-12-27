@@ -2168,6 +2168,7 @@ void clearPlayerSubscriptionsForInitialization(Boolean preserveZgtOwned = false)
   }
   List<String> held = keysToClear.findAll { String key -> subValid(key) || getSid(key) != null }
   unschedule('repairMissingUpnpSubscriptions')
+  unschedule('resubscribeReportServices')
   invalidateUpnpRequestsForDevice()
   // Release every subscription this player holds. Each request captures its SID now, so the local deletes
   // below cannot starve it.
@@ -5788,29 +5789,72 @@ Long getHubitatCurrentTime() { return now() }
 
 /** A timed-out Player save may finish after HPM rolled back the app. Never cache a
  * successful match across notifications: an app save does not reload this driver.
- * No event, persisted job or catch-up queue is needed while versions disagree. */
-Boolean controllerAcceptsReports() {
+ * Reports dropped while versions disagree are not queued. One slow recheck covers a speaker that
+ * sends nothing more, and the caller that ends the pause schedules one fresh set of reports. */
+Boolean controllerAcceptsReports(Boolean checkNow = false) {
   ConcurrentHashMap<String, Object> runtime = getRuntimeState()
   Long pausedUntil = (Long)runtime.get('controllerRecheckAt')
-  if(pausedUntil != null && now() < pausedUntil) { return false }
+  if(!checkNow && pausedUntil != null && now() < pausedUntil) { return false }
   String version = null
   try { version = parent?.getCurrentVersion()?.toString() }
   catch(Exception ignored) { /* An unavailable Controller cannot safely consume reports. */ }
   if(version == SAC_RELEASE) {
     if(pausedUntil != null && runtime.remove('controllerRecheckAt', pausedUntil)) {
       logInfo("Controller and Player ${SAC_RELEASE} match; resuming playback and volume reports")
+      unschedule('recheckControllerVersion')
+      // Speakers resume at about the same time after a Controller save, so spread their requests.
+      runIn(1 + getDeviceResubJitterSeconds() % 10, 'resubscribeReportServices', [overwrite: true])
     }
     return true
   }
   Long deadline = now() + CONTROLLER_RECHECK_MS
   if(pausedUntil == null) {
     if(runtime.putIfAbsent('controllerRecheckAt', deadline) == null) {
-      logWarn("Pausing playback and volume reports: Controller ${version ?: 'unavailable'}, Player ${SAC_RELEASE}. If the update has ended, check installed versions.")
+      // The Controller's answer is not in the warning: 0.21.0 reports 0.7.10.
+      logWarn("Pausing playback and volume reports until the Controller matches Player ${SAC_RELEASE}. They resume on their own when an update finishes. If it has ended, check the installed versions.")
+      logDebug("Controller reported version ${version ?: 'unavailable'}")
+      runIn(60, 'recheckControllerVersion', [overwrite: true, data: [delaySeconds: 60]])
     }
   } else {
     runtime.replace('controllerRecheckAt', pausedUntil, deadline)
   }
   return false
+}
+
+/** End a pause without waiting for the speaker to report again. The wait doubles up to 15 minutes. */
+void recheckControllerVersion(Map data = null) {
+  // Nothing to do after a reload, which starts with fresh subscriptions, or once a report ended the pause.
+  if(!getRuntimeState().containsKey('controllerRecheckAt')) { return }
+  controllerAcceptsReports(true)
+  if(!getRuntimeState().containsKey('controllerRecheckAt')) { return }
+  Integer delaySeconds = Math.min(900, ((data?.delaySeconds ?: 60) as Integer) * 2)
+  runIn(delaySeconds, 'recheckControllerVersion', [overwrite: true, data: [delaySeconds: delaySeconds]])
+}
+
+/**
+ * Get the values a pause dropped. Later notifications carry only what changed, but a new subscription starts with
+ * a full report. Player setup would also do this, but it clears queued commands and volume fades.
+ */
+void resubscribeReportServices(Map data = null) {
+  // Setup that has not finished subscribes these services itself.
+  if(runtimeState[WS_SHUTDOWN_KEY] == true || !playerSetUpThisLoad()) { return }
+  List<String> sidKeys = (data?.sidKeys ?: ['renderingControl', 'groupRenderingControl', 'avTransport']) as List<String>
+  List<String> waiting = []
+  for(String sidKey : sidKeys) {
+    if(getSid(sidKey) == null) {
+      // The pending retry sends a new SUBSCRIBE, and its report will be accepted.
+      if(getUpnpRetryPending().get(sidKey) == Boolean.TRUE) { continue }
+      // This SUBSCRIBE may have had its report dropped already, and another would be merged into it.
+      if(hasUpnpWorkForSidKey(sidKey)) { waiting.add(sidKey); continue }
+    }
+    if(sidKey == 'avTransport') {
+      // A Controller save empties its AVT cache, so send the full set even where nothing changed.
+      synchronized(runtimeState) { clearAvtSentValues(new ArrayList<String>(avtSentValues().keySet())) }
+    }
+    releaseHeldSidsForFreshSubscribe([sidKey])
+    subscribeToUpnpSidKey(sidKey)
+  }
+  if(!waiting.isEmpty()) { runIn(10, 'resubscribeReportServices', [overwrite: true, data: [sidKeys: waiting]]) }
 }
 
 @CompileStatic

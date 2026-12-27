@@ -43,7 +43,8 @@ class SonosAppPlayerDouble extends ChildDeviceWrapper {
   List<List<String>> clearedAvtSentValues = []
   void clearAvtSentValues(List<String> names) { clearedAvtSentValues << new ArrayList<String>(names) }
   Boolean transportDeclared = true
-  Boolean hasAttribute(String name) { return name == 'transportURI' && transportDeclared }
+  Integer schemaChecks = 0
+  Boolean hasAttribute(String name) { schemaChecks++; return name == 'transportURI' && transportDeclared }
   Integer codeRevisionMigrations = 0
   void applyCodeRevisionMigration() { codeRevisionMigrations++ }
 
@@ -2399,6 +2400,28 @@ class SonosAdvancedAppSpec extends Specification {
     then:
     appScript.scheduled.isEmpty()
     appScript.logs.any { it.contains('Pausing playback and volume reports') }
+  }
+
+  def "follower replay requests check the Players once each and never make the next report check again"() {
+    given:
+    String dni = coordinator.deviceNetworkId
+    appScript.putAvtEvents(dni, [[name: 'status', value: 'playing']], 11L, 1L)
+    coordinator.schemaChecks = 0
+
+    when:
+    3.times { int i ->
+      appScript.requestCoordinatorEvents('RINCON_COORD', follower.deviceNetworkId)
+      appScript.putRcEvents(dni, [[name: 'volume', value: 10 + i]], 11L, 2L + i)
+    }
+
+    then:
+    coordinator.schemaChecks == 3
+
+    when: 'a reloaded Player reports under a new epoch'
+    appScript.putRcEvents(dni, [[name: 'volume', value: 20]], 12L, 1L)
+
+    then:
+    coordinator.schemaChecks == 4
   }
 
   def "an incompatible Player burst schedules no playback or volume work and a new driver epoch resumes"() {

@@ -1151,7 +1151,9 @@ Boolean playerReportsReady(Object epoch) {
     if(prior.ready == false && now() < (Long)prior.retryAt) { return false }
   }
   Boolean ready = getCurrentPlayerDevices().every { ChildDeviceWrapper player -> player.hasAttribute('transportURI') }
-  Map result = [epoch: epoch, ready: ready, retryAt: now() + PLAYER_SCHEMA_RECHECK_MS]
+  // Keep the epoch when a replay request finds everything ready, so the next report need not check again.
+  Object checkedEpoch = epoch == null && ready ? prior?.epoch : epoch
+  Map result = [epoch: checkedEpoch, ready: ready, retryAt: now() + PLAYER_SCHEMA_RECHECK_MS]
   Boolean changed = prior == null ? memory.putIfAbsent(PLAYER_SCHEMA_MEMORY_KEY, result) == null :
       memory.replace(PLAYER_SCHEMA_MEMORY_KEY, prior, result)
   if(changed && !ready && prior?.ready != false) {
