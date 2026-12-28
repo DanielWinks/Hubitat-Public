@@ -521,6 +521,8 @@ preferences {
 // Stages that advance only through one callback or driver call get a backstop (see startupStageWatchdog). The ZGT
 // stage allows several candidates at STARTUP_ZGT_TIMEOUT_MS each.
 @Field static final Map<String, Long> STARTUP_STAGE_WATCHDOG_MS = [elect: 30000L, zgt: 120000L].asImmutable()
+// Longer than any stage can take while its callbacks run (see releaseStalledStartup).
+@Field static final Long STARTUP_STALL_LIMIT_MS = 300000L
 @Field static final Integer STARTUP_ZGT_MAX_ATTEMPTS = 2
 @Field static final Long STARTUP_PLAYER_ACK_TIMEOUT_MS = 30000L
 @Field static final Long STARTUP_PLAYER_BUSY_POLL_MS = 5000L
@@ -2364,6 +2366,7 @@ void schedulePlayerDisabledCheck() {
  * another; a player enabled again is reconnected and queued, since its driver may still count itself set up.
  */
 void checkPlayerDisabledChanges() {
+  releaseStalledStartup()
   List<String> before = state[DISABLED_PLAYERS_STATE_KEY] instanceof List ? (List<String>)state[DISABLED_PLAYERS_STATE_KEY] : []
   List<String> disabled = []
   getCurrentPlayerDevices().each { ChildDeviceWrapper player ->
@@ -2700,6 +2703,43 @@ void startupStageWatchdog(Map data = [:]) {
     if(current?.token?.toString() == token) { current.backstops = ((current.backstops ?: 0) as Integer) + 1 }
   }
   startupContinueWithoutZgt(token, zgt.candidateDni?.toString(), "stage ${stage} did not finish".toString())
+}
+
+/**
+ * End a startup session that stopped advancing. Most stages move on through one scheduled callback, and while a
+ * session runs the app holds back every group device's membership, switch and volume. A lost callback would hold them
+ * until the next hub start, because later check-ins join the running session. The callers are the five-minute check
+ * and each topology publication, so this does not depend on any of the session's own jobs. Call with no lock held:
+ * it writes to children. Players the session never set up are queued again by the topology publication or by their
+ * own fallback timer.
+ */
+Boolean releaseStalledStartup() {
+  String stage = null
+  Long idleMs = 0L
+  synchronized(appLock('startup')) {
+    Map session = appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) instanceof Map
+        ? (Map)appMemory().get(PLAYER_STARTUP_SESSION_MEMORY_KEY) : null
+    if(session == null || session.status != 'running' || !(session.stageStartedAt instanceof Number)) { return false }
+    // A hub load recovery can wait minutes in one stage for a busy player; each recheck moves lagWaitStartedAt.
+    Long progressAt = ((Number)session.stageStartedAt).longValue()
+    if(session.lagWaitStartedAt instanceof Number) {
+      progressAt = Math.max(progressAt, ((Number)session.lagWaitStartedAt).longValue())
+    }
+    idleMs = now() - progressAt
+    if(idleMs < STARTUP_STALL_LIMIT_MS) { return false }
+    stage = session.stage?.toString()
+    session.status = 'done'
+    session.completedAt = now()
+  }
+  logWarn("Player startup made no progress in stage ${stage} for ${idleMs.intdiv(1000L)} seconds; " +
+      'ending it so group devices update again')
+  queueVolumeRecalculation([], [], true)
+  startupHandOffQueuedVolumeWork()
+  scheduleGroupStateDrain()
+  runInMillis(1, 'publishZgtPlayerAttributes', [overwrite: true])
+  requestZgtElectionIfMissing()
+  refreshPlayerAnnouncementPolicySnapshots(true)
+  return true
 }
 
 void startupScheduleLagProbe(String token) {
@@ -3710,8 +3750,19 @@ void startupOpenSession(String token) {
     }
   }
   startupHandOffQueuedVolumeWork()
-  // A session that went on without ZGT (no candidate answered, or the stage watchdog gave up) leaves nobody
-  // subscribed to topology. Every player is set up and eligible now, so ask them to elect one.
+  requestZgtElectionIfMissing()
+  refreshPlayerAnnouncementPolicySnapshots(true)
+  Boolean pendingGroupEvents = (Boolean)withMemoryMap(PENDING_GROUP_STATE_QUEUE_KEY) { Map<String, Map> pending -> !pending.isEmpty() }
+  if(pendingGroupEvents) { runInMillis(1, 'drainGroupStateUpdates', [overwrite: true]) }
+  startupLogSummary(token)
+  startupStartFollowUpSession(token, carried)
+}
+
+/**
+ * A session that went on without ZGT (no candidate answered, or the stage watchdog gave up) leaves nobody
+ * subscribed to topology. Every player is set up and eligible now, so ask them to elect one.
+ */
+void requestZgtElectionIfMissing() {
   Boolean electionExists = false
   Long zgtWaitStart = now()
   synchronized(appLock('zgt')) {
@@ -3722,11 +3773,6 @@ void startupOpenSession(String token) {
     logDebug('Player startup finished without a ZGT subscriber; asking the players to elect one')
     runInMillis(1000, 'requestZgtReelection', [overwrite: false, data: [:]])
   }
-  refreshPlayerAnnouncementPolicySnapshots(true)
-  Boolean pendingGroupEvents = (Boolean)withMemoryMap(PENDING_GROUP_STATE_QUEUE_KEY) { Map<String, Map> pending -> !pending.isEmpty() }
-  if(pendingGroupEvents) { runInMillis(1, 'drainGroupStateUpdates', [overwrite: true]) }
-  startupLogSummary(token)
-  startupStartFollowUpSession(token, carried)
 }
 
 /**
@@ -10494,6 +10540,7 @@ String getPlayerNameForRincon(String rincon) {
 
 /** Publish all topology attributes to every player child, including singleton/reset states. */
 void publishZgtPlayerAttributes() {
+  releaseStalledStartup()
   timedExecution('publishZgtPlayerAttributes') {
     synchronized(appLock('publish:zgt')) {
       Map payload = atomicState[ZGT_PAYLOAD_STATE_KEY] instanceof Map ? (Map)atomicState[ZGT_PAYLOAD_STATE_KEY] : [:]
@@ -10535,7 +10582,8 @@ void publishZgtPlayerAttributes() {
         ]
         sendChildAttributeEvents(player, changedChildAttributes(player, attributes))
       }
-      if(!isPlayerStartupMode()) { publishZgtGroupAttributes(followers, payload) }
+      if(isPlayerStartupMode()) { logDebug('Holding group device membership until player startup finishes') }
+      else { publishZgtGroupAttributes(followers, payload) }
       // Every accepted topology delivery ends here, so this is where a returning speaker is noticed.
       startupQueueUnstartedPlayers(coordinatorByPlayer.keySet())
       // A new execution reads the attributes just sent.

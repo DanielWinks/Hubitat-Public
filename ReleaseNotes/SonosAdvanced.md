@@ -1,6 +1,1 @@
-- Updates install faster. The two largest files, the Controller and Player, saved in less than half the time of 0.21.0 when tested on a C-7 (about 102 seconds instead of 235).
-- Interrupted or partial updates no longer flood the hub with work. While the Controller and Player versions differ, SAC pauses playback and volume updates and logs one warning per player. Commands and grouping still work.
-- When the versions match again, players resume on their own and reload their playback state, volume and mute, so changes made during the update are picked up. This usually takes seconds, but a speaker that is idle during a long update can take several minutes.
-- The Controller now waits until the Player driver has been updated before it migrates settings that depend on it.
-- Fixed group devices sometimes going back to an older volume, mute or playback value when many groups updated at once.
-- If an update times out, let Hubitat Package Manager finish or roll back before you try again, and don't use the built-in updater at the same time.
+- Fixed group devices that could stop updating after an update or hub start. The speakers grouped and ungrouped normally, but the group's `switch`, `currentlyJoinedPlayers` and volume stayed at old values, and Refresh didn't help. This happened when player startup got stuck partway. The Controller now ends a stuck startup on its own within about 10 minutes, updates every group device, and logs one warning.

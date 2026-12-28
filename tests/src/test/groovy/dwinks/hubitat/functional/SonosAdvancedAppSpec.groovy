@@ -9050,6 +9050,75 @@ class SonosAdvancedAppSpec extends Specification {
     appScript.logs.any { String line -> line.startsWith('WARN') && line.contains('made no progress in stage elect') }
   }
 
+  @spock.lang.Unroll
+  def "a group turned off while startup is stuck in #stage updates its switch and members"() {
+    given: 'a group device that is on, and a startup session whose next callback was lost'
+    Map clock = installStartupClock()
+    coordinator.dataValues.name = 'Arc'
+    follower.dataValues.name = 'Kitchen'
+    group.currentValues.putAll([switch: 'on', currentlyJoinedPlayers: 'Arc, Kitchen'])
+    Map session = createStartupSession('stalled-token', stage, [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    session.stageStartedAt = appScript.now()
+    session.lagWaitStartedAt = appScript.now()
+    storeZgtTopology(['RINCON_COORD': [], 'RINCON_FOLLOW': []])
+
+    when: 'the speakers ungroup while the session could still be working'
+    clock.millis += 300000L - 1L
+    appScript.publishZgtPlayerAttributes()
+
+    then: 'players update and the group waits'
+    appScript.isPlayerStartupMode()
+    coordinator.emittedAttributes().isGrouped == 'off'
+    !group.emittedAttributes().containsKey('switch')
+
+    when: 'the session has made no progress for the limit'
+    clock.millis += 1L
+    appScript.publishZgtPlayerAttributes()
+
+    then:
+    !appScript.isPlayerStartupMode()
+    group.emittedAttributes().switch == 'off'
+    group.emittedAttributes().currentlyJoinedPlayers == 'Arc'
+    appScript.logs.count { String line -> line.startsWith('WARN') && line.contains("no progress in stage ${stage}") } == 1
+
+    where:
+    stage << ['settle', 'collect', 'playerLag', 'player', 'catalogs', 'opening']
+  }
+
+  def "the five-minute check ends a stuck startup and releases the work it held"() {
+    given:
+    Map clock = installStartupClock()
+    Map session = createStartupSession('stalled-token', 'playerLag', [coordinator.deviceNetworkId])
+    session.stageStartedAt = appScript.now()
+    session.lagWaitStartedAt = appScript.now()
+    clock.millis += 300000L
+    appScript.queueVolumeRecalculation([], [group.deviceNetworkId], false)
+    appScript.queueGroupDeviceState(group.deviceNetworkId, [volume: 44])
+    appScript.scheduled.clear()
+
+    when:
+    appScript.checkPlayerDisabledChanges()
+
+    then:
+    !appScript.isPlayerStartupMode()
+    ['recalculateVolumeStateCallback', 'drainGroupStateUpdates', 'publishZgtPlayerAttributes'].every { String handler ->
+      appScript.scheduled.any { List job -> job[1] == handler }
+    }
+  }
+
+  def "a hub load recovery that keeps waiting for a busy player is not treated as stuck"() {
+    given:
+    Map clock = installStartupClock()
+    Map session = createStartupSession('busy-token', 'playerLag', [coordinator.deviceNetworkId])
+    session.stageStartedAt = appScript.now()
+    clock.millis += 300000L + 60000L
+    session.lagWaitStartedAt = appScript.now()
+
+    expect:
+    !appScript.releaseStalledStartup()
+    appScript.isPlayerStartupMode()
+  }
+
   def "a stage watchdog does nothing once its stage has moved on"() {
     given:
     installStartupClock()
