@@ -2736,7 +2736,15 @@ Boolean releaseStalledStartup() {
   queueVolumeRecalculation([], [], true)
   startupHandOffQueuedVolumeWork()
   scheduleGroupStateDrain()
-  runInMillis(1, 'publishZgtPlayerAttributes', [overwrite: true])
+  // The stored topology is usually current and only the group devices are behind, so publish it now. Without one,
+  // publishing would report every speaker as ungrouped.
+  Object stored = atomicState[ZGT_PAYLOAD_STATE_KEY]
+  if(stored instanceof Map && ((Map)stored).followersByCoordinator instanceof Map) {
+    runInMillis(1, 'publishZgtPlayerAttributes', [overwrite: true])
+  }
+  // Startup may have stalled before anyone subscribed to topology, so also ask a speaker. The answer is stored and
+  // published only when it differs from the stored topology.
+  sendAlternateZgtHealthProbe(null, null, now())
   requestZgtElectionIfMissing()
   refreshPlayerAnnouncementPolicySnapshots(true)
   return true

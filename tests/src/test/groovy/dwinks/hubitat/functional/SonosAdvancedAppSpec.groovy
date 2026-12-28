@@ -9088,6 +9088,7 @@ class SonosAdvancedAppSpec extends Specification {
   def "the five-minute check ends a stuck startup and releases the work it held"() {
     given:
     Map clock = installStartupClock()
+    storeZgtTopology(['RINCON_COORD': ['RINCON_FOLLOW']])
     Map session = createStartupSession('stalled-token', 'playerLag', [coordinator.deviceNetworkId])
     session.stageStartedAt = appScript.now()
     session.lagWaitStartedAt = appScript.now()
@@ -9104,6 +9105,56 @@ class SonosAdvancedAppSpec extends Specification {
     ['recalculateVolumeStateCallback', 'drainGroupStateUpdates', 'publishZgtPlayerAttributes'].every { String handler ->
       appScript.scheduled.any { List job -> job[1] == handler }
     }
+  }
+
+  @spock.lang.Unroll
+  def "ending a stuck startup asks a speaker for topology when the stored one is #storedCase"() {
+    given: 'grouped speakers'
+    Map clock = installStartupClock()
+    coordinator.dataValues.putAll([name: 'Arc', deviceIp: '192.168.1.10'])
+    follower.dataValues.name = 'Kitchen'
+    group.currentValues.putAll([switch: 'on', currentlyJoinedPlayers: 'Arc, Kitchen'])
+    follower.currentValues.putAll([isGrouped: 'on', groupMemberCount: 2])
+    if(storedCase == 'missing') { appScript.atomicState.remove('zgtPayload') }
+    else { storeZgtTopology(['RINCON_COORD': ['RINCON_FOLLOW']]) }
+    Map session = createStartupSession('stalled-token', 'zgt', [coordinator.deviceNetworkId, follower.deviceNetworkId])
+    session.lagWaitStartedAt = appScript.now()
+    clock.millis += 300000L
+    List<Map> requests = []
+    appScript.metaClass.asynchttpPost = { String callback, Map params, Map data ->
+      requests << [callback: callback, params: params, data: data]
+    }
+    appScript.metaClass.parseZoneGroupStateForHealth = { String xml ->
+      [followersByCoordinator: ['RINCON_COORD': [], 'RINCON_FOLLOW': []],
+        groupNamesById: ['RINCON_COORD:2': 'Arc', 'RINCON_FOLLOW:3': 'Kitchen'],
+        groupIdsByCoordinator: ['RINCON_COORD': 'RINCON_COORD:2', 'RINCON_FOLLOW': 'RINCON_FOLLOW:3'], endpoints: []]
+    }
+
+    when:
+    appScript.scheduled.clear()
+    appScript.checkPlayerDisabledChanges()
+    List<Map> topologyRequests = requests.findAll { Map request -> request.params.uri.contains('ZoneGroupTopology') }
+
+    then: 'the stored topology is published only when there is one'
+    appScript.scheduled.any { List job -> job[1] == 'publishZgtPlayerAttributes' } == (storedCase == 'outdated')
+    // The regular owner check, no longer held back, may add its own request after this one.
+    topologyRequests[0].callback == 'zgtHealthProbeCallback'
+    topologyRequests[0].data.fallbackAttempt
+    !follower.emittedAttributes().containsKey('isGrouped')
+    !group.emittedAttributes().containsKey('switch')
+
+    when: 'the speaker answers that the group has been split'
+    clock.millis += 100L
+    appScript.zgtHealthProbeCallback(new AsyncResponse(status: 200, data: '<ZoneGroupState/>'), topologyRequests[0].data as Map)
+    appScript.publishZgtPlayerAttributes()
+
+    then:
+    follower.emittedAttributes().isGrouped == 'off'
+    group.emittedAttributes().switch == 'off'
+    group.emittedAttributes().currentlyJoinedPlayers == 'Arc'
+
+    where:
+    storedCase << ['missing', 'outdated']
   }
 
   def "a hub load recovery that keeps waiting for a busy player is not treated as stuck"() {
