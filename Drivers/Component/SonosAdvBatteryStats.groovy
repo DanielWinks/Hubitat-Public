@@ -104,7 +104,7 @@ void setLoggingOverride(Map override) {
 metadata {
   definition(
     name: 'Sonos Advanced Battery Status',
-    version: '0.22.0',
+    version: '0.22.1',
     namespace: 'dwinks',
     author: 'Daniel Winks',
     component: true,
