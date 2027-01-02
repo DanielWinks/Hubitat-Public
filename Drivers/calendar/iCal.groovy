@@ -381,11 +381,11 @@ preferences {
 
 // Format: "Friday, January 30, 2026"
 @Field static final DateTimeFormatter FRIENDLY_DATE_FORMATTER =
-    DateTimeFormatter.ofPattern("EEEE, MMMM dd, YYYY")
+    DateTimeFormatter.ofPattern("EEEE, MMMM dd, yyyy")
 
 // Format: "Friday, January 30, 2026 at 02:30 PM"
 @Field static final DateTimeFormatter FRIENDLY_DATETIME_FORMATTER =
-    DateTimeFormatter.ofPattern("EEEE, MMMM dd, YYYY 'at' hh:mm a")
+    DateTimeFormatter.ofPattern("EEEE, MMMM dd, yyyy 'at' hh:mm a")
 
 // Format: "02:30 PM"
 @Field static final DateTimeFormatter FRIENDLY_TIME_FORMATTER =
